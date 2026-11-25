@@ -12,6 +12,10 @@ fn resource_commands_and_flags_match_documented_convention() {
     for (args, expected) in [
         (vec!["--help"], vec!["accounts", "serve", "--state-dir"]),
         (
+            vec!["use", "--help"],
+            vec!["<PROVIDER>", "codex", "agy", "claude-web"],
+        ),
+        (
             vec!["accounts", "--help"],
             vec!["add", "status", "reset-quota", "remove"],
         ),
@@ -47,6 +51,150 @@ fn resource_commands_and_flags_match_documented_convention() {
             assert!(text.contains(flag), "missing {flag}: {text}");
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires synthetic loopback sockets"]
+async fn use_changes_the_running_proxy_without_rewriting_config() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::{Child, Stdio},
+        time::Duration,
+    };
+
+    struct RunningProxy(Child);
+    impl Drop for RunningProxy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_str().unwrap();
+    let missing = state.path().join("typo");
+    assert!(
+        !cli(&["--state-dir", missing.to_str().unwrap(), "use", "agy"])
+            .status
+            .success()
+    );
+    assert!(!missing.exists());
+    let config = include_str!("../config.example.toml");
+    let config_path = state.path().join("config.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let offline = cli(&["--state-dir", root, "use", "agy"]);
+    assert!(!offline.status.success());
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("running proxy"));
+
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let mut proxy = RunningProxy(
+        Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+            .args([
+                "--state-dir",
+                root,
+                "serve",
+                "--listen-port",
+                &port.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let root_url = format!("http://127.0.0.1:{port}");
+    let health = format!("{root_url}/health");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.get(&health).send().await.is_err() {
+            assert!(proxy.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let control = state.path().join("proxy.sock");
+    assert_eq!(
+        std::fs::metadata(&control).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for provider in ["agy", "claude-web", "codex"] {
+        let output = cli(&["--state-dir", root, "use", provider]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: serde_json::Value = client
+            .get(&health)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["provider"], provider);
+        assert_eq!(status["ready"], false);
+    }
+    assert!(proxy.0.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(config_path).unwrap(), config);
+
+    assert!(cli(&["--state-dir", root, "use", "agy"]).status.success());
+    let response = client
+        .post(format!("{root_url}/v1/messages"))
+        .json(&serde_json::json!({
+            "model":"gpt-6.1-sol", "messages":[{"role":"user", "content":"test"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("on selected provider 'agy'")
+    );
+
+    assert!(
+        cli(&["--state-dir", root, "use", "claude-web"])
+            .status
+            .success()
+    );
+    let response = client.post(format!("{root_url}/v1/messages")).json(&serde_json::json!({
+        "model":"sonnet", "system":"You are a security monitor for autonomous AI coding agents.",
+        "messages":[{"role":"user", "content":"test"}]
+    })).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(response.text().await.unwrap().contains("action review"));
+
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &proxy.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = proxy.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!control.exists());
 }
 
 #[test]

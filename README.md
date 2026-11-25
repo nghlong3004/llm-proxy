@@ -101,6 +101,10 @@ required by default. Review [its trust boundary](docs/antigravity.md#provenance)
 
 For Claude Web session import, model routing and client limits, see [Claude Web](docs/claude-web.md).
 
+Switch the running proxy with `llm-proxy use agy`, `llm-proxy use claude-web`,
+or `llm-proxy use codex`. Subsequent inference uses the selected provider's model
+mapping. [Live switching and mapping](docs/configuration.md#switch-the-running-proxy).
+
 ## Configuration
 
 Configuration lives in `<state-dir>/config.toml`; the native default is

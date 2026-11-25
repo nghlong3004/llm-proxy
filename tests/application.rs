@@ -114,10 +114,10 @@ struct Seen {
     session: Option<String>,
     purpose: RequestPurpose,
 }
-struct FakeProvider(Arc<Mutex<Vec<Seen>>>);
+struct FakeProvider(Arc<Mutex<Vec<Seen>>>, &'static str);
 impl Provider for FakeProvider {
     fn name(&self) -> &'static str {
-        "fake"
+        self.1
     }
     fn generate(
         &self,
@@ -126,7 +126,8 @@ impl Provider for FakeProvider {
         account: AccountIdentity,
         context: RequestContext,
     ) -> BoxFuture<'static, Result<EventStream, ProxyError>> {
-        assert_eq!(account.provider, "fake");
+        assert_eq!(account.provider, self.1);
+        assert_eq!(route.provider, self.1);
         self.0.lock().unwrap().push(Seen {
             model: route.model.clone(),
             session: context.session_id,
@@ -170,7 +171,7 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
     let store = MemoryAccounts::new(None);
     let seen = Arc::new(Mutex::new(vec![]));
     let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(FakeProvider(seen.clone())));
+    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
     let config = Config {
         default_provider: "fake".into(),
         default_model: Some("main-model".into()),
@@ -257,7 +258,7 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     });
     let seen = Arc::new(Mutex::new(vec![]));
     let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(FakeProvider(seen.clone())));
+    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
     let app = Application::new(
         MemoryAccounts::new(Some(gate)),
         Config {
@@ -299,6 +300,70 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     assert!(matches!(aborted, Err(error) if error.is_cancelled()));
     assert_eq!(retained, 0);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_switch_keeps_a_resolved_route_and_scopes_new_account_selection() {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
+    providers.register(Arc::new(FakeProvider(seen.clone(), "agy")));
+    let config = Config {
+        default_provider: "fake".into(),
+        default_model: Some("initial-model".into()),
+        model_mappings: BTreeMap::from([(
+            "claude_code".into(),
+            BTreeMap::from([(
+                "sonnet".into(),
+                BTreeMap::from([("agy".into(), "claude-sonnet-5-5".into())]),
+            )]),
+        )]),
+        ..Config::default()
+    };
+    let app = Application::new(
+        MemoryAccounts::new(None),
+        config,
+        providers,
+        Arc::new(FixedEstimator(Arc::new(AtomicUsize::new(0)))),
+    );
+    let permits = Arc::new(Semaphore::new(2));
+    let context = RequestContext {
+        request_id: "synthetic".into(),
+        session_id: None,
+    };
+    let mut original = app
+        .generate(
+            request(RequestPurpose::Conversation),
+            context.clone(),
+            Arc::new(permits.clone().acquire_owned().await.unwrap()),
+        )
+        .await
+        .unwrap();
+    app.select_provider("agy").unwrap();
+    let new = app
+        .generate(
+            request(RequestPurpose::Conversation),
+            context,
+            Arc::new(permits.acquire_owned().await.unwrap()),
+        )
+        .await;
+    assert!(matches!(new, Err(error) if error.kind == FailureKind::NoAccounts));
+    assert!(matches!(
+        original.next().await,
+        Some(Ok(GenerationEvent::Start { .. }))
+    ));
+    assert!(matches!(
+        original.next().await,
+        Some(Ok(GenerationEvent::Finish { .. }))
+    ));
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|record| record.model.as_str())
+            .collect::<Vec<_>>(),
+        ["initial-model"]
+    );
 }
 
 #[tokio::test]

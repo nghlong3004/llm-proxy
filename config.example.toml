@@ -41,6 +41,14 @@ model = "gpt-6-luna"
 # sonnet = "gpt-6.1-sol"
 # opus = "gpt-6-astra"
 
+# Routes for a running proxy after `llm-proxy use PROVIDER`.
+# Claude Code aliases and versioned model IDs use these family mappings.
+[model_mappings.claude_code]
+sonnet = { codex = "gpt-6.2-sol", agy = "claude-sonnet-5-5", claude-web = "claude-sonnet-5-5" }
+opus = { codex = "gpt-6.2-astra", agy = "claude-opus-5-5", claude-web = "claude-opus-5-5" }
+# AGY has no Haiku in Google’s model catalog. This Gemini route supports text and images.
+haiku = { codex = "gpt-6-luna", agy = "gemini-4-hydrogen", claude-web = "claude-haiku-5-5" }
+
 # gpt-5.6 / gpt-6 families default to Responses Lite. Select the full lane to allow
 # parallel tools for models/accounts that support it. Explicit client restrictions
 # on parallel tools still apply. Hosted automatic search uses the full search lane.

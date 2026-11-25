@@ -178,3 +178,62 @@ fn review_override_normalizes_codex_lanes_after_alias_recognition_with_native_de
         "gpt-5.5-fast"
     );
 }
+
+#[test]
+fn live_selection_maps_claude_families_exact_ids_and_other_harnesses() {
+    let config = config(
+        r#"default_model = "gpt-6.1-sol"
+        default_provider = "agy"
+        [aliases]
+        sonnet = "gemini-3.8-flash-high"
+        quick = "gemini-4-hydrogen"
+        [models."gemini-3.8-flash-high"]
+        provider = "agy"
+        [models."gpt-6.2-sol"]
+        responses_lite = false
+        [model_mappings.claude_code]
+        sonnet = { codex = "gpt-6.2-sol", agy = "claude-sonnet-5-5", claude-web = "claude-sonnet-5-5" }
+        haiku = { agy = "gemini-4-hydrogen" }
+        "claude-sonnet-4-6" = { agy = "claude-sonnet-4-6" }
+        [model_mappings.other_harness]
+        "other:quick" = { codex = "gpt-6-luna" }
+        "#,
+    );
+    for (input, provider, output) in [
+        ("sonnet", "agy", "claude-sonnet-5-5"),
+        ("claude-sonnet-4-6[1m]", "agy", "claude-sonnet-4-6"),
+        ("claude-sonnet-4-6[1m]", "claude-web", "claude-sonnet-5-5"),
+        ("claude-sonnet-5-5", "codex", "gpt-6.2-sol"),
+        ("other:quick", "codex", "gpt-6-luna"),
+        ("gpt-6-luna-fast", "codex", "gpt-6-luna"),
+    ] {
+        config.recognize_model(input).unwrap();
+        let route = config.resolve_selected_route(input, provider).unwrap();
+        assert_eq!(route.provider, provider);
+        assert_eq!(route.model, output);
+    }
+    assert!(config.resolve_selected_route("other:quick", "agy").is_err());
+    assert!(config.resolve_selected_route("gpt-6.1-sol", "agy").is_err());
+    let codex_default = Config {
+        default_provider: "codex".into(),
+        ..config.clone()
+    };
+    assert!(
+        codex_default
+            .resolve_selected_route("quick", "codex")
+            .is_err()
+    );
+    assert!(
+        config
+            .resolve_selected_route("gemini-3.8-flash-high", "codex")
+            .is_err()
+    );
+    assert_eq!(
+        config.resolve_route("sonnet", None).unwrap().model,
+        "gemini-3.8-flash-high"
+    );
+    assert!(matches!(
+        config.resolve_selected_route("sonnet", "codex").unwrap().options,
+        llm_proxy::ports::request_routing::RouteOptions::Codex(options) if !options.responses_lite
+    ));
+}

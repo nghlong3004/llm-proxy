@@ -31,6 +31,52 @@ corresponding configuration values for that run.
 
 ## Model routing
 
+### Switch the running proxy
+
+Run `llm-proxy use` against the same state directory as the running server:
+
+```sh
+llm-proxy use agy
+llm-proxy use claude-web
+llm-proxy use codex
+```
+
+On Unix, the command uses a private socket in the state directory. Run one proxy
+per state directory. The directory path must fit the platform's Unix socket
+pathname limit for live switching. A successful command selects the provider for all new
+inference, including Claude Code action review. In-flight requests keep their
+resolved provider and model. `/health` reports the selected provider and its
+account readiness. The selection lives in that server process. Each new server
+starts from its configured default, alias and model policies.
+
+Add inbound mappings under `[model_mappings.<harness>]`. Each key is an inbound
+model ID and each value maps provider names to their outbound model IDs. An exact
+mapping takes precedence. Under `claude_code`, family keys such as `sonnet` also
+match versioned IDs such as `claude-sonnet-4-6[1m]`. Models declared for the selected
+provider can also be used directly. An unmapped request with no model on the
+selected provider returns an error.
+
+The example uses these model mappings:
+
+| Claude Code | Codex | AGY | Claude Web |
+| --- | --- | --- | --- |
+| Sonnet | `gpt-6.2-sol` | `claude-sonnet-5-5` | `claude-sonnet-5-5` |
+| Opus | `gpt-6.2-astra` | `claude-opus-5-5` | `claude-opus-5-5` |
+| Haiku | `gpt-6-luna` | `gemini-4-hydrogen` | `claude-haiku-5-5` |
+
+Model access depends on the signed-in account. AGY's Gemini route handles text
+and images. Claude Web and AGY retain their documented feature limits, so a
+request for unsupported tools or structured output can fail on the selected
+provider. [OpenAI model selection](https://developers.openai.com/api/docs/guides/model-selection),
+[Google Antigravity models](https://antigravity.google/docs/models),
+[Claude model menu](https://support.claude.com/en/articles/8664678-change-the-model-effort-and-thinking-settings).
+
+For Docker, run the command inside the proxy container with the same state
+directory. The Compose service can be reached with
+`docker compose exec proxy llm-proxy use agy`.
+
+### Startup routing
+
 A basic Codex configuration:
 
 ```toml

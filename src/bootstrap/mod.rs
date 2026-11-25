@@ -173,6 +173,17 @@ pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> 
     AppState::new(application, Arc::new(Anthropic))
 }
 
+pub async fn use_provider(directory: &std::path::Path, provider: &str) -> Result<()> {
+    #[cfg(unix)]
+    return crate::adapters::inbound::control::select_provider(directory, provider).await;
+
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, provider);
+        anyhow::bail!("Live provider switching requires a Unix platform");
+    }
+}
+
 pub async fn serve(
     store: Store,
     default_model: Option<String>,
@@ -221,12 +232,17 @@ pub async fn serve(
         providers.get(provider)?;
     }
     let address = SocketAddr::new(config.listen_address, config.listen_port);
+    #[cfg(unix)]
+    let control_dir = store.root().to_owned();
     let state = http_state(store, config, providers);
     let shutdown = state.clone();
+    let application = state.application.clone();
     let providers = state.application.providers.clone();
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("Cannot listen on {address}"))?;
+    #[cfg(unix)]
+    let control = crate::adapters::inbound::control::Control::bind(control_dir).await?;
     println!("llm-proxy listening at http://{address}");
     tracing::info!(
         listen_address = %address.ip(),
@@ -235,14 +251,32 @@ pub async fn serve(
         default_model = ?state.application.config.default_model,
         event = "proxy_started"
     );
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                shutdown.shutdown();
-            }
-        })
-        .await?;
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown.shutdown();
+        }
+    });
+    #[cfg(unix)]
+    let result = if let Some(control) = &control {
+        tokio::select! {
+            result = async { server.await } => result.context("Proxy listener failed"),
+            result = control.serve(application.clone()) => result.context("Proxy control listener failed"),
+        }
+    } else {
+        server.await.context("Proxy listener failed")
+    };
+    #[cfg(not(unix))]
+    let result = server.await.context("Proxy listener failed");
+    application.shutdown();
+    #[cfg(unix)]
+    let control_closed = match control {
+        Some(control) => control.close().await,
+        None => Ok(()),
+    };
     providers.shutdown().await;
     tracing::info!(event = "proxy_stopped");
+    result?;
+    #[cfg(unix)]
+    control_closed?;
     Ok(())
 }

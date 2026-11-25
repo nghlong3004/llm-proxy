@@ -5,7 +5,7 @@ use crate::{
     adapters::outbound::claude_web::MAX_SESSION_BYTES,
     application::account_commands,
     bootstrap,
-    config::CLAUDE_WEB_PROVIDER,
+    config::{CLAUDE_WEB_PROVIDER, PROVIDERS},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -41,6 +41,11 @@ enum Command {
     Accounts {
         #[command(subcommand)]
         command: AccountsCommand,
+    },
+    /// Change the provider for new requests on a running proxy.
+    Use {
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(PROVIDERS.iter().copied()))]
+        provider: String,
     },
     /// Serve the client API; defaults to loopback only.
     Serve {
@@ -174,7 +179,7 @@ impl From<LoginMethod> for bootstrap::LoginMethod {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let store = bootstrap::open_store(cli.state_dir).await?;
+    let store = bootstrap::open_store(cli.state_dir.clone());
     match cli.command {
         Command::Status(StatusArgs {
             provider,
@@ -189,7 +194,7 @@ pub async fn run() -> Result<()> {
                     output_format,
                 }),
         } => {
-            let report = bootstrap::account_status(store, provider, refresh).await?;
+            let report = bootstrap::account_status(store.await?, provider, refresh).await?;
             match output_format {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputFormat::Table => print!("{}", usage::status_table(&report, refresh, now())),
@@ -213,6 +218,7 @@ pub async fn run() -> Result<()> {
                     organization,
                 }),
         } => {
+            let store = store.await?;
             let account = if provider == CLAUDE_WEB_PROVIDER {
                 ensure!(
                     login_method.is_none(),
@@ -254,7 +260,7 @@ pub async fn run() -> Result<()> {
                     "Explicit retry reuses the same request ID; provider idempotency retention is not guaranteed."
                 );
             }
-            let report = bootstrap::reset_quota(store, provider, id, yes, retry).await?;
+            let report = bootstrap::reset_quota(store.await?, provider, id, yes, retry).await?;
             print!("{}", usage::reset_table(&report));
             if report.error.is_some() || report.refresh_error.is_some() || report.outcome_unknown {
                 bail!("Quota reset needs attention; see the outcome and request ID above");
@@ -263,7 +269,7 @@ pub async fn run() -> Result<()> {
         Command::Accounts {
             command: AccountsCommand::Login { name, login_method },
         } => {
-            let account = bootstrap::login(store, name, login_method.into()).await?;
+            let account = bootstrap::login(store.await?, name, login_method.into()).await?;
             println!(
                 "Signed in: {} ({})",
                 usage::terminal(&account.name),
@@ -273,7 +279,7 @@ pub async fn run() -> Result<()> {
         Command::Accounts {
             command: AccountsCommand::List { output_format },
         } => {
-            let registry = bootstrap::list_accounts(store).await?;
+            let registry = bootstrap::list_accounts(store.await?).await?;
             if matches!(output_format, OutputFormat::Json) {
                 println!("{}", usage::legacy_json(&registry)?);
             } else if registry.accounts.is_empty() {
@@ -308,7 +314,7 @@ pub async fn run() -> Result<()> {
         Command::Accounts {
             command: AccountsCommand::Remove { id },
         } => {
-            account_commands::remove(store, id).await?;
+            account_commands::remove(store.await?, id).await?;
             println!(
                 "Account removed. Existing requests may finish; new requests use another account."
             );
@@ -318,7 +324,15 @@ pub async fn run() -> Result<()> {
             listen_address,
             listen_port,
         } => {
-            bootstrap::serve(store, default_model, listen_address, listen_port).await?;
+            bootstrap::serve(store.await?, default_model, listen_address, listen_port).await?;
+        }
+        Command::Use { provider } => {
+            let directory = cli
+                .state_dir
+                .map(Ok)
+                .unwrap_or_else(crate::config::state_dir)?;
+            bootstrap::use_provider(&directory, &provider).await?;
+            println!("Provider for new requests: {provider}");
         }
     }
     Ok(())

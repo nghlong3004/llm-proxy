@@ -24,6 +24,9 @@
   Reset/reconciliation/follow-up errors and uncertain outcomes return nonzero.
 - State: `--state-dir` or `LLM_PROXY_STATE_DIR`; default `$XDG_STATE_HOME/llm-proxy`
   or `~/.local/state/llm-proxy`. Commands sharing accounts must use the same state.
+- `use <provider>` selects the provider for new inference on the running Unix
+  server for that state directory. It changes runtime selection without writing
+  configuration. Model mappings live in `model_mappings` grouped by inbound harness.
 - Keep configurable defaults in `config.rs` and `config.example.toml`. Client env
   belongs to Claude Code settings, not the proxy's process environment.
 - Resolve alias/provider/model execution policy once before account selection;

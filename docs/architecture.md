@@ -14,6 +14,7 @@ outbound adapters implement ports; bootstrap composes implementations
 | `application/` | Generation preflight, routing, failover, token count, account/usage/reset use cases |
 | `ports/` | Protocol/provider/routing/estimator contracts and focused account repositories |
 | `adapters/inbound/cli/` | Clap parsing and output formatting |
+| `adapters/inbound/control.rs` | Private Unix socket for live provider selection |
 | `adapters/inbound/http/` | HTTP parsing, admission, SSE/buffered delivery, cancellation |
 | `adapters/inbound/http/anthropic/` | Anthropic Messages translation and SSE encoding |
 | `adapters/outbound/codex/` | Codex client, translation, quota, reasoning, search, tokenizer |
@@ -48,8 +49,11 @@ exact system prefix. Policy uses neutral RequestPurpose. Reviews retain transcri
 schema and requested effort but omit session/cache identity and encrypted replay;
 response model identity remains the client's. Token count uses an injected estimator
 and does not apply review routing. Defaults live in config, not provider code.
+An explicit live selection takes precedence for all inference. The application
+captures it once and resolves the selected provider's inbound model mapping before
+account selection. The private control socket is independent of the HTTP listener.
 Provider routing precedence is explicit review provider, then the effective canonical
-model's provider policy, then `default_provider`; aliases select a model, not an account.
+model's provider policy, then `default_provider` until a live provider is selected.
 Explicit native Claude model registrations override generic Claude-family aliases.
 Provider overrides are applied before Codex service-tier suffix normalization; the
 original request model remains the client-facing response identity. Omitted reasoning

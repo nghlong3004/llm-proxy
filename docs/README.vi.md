@@ -95,6 +95,10 @@ hình route AGY trước khi serve. Mặc định không cần nhập cặp OAut
 lấy cấu hình công khai từ reference đã ghim, kiểm tra hash và cache private. Cần đọc
 [rủi ro và nguồn cấu hình](antigravity.md#provenance) trước khi sử dụng.
 
+Đổi provider của proxy đang chạy bằng `llm-proxy use agy`,
+`llm-proxy use claude-web` hoặc `llm-proxy use codex`. Các request inference mới
+dùng mapping của provider vừa chọn. [Cấu hình mapping](configuration.md#switch-the-running-proxy).
+
 ## Cấu hình
 
 File nằm tại `<state-dir>/config.toml`; native mặc định là `$XDG_STATE_HOME/llm-proxy`

@@ -31,6 +31,7 @@ pub struct Application {
     pub request_policy: Arc<dyn RequestRoutingPolicy>,
     token_estimator: Arc<dyn TokenEstimator>,
     shutdown: watch::Sender<bool>,
+    selected_provider: watch::Sender<Option<String>>,
 }
 #[derive(serde::Serialize)]
 pub struct HealthStatus {
@@ -57,7 +58,13 @@ impl Application {
             request_policy,
             token_estimator,
             shutdown,
+            selected_provider: watch::channel(None).0,
         }
+    }
+    pub fn select_provider(&self, provider: &str) -> Result<(), ProxyError> {
+        self.providers.get(provider)?;
+        self.selected_provider.send_replace(Some(provider.into()));
+        Ok(())
     }
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
@@ -72,7 +79,16 @@ impl Application {
         self.config
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
-        let route = Arc::new(self.request_policy.route(&request)?);
+        let selected = self.selected_provider.borrow().clone();
+        let route = Arc::new(match selected {
+            Some(provider) => self
+                .config
+                .resolve_selected_route(&request.model, &provider)
+                .map_err(|error| {
+                    ProxyError::invalid(error.to_string()).with_code("unmapped_provider_model")
+                })?,
+            None => self.request_policy.route(&request)?,
+        });
         let provider = self.providers.get(&route.provider)?;
         provider.validate_request(&request, &route)?;
         let requested_model = request.model.clone();
@@ -135,22 +151,27 @@ impl Application {
         .map_err(|_| ProxyError::protocol("Token estimator failed"))
     }
     pub async fn health(&self) -> Result<HealthStatus, ProxyError> {
+        let provider = self
+            .selected_provider
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.config.default_provider.clone());
         let store = self.store.clone();
         let registry = tokio::task::spawn_blocking(move || store.list())
             .await
             .map_err(|_| ProxyError::storage())?
             .map_err(|_| ProxyError::storage())?;
         let usable = registry.accounts.iter()
-            .filter(|account| account.provider == self.config.default_provider)
+            .filter(|account| account.provider == provider)
             .filter(|account| matches!(account.status, AccountStatus::Available)
                 || matches!(account.status, AccountStatus::QuotaExhausted { reset_at } if reset_at <= now()))
             .count();
         Ok(HealthStatus {
             status: "ok",
-            ready: usable > 0 && self.providers.get(&self.config.default_provider).is_ok(),
+            ready: usable > 0 && self.providers.get(&provider).is_ok(),
             accounts: registry.accounts.len(),
             usable_accounts: usable,
-            provider: self.config.default_provider.clone(),
+            provider,
         })
     }
 }
