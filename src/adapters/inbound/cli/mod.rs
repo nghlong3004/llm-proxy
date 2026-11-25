@@ -2,17 +2,22 @@
 mod usage;
 use crate::{
     accounts::{AccountStatus, now},
+    adapters::outbound::claude_web::MAX_SESSION_BYTES,
     application::account_commands,
     bootstrap,
+    config::CLAUDE_WEB_PROVIDER,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::{
+    io::{IsTerminal, Read},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local coding-agent proxy with Codex and Antigravity account failover"
+    about = "Local coding-agent proxy for Codex, Antigravity and Claude Web"
 )]
 struct Cli {
     /// Private state/config directory; defaults to $XDG_STATE_HOME/llm-proxy.
@@ -52,7 +57,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum AccountsCommand {
-    /// Add or renew a Codex or Antigravity (agy) account.
+    /// Add or renew a Codex, Antigravity (agy) or Claude Web account.
     Add(AddArgs),
     /// Show cached account usage offline, or explicitly refresh from the provider.
     Status(StatusArgs),
@@ -93,8 +98,12 @@ struct AddArgs {
     provider: String,
     #[arg(long, value_name = "ACCOUNT_NAME")]
     name: String,
-    #[arg(long, value_enum, default_value = "browser", value_name = "METHOD")]
-    login_method: LoginMethod,
+    /// OAuth method for Codex or AGY. Claude Web reads a sessionKey from stdin.
+    #[arg(long, value_enum, value_name = "METHOD")]
+    login_method: Option<LoginMethod>,
+    /// Select a Claude Web organization UUID. The default chat organization has the most capabilities.
+    #[arg(long, value_name = "UUID")]
+    organization: Option<uuid::Uuid>,
 }
 #[derive(Args)]
 struct ResetQuotaArgs {
@@ -120,11 +129,32 @@ enum OutputFormat {
 }
 
 fn login_provider(value: &str) -> std::result::Result<String, String> {
-    if matches!(value, "codex" | "agy") {
+    if matches!(value, "codex" | "agy" | CLAUDE_WEB_PROVIDER) {
         Ok(value.to_owned())
     } else {
-        Err("Unsupported login provider; available: codex, agy".into())
+        Err("Unsupported login provider; available: codex, agy, claude-web".into())
     }
+}
+
+fn read_session() -> Result<String> {
+    let stdin = std::io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "Pipe the Claude Web sessionKey to stdin"
+    );
+    let mut session = String::new();
+    // Allow the cookie name and a trailing CRLF in addition to the session value.
+    let limit = MAX_SESSION_BYTES + "sessionKey=".len() + 2;
+    stdin
+        .lock()
+        .take((limit + 1) as u64)
+        .read_to_string(&mut session)
+        .context("Cannot read Claude Web sessionKey from stdin")?;
+    ensure!(
+        session.len() <= limit,
+        "Claude Web sessionKey exceeds size limit"
+    );
+    Ok(session)
 }
 
 fn account_id(value: &str) -> std::result::Result<String, String> {
@@ -172,6 +202,7 @@ pub async fn run() -> Result<()> {
             provider,
             name,
             login_method,
+            organization,
         })
         | Command::Accounts {
             command:
@@ -179,10 +210,24 @@ pub async fn run() -> Result<()> {
                     provider,
                     name,
                     login_method,
+                    organization,
                 }),
         } => {
-            let account =
-                bootstrap::login_provider(store, provider, name, login_method.into()).await?;
+            let account = if provider == CLAUDE_WEB_PROVIDER {
+                ensure!(
+                    login_method.is_none(),
+                    "Claude Web reads a sessionKey from stdin without --login-method"
+                );
+                let session = tokio::task::spawn_blocking(read_session).await??;
+                bootstrap::login_claude_web(store, name, session, organization).await?
+            } else {
+                ensure!(
+                    organization.is_none(),
+                    "--organization is only supported for Claude Web"
+                );
+                let method = login_method.unwrap_or(LoginMethod::Browser).into();
+                bootstrap::login_provider(store, provider, name, method).await?
+            };
             println!(
                 "Signed in: {} ({})",
                 usage::terminal(&account.name),

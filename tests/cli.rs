@@ -171,25 +171,27 @@ fn invalid_reset_account_id_is_rejected_before_opening_state() {
 fn status_known_empty_provider_has_no_fake_rows_and_ignores_invalid_model_config() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "not = [valid TOML").unwrap();
-    let output = cli(&[
-        "--state-dir",
-        dir.path().to_str().unwrap(),
-        "accounts",
-        "status",
-        "codex",
-        "--output-format",
-        "json",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        value,
-        serde_json::json!({"accounts": [], "has_errors": false})
-    );
+    for provider in ["codex", "claude-web"] {
+        let output = cli(&[
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "accounts",
+            "status",
+            provider,
+            "--output-format",
+            "json",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"accounts": [], "has_errors": false})
+        );
+    }
     assert!(!dir.path().join("logs").exists());
     assert!(!dir.path().join("reasoning.key").exists());
 }

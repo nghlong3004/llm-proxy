@@ -18,7 +18,7 @@ client được hướng dẫn, không phải tên giao thức và không có ng
 ## Tính năng
 
 - Routing model/alias tới provider bằng TOML.
-- Adapter native cho Codex và Antigravity (`agy`), không cần proxy Node chạy kèm.
+- Adapter native cho Codex, Antigravity (`agy`) và Claude Web.
 - Nhiều account theo từng provider; thêm/xóa account không cần restart gateway.
 - Failover bảo thủ: chỉ chọn lại account khi xác nhận hết quota, credential bị từ chối
   rõ ràng hoặc account thay đổi trước dispatch. Không đổi provider/model để né lỗi,
@@ -46,6 +46,7 @@ khai. Chưa có inbound OpenAI Chat Completions hay hỗ trợ chung cho mọi c
 | --- | --- | --- |
 | Codex (`codex`) | ChatGPT browser OAuth hoặc device code | Model và account API phụ thuộc quyền tài khoản/backend. |
 | Antigravity (`agy`) | Google browser OAuth | Claude: text/ảnh/function tools. Gemini: text/ảnh. Chưa hỗ trợ effort explicit, structured output, hosted search, compaction, forced tool choice, live usage hoặc banked reset. |
+| Claude Web (`claude-web`) | SessionKey Claude.ai qua stdin | Text, ảnh base64 và SSE qua API web riêng. Chưa hỗ trợ tool của client và đầu ra có cấu trúc. |
 
 AGY trả lỗi cho điều khiển không hỗ trợ, không âm thầm bỏ qua. Nếu client tự gửi
 reasoning effort, request đó không dùng được nguyên trạng với AGY. Callback browser
@@ -134,6 +135,7 @@ Các guide kỹ thuật chi tiết hiện dùng tiếng Anh:
 - [Configuration and accounts](configuration.md) — routing, client và quota workflows.
 - [Updating](updating.md) — update, backup và rollback.
 - [Antigravity](antigravity.md) — OAuth, tính năng, provenance và caveat.
+- [Claude Web](claude-web.md) — nhập session, cấu hình model và giới hạn tương thích.
 - [Architecture](architecture.md) — ranh giới module và lifecycle/resource ownership.
 - [Development conventions](conventions.md) — commands, coding style và attribution.
 

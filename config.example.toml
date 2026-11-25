@@ -57,6 +57,9 @@ responses_lite = false
 # [models."gemini-3.8-flash-tiered"]
 # provider = "agy"
 
+# To route a model to Claude Web, set provider = "claude-web" in its model policy.
+# See docs/claude-web.md for session import and routing examples.
+
 # Register an additional account-supported model without changing source:
 # [models."another-model-id"]
 # responses_lite = false

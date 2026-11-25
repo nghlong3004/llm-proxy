@@ -126,6 +126,11 @@ forced tool choice, live usage and banked quota resets. Rich function schemas us
 `parametersJsonSchema`; acceptance by the internal service has not been verified live.
 See [all AGY limits](antigravity.md#current-limits-and-operational-notes).
 
+## Claude Web
+
+Import a Claude.ai browser session and register a `claude-web` model route using
+[the Claude Web setup guide](claude-web.md).
+
 ## Client configuration example
 
 The inbound API is Anthropic Messages-compatible, not a universal coding-agent API.

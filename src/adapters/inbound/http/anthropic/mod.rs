@@ -191,6 +191,16 @@ impl ProtocolAdapter for Anthropic {
         {
             return Err(ProxyError::invalid("stream must be a boolean"));
         }
+        let max_output_tokens = value
+            .get("max_tokens")
+            .map(|limit| {
+                limit
+                    .as_u64()
+                    .and_then(|limit| u32::try_from(limit).ok())
+                    .filter(|&limit| limit > 0)
+                    .ok_or_else(|| ProxyError::invalid("max_tokens must be a positive integer"))
+            })
+            .transpose()?;
         Ok(GenerationRequest {
             purpose: RequestPurpose::Conversation,
             model,
@@ -200,6 +210,11 @@ impl ProtocolAdapter for Anthropic {
             tool_choice,
             parallel_tools,
             effort,
+            thinking: matches!(
+                value.pointer("/thinking/type").and_then(Value::as_str),
+                Some("enabled" | "adaptive")
+            ),
+            max_output_tokens,
             output_format,
             stream: value
                 .get("stream")
@@ -285,6 +300,9 @@ fn stop_reason(reason: StopReason) -> &'static str {
         StopReason::EndTurn => "end_turn",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
+        StopReason::PauseTurn => "pause_turn",
+        StopReason::Refusal => "refusal",
+        StopReason::ModelContextWindowExceeded => "model_context_window_exceeded",
     }
 }
 pub fn content_json(content: &Content) -> Value {

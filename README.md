@@ -19,7 +19,7 @@ a claim that every coding agent is supported.
 ## Features
 
 - **Explicit model routing:** map client aliases to canonical models and providers in TOML.
-- **Native provider adapters:** Codex and Antigravity (`agy`), without a Node sidecar.
+- **Native provider adapters:** Codex, Antigravity (`agy`) and Claude Web.
 - **Provider-scoped accounts:** add multiple accounts without restarting the gateway.
 - **Conservative failover:** switch eligible accounts only for confirmed quota exhaustion,
   definite credential rejection or a pre-dispatch account change. No cross-provider/model
@@ -40,7 +40,7 @@ a claim that every coding agent is supported.
 | `GET /health` | Process status and account readiness |
 
 Clients must support a configurable API base URL and the implemented Messages subset.
-Other inbound protocols, including the OpenAI Chat Completions API, are not implemented.
+OpenAI Chat Completions and Responses require a separate inbound adapter.
 
 ### Providers
 
@@ -48,6 +48,7 @@ Other inbound protocols, including the OpenAI Chat Completions API, are not impl
 | --- | --- | --- |
 | Codex (`codex`) | ChatGPT browser OAuth or device code | Model access and account-service capabilities depend on the account/backend. |
 | Antigravity (`agy`) | Google browser OAuth | Claude text/images/function tools; Gemini text/images only. No explicit reasoning effort, structured output, hosted search, compaction, forced tool choice, live usage or banked resets. |
+| Claude Web (`claude-web`) | Claude.ai sessionKey on stdin | Text, base64 images and SSE through the private web API. Client tools and structured output are unsupported. |
 
 AGY rejects unsupported controls rather than silently dropping them. In particular,
 clients that automatically send reasoning effort cannot use that request unchanged
@@ -98,6 +99,8 @@ configure an AGY model route before serving. OAuth client configuration is acqui
 lazily from an integrity-pinned public reference; no client environment pair is
 required by default. Review [its trust boundary](docs/antigravity.md#provenance) first.
 
+For Claude Web session import, model routing and client limits, see [Claude Web](docs/claude-web.md).
+
 ## Configuration
 
 Configuration lives in `<state-dir>/config.toml`; the native default is
@@ -139,6 +142,7 @@ Docker volume to preserve accounts; a binary update alone does not require re-lo
 - [Configuration and accounts](docs/configuration.md) — routing, clients and quota workflows.
 - [Updating](docs/updating.md) — upgrades, backups and rollback.
 - [Antigravity](docs/antigravity.md) — OAuth source, capabilities, provenance and caveats.
+- [Claude Web](docs/claude-web.md) — session import, supported client protocol and upstream provenance.
 - [Architecture](docs/architecture.md) — boundaries, request lifecycle and resource ownership.
 - [Development conventions](docs/conventions.md) — commands, style and reference provenance.
 

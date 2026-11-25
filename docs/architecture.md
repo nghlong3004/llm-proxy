@@ -18,6 +18,7 @@ outbound adapters implement ports; bootstrap composes implementations
 | `adapters/inbound/http/anthropic/` | Anthropic Messages translation and SSE encoding |
 | `adapters/outbound/codex/` | Codex client, translation, quota, reasoning, search, tokenizer |
 | `adapters/outbound/agy/` | Native Antigravity client, translation, bounded stream, scoped thinking |
+| `adapters/outbound/claude_web/` | Clewdr-style session verification, temporary chat, image uploads and bounded SSE |
 | `adapters/outbound/{http,sse}.rs` | Shared bounded body reading and SSE JSON framing |
 | `accounts/` | Filesystem repository implementations, atomic persistence, selection and leases |
 | `authentication/` | Shared refresh lifecycle; separate Codex and Google OAuth wire flows |

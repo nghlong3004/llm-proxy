@@ -5,6 +5,7 @@ use crate::{
         inbound::http::{AppState, anthropic::Anthropic, router},
         outbound::{
             agy::client::Agy,
+            claude_web::{ClaudeWeb, ClaudeWebAccountUsage},
             codex::{CodexTokenEstimator, client::Codex},
         },
     },
@@ -70,6 +71,25 @@ pub async fn login_provider(
     .await
 }
 
+pub async fn login_claude_web(
+    store: Store,
+    name: String,
+    session: String,
+    organization: Option<uuid::Uuid>,
+) -> Result<Account> {
+    let auth_store = store.clone();
+    account_commands::login_for(
+        store,
+        config::CLAUDE_WEB_PROVIDER.into(),
+        name,
+        async move {
+            let client = tokio::task::spawn_blocking(move || ClaudeWeb::new(auth_store)).await??;
+            Ok(client.authenticate(session, organization).await?)
+        },
+    )
+    .await
+}
+
 async fn account_usage_service(
     store: Store,
     live: bool,
@@ -101,6 +121,7 @@ async fn account_usage_service(
         vec![
             Arc::new(implementation),
             Arc::new(crate::adapters::outbound::agy::account_usage::AgyAccountUsage),
+            Arc::new(ClaudeWebAccountUsage),
         ],
     ))
 }
@@ -114,9 +135,7 @@ pub async fn account_status(
     crate::domain::account_usage::UsageError,
 > {
     use crate::domain::account_usage::UsageError;
-    // AGY has no live usage capability; filtering it must not initialize an
-    // unrelated Codex client or depend on Codex configuration.
-    let codex_live = refresh && provider.as_deref() != Some("agy");
+    let codex_live = refresh && matches!(provider.as_deref(), None | Some("codex"));
     let service = account_usage_service(store, codex_live).await?;
     let result = tokio::select! {
         result = service.status(provider.as_deref(), refresh) => result,
@@ -189,6 +208,9 @@ pub async fn serve(
     let agy =
         tokio::task::spawn_blocking(move || Agy::new(provider_store, provider_config)).await??;
     providers.register(Arc::new(agy));
+    let provider_store = store.clone();
+    let claude_web = tokio::task::spawn_blocking(move || ClaudeWeb::new(provider_store)).await??;
+    providers.register(Arc::new(claude_web));
     providers.get(&config.default_provider)?;
     for policy in config.models.values() {
         if let Some(provider) = &policy.provider {

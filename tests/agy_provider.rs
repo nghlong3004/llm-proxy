@@ -65,6 +65,8 @@ fn request() -> GenerationRequest {
         tool_choice: ToolChoice::Auto,
         parallel_tools: true,
         effort: None,
+        thinking: false,
+        max_output_tokens: None,
         output_format: None,
         stream: true,
         compact: false,

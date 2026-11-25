@@ -9,8 +9,9 @@
   quota resets require full UUIDs. Legacy `accounts login/list` and top-level
   `login/status/reset-quota` remain compatible but hidden from normal help.
   Flags use `kebab-case`; TOML uses `snake_case`; finite choices use enums.
-  Login providers are `codex` (browser/device-code) and `agy` (Google browser OAuth).
-  AGY live usage/reset capabilities are explicitly unsupported, not reported as zero.
+  Login providers are `codex` (browser/device-code), `agy` (Google browser OAuth) and
+  `claude-web` (sessionKey on stdin, optional `--organization UUID`). AGY and Claude
+  Web live usage and quota reset capabilities are unsupported.
   Preserve provider wire field/URL spelling. Architecture owns the module map.
 - `accounts status` defaults to offline cached reads; `--refresh` explicitly requests live data.
   `--output-format json` serializes the public status DTO, never raw account storage.

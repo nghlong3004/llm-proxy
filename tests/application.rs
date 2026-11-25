@@ -158,6 +158,8 @@ fn request(purpose: RequestPurpose) -> GenerationRequest {
         tool_choice: ToolChoice::None,
         parallel_tools: false,
         effort: Some(ReasoningEffort::High),
+        thinking: false,
+        max_output_tokens: None,
         output_format: None,
         stream: true,
         compact: false,

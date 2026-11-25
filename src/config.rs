@@ -12,6 +12,8 @@ pub const DEFAULT_CODEX_EFFORT: crate::domain::ReasoningEffort =
     crate::domain::ReasoningEffort::Medium;
 pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const CODEX_ACCOUNT_ENDPOINT: &str = "https://chatgpt.com/backend-api";
+pub const CLAUDE_WEB_PROVIDER: &str = "claude-web";
+pub const CLAUDE_WEB_ENDPOINT: &str = "https://api.anthropic.com/";
 pub const AGY_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const BUILTIN_MODELS: &[&str] = &[
     "gpt-5.2",

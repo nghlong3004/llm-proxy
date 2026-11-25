@@ -1,4 +1,5 @@
 //! HMAC envelopes separate AGY signatures from all other providers and login generations.
+use crate::adapters::outbound::http::encode_bounded;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ impl ReasoningSigner {
         if signature.is_empty() || signature.len().saturating_add(summary.len()) > 8 * 1024 * 1024 {
             return None;
         }
-        let payload = super::encode_bounded(
+        let payload = encode_bounded(
             &Replay {
                 account: account.into(),
                 generation: generation.into(),

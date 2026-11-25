@@ -68,6 +68,8 @@ impl ProtocolAdapter for MinimalProtocol {
             tool_choice: ToolChoice::None,
             parallel_tools: false,
             effort: Some(llm_proxy::domain::ReasoningEffort::None),
+            thinking: false,
+            max_output_tokens: None,
             output_format: None,
             stream: value
                 .get("stream")

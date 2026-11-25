@@ -2,43 +2,37 @@
 
 ## State
 
-- AGY explicit-login project discovery/onboarding now follows the daily endpoint,
-  string metadata, tier order and endpoint-specific headers in
-  `NoeFabris/opencode-antigravity-auth` at
-  `821f824440b2b7c9ffe96bbdfad9d5cdead2f1de`. The reference fallback version/changelist
-  is pinned; no dynamic version lookup was added. Protocol details, assumptions and
-  deliberate differences are documented in `docs/antigravity.md`.
-- Completed onboarding without a usable project performs at most three read-only
-  discovery rechecks. No empty/hardcoded project is accepted. Only explicit login
-  onboards; inference/refresh and Codex behavior are unchanged. OAuth client acquisition,
-  PKCE, callback state validation, stable identity and credential publication remain intact.
-- Sanitized CLI/tracing diagnostics report operation, host, status, selected-tier
-  category, done state and project field types, never response values or identifiers.
-  Unknown tiers are redacted. Project errors distinguish transport, HTTP/provider,
-  malformed/oversized response, timeout and missing project.
-- Implementation and required local verification are complete. No existing credentials,
-  installed binaries, services or authenticated provider integration were touched.
+- Claude Web is available as an explicit `claude-web` model policy. The account
+  command accepts a browser session key on stdin, verifies account and chat
+  organization identity, and publishes through the existing atomic
+  generation-aware store.
+- Replaced the Claude Web adapter with the [Clewdr HTTP flow](claude-web.md#http-flow)
+  from v0.13.8 at `14824f4eae60cedb76f06ee8a235e94d87712f04`. It verifies session
+  identity on `api.anthropic.com`, creates a temporary chat, updates thinking
+  settings, optionally uploads base64 images and posts the transcript as a text
+  attachment. It translates both `messages` and `raw` SSE modes.
+- Client tools and structured output are unsupported by the new adapter. A
+  definite HTTP 401 can reselect an account. Permission responses, generic 429,
+  transport and stream failures terminate the attempt.
+- The live organizations response supplies a numeric `id` and a separate string
+  `uuid`. Session import and inference use the `uuid`. The loopback fixture
+  covers this response shape.
+- Completion size is checked before creating the chat or uploading files. SSE
+  uses the upstream idle timeout and preserves provider refusal, pause and
+  context-limit stop reasons.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| Focused synthetic AGY login tests, locked/offline | PASS: all 21 cases in the final full suite; diagnostics assert exact formatter bytes shared by tracing and CLI errors |
-| Concurrent fast AGY regressions | PASS: 30 repeated runs of 17 tests (510 executions); initial flaky tracing-capture test replaced by deterministic formatter assertions |
-| `cargo fmt --check` / diff whitespace | PASS |
+| `cargo fmt --check` and `git diff --check` | PASS |
 | `cargo clippy --all-targets --all-features --locked --offline -- -D warnings` | PASS |
-| `cargo test --locked --offline -- --include-ignored` | PASS: 268 synthetic/unit/integration tests, including ignored localhost contracts |
+| `cargo test --locked --offline -- --include-ignored` | PASS, 277 tests including nine Claude Web contracts with synthetic state |
 | `cargo build --release --locked --offline` | PASS |
-| Local release CLI help | PASS: retry flags verified without authentication or state access |
-| Authenticated live AGY login/provisioning | NOT RUN: no authorization; passing mocks cannot establish that the reported account issue is resolved |
-| Docker image/smoke | NOT RUN: no Docker changes |
+| Authenticated Claude Web text | PASS, session import and buffered `/v1/messages` generation with `claude-sonnet-4-6`. Used disposable state and a random loopback port. State removed and proxy stopped. |
+| Live streaming and image uploads | NOT RUN, covered by synthetic loopback checks |
 
 ## Next
 
-- User can explicitly retry login using the local release build and the same state
-  directory/account name; exact commands are in `docs/antigravity.md`. No installed
-  binary or service replacement is part of this change.
-- Provider/account causes of completed onboarding without a project remain unconfirmed.
-  If retry fails, inspect only the sanitized error chain. Successful mocks do not
-  establish live managed-project provisioning; authenticated verification requires
-  separate authorization.
+- Live streaming and upload checks require separate authorized requests.
+  Agent clients that send tools need a provider that implements client tool calls.

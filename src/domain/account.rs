@@ -82,7 +82,7 @@ pub struct LoginTicket {
 #[derive(Debug, thiserror::Error)]
 pub enum SelectionError {
     #[error(
-        "No signed-in account is available. Run: llm-proxy accounts add PROVIDER --name NAME (codex or agy)"
+        "No signed-in account is available. Run: llm-proxy accounts add PROVIDER --name NAME (codex, agy, or claude-web)"
     )]
     NoAccounts,
     #[error("All accounts have exhausted their quota; retry in {retry_after} seconds")]

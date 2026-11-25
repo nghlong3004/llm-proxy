@@ -253,6 +253,8 @@ pub struct GenerationRequest {
     pub tool_choice: ToolChoice,
     pub parallel_tools: bool,
     pub effort: Option<ReasoningEffort>,
+    pub thinking: bool,
+    pub max_output_tokens: Option<u32>,
     pub output_format: Option<Value>,
     pub stream: bool,
     pub compact: bool,
@@ -269,6 +271,9 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    PauseTurn,
+    Refusal,
+    ModelContextWindowExceeded,
 }
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {

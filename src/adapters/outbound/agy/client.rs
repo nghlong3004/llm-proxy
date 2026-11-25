@@ -2,7 +2,10 @@
 use super::{error, reasoning::ReasoningSigner, request, stream::Translator};
 use crate::{
     accounts::{Credential, Store},
-    adapters::outbound::{http::read_bounded, sse::Decoder},
+    adapters::outbound::{
+        http::{encode_bounded, read_bounded},
+        sse::Decoder,
+    },
     authentication::{AuthClient, RefreshError},
     config::Config,
     domain::{
@@ -138,7 +141,7 @@ impl Agy {
                 &signer,
                 &prepared_context,
             )?;
-            let body = super::encode_bounded(&value, MAX_REQUEST_BYTES).ok_or_else(|| {
+            let body = encode_bounded(&value, MAX_REQUEST_BYTES).ok_or_else(|| {
                 ProxyError::invalid("AGY request exceeds 32 MiB or cannot be encoded")
             })?;
             let session = value

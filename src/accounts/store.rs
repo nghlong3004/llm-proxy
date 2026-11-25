@@ -139,7 +139,8 @@ impl Store {
         if credential.subject.is_empty()
             || credential.account_id.is_empty()
             || credential.access_token.is_empty()
-            || credential.refresh_token.is_empty()
+            || (provider != crate::config::CLAUDE_WEB_PROVIDER
+                && credential.refresh_token.is_empty())
         {
             bail!("Incomplete account credential");
         }
