@@ -248,13 +248,16 @@ spaces. `rename` updates the display name and preserves the account ID, credenti
 
 `accounts use` saves the active account for that account's provider. A running proxy
 sharing the state directory sees the selection on the next request to that provider,
-and the selection survives restart. `accounts status` marks it with `* active`.
+and the selection survives restart. The Vietnamese `accounts status` table lists
+that account first within its provider and marks it with `*`.
 The account pool skips unavailable accounts and normal failover still applies. After
 failover, the replacement stays active while healthy.
 
 `status` is offline unless `--refresh` is explicit. It shows observation age/source;
 cached data may be stale. `unknown` and `unsupported` are not reported zeroes. Provider
-quota windows can differ: no universal five-hour/weekly window is assumed. If refresh
+quota windows can differ. The table orders the main windows from shortest to longest
+and prints each window's usage and reset countdown. Additional windows follow the
+main windows. The JSON format exposes the same structured fields as before. If refresh
 fails, cached data is still printed with the error and the command returns nonzero.
 AGY live refresh currently reports unsupported rather than fabricated usage.
 

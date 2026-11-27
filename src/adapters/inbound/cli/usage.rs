@@ -1,9 +1,7 @@
 //! Allowlisted JSON compatibility and bounded, terminal-safe usage presentation.
 use crate::{
     accounts::{AccountStatus, Registry},
-    domain::account_usage::{
-        AccountUsageView, Metric, ResetOutcome, ResetReport, StatusReport, UsageSource,
-    },
+    domain::account_usage::{Metric, ResetOutcome, ResetReport},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -26,161 +24,6 @@ pub(super) fn terminal(value: &str) -> String {
         safe.push_str("...");
     }
     safe
-}
-
-pub(super) fn status_table(report: &StatusReport, refresh: bool, now: u64) -> String {
-    if report.accounts.is_empty() {
-        return "No accounts for this selection. Run: llm-proxy accounts add codex --name personal\n"
-            .into();
-    }
-    let mut groups: BTreeMap<&str, Vec<&AccountUsageView>> = BTreeMap::new();
-    for account in &report.accounts {
-        groups.entry(&account.provider).or_default().push(account);
-    }
-    let mut text = String::new();
-    for (provider, accounts) in groups {
-        text.push_str(&format!("Provider: {}\n", terminal(provider)));
-        for account in accounts {
-            text.push_str(&format!(
-                "{} {}  {}\n  Status: {}\n",
-                if account.active {
-                    "* active"
-                } else {
-                    "  account"
-                },
-                terminal(&account.id),
-                terminal(&account.name),
-                account_status(&account.status, now),
-            ));
-            let source = match account.observation.source {
-                UsageSource::Inference => "inference",
-                UsageSource::Live => "live",
-                UsageSource::LegacyUnknown => "legacy/unknown",
-            };
-            let age = match account.observation.observed_at {
-                Some(at) if at <= now => format!("{}s ago", now - at),
-                _ => "unknown age".into(),
-            };
-            let freshness = if refresh
-                && account.refresh_error.is_none()
-                && account.observation.source == UsageSource::Live
-            {
-                "refreshed"
-            } else {
-                "cached / possibly stale"
-            };
-            text.push_str(&format!(
-                "  Observation: {freshness}; source={source}; {age}\n"
-            ));
-            text.push_str(&format!(
-                "  Capabilities: live-read={}, banked-reset={}\n",
-                account.capabilities.live_read, account.capabilities.reset,
-            ));
-            match &account.usage.windows {
-                Metric::Known(windows) if windows.is_empty() => {
-                    text.push_str("  Windows: none reported\n");
-                }
-                Metric::Known(windows) => {
-                    for window in windows.iter().take(64) {
-                        let used = window
-                            .used_percent
-                            .filter(|v| v.is_finite())
-                            .map_or_else(|| "unknown".into(), |v| format!("{v:.1}%"));
-                        let duration = window.duration_seconds.map_or_else(
-                            || "unknown duration".into(),
-                            |seconds| format!("{seconds}s duration"),
-                        );
-                        let reset = window.reset_at.map_or_else(
-                            || "unknown reset time".into(),
-                            |at| {
-                                if at > now {
-                                    format!("resets in {}s (Unix {at})", at - now)
-                                } else {
-                                    format!("reset time passed (Unix {at})")
-                                }
-                            },
-                        );
-                        text.push_str(&format!(
-                            "  Window: {} [{}; scope={}]: used {used}; {duration}; {reset}\n",
-                            terminal(&window.label),
-                            terminal(&window.id),
-                            terminal(&window.scope),
-                        ));
-                    }
-                    if windows.len() > 64 {
-                        text.push_str("  Further windows omitted; use --output-format json.\n");
-                    }
-                }
-                Metric::Unknown => text.push_str("  Windows: unknown\n"),
-                Metric::Unsupported => text.push_str("  Windows: unsupported\n"),
-            }
-            match &account.usage.prepaid_credits {
-                Metric::Known(credits) => text.push_str(&format!(
-                    "  Prepaid credits: balance={}; has-credits={}; unlimited={}; spend-blocked={}\n",
-                    metric(&credits.balance),
-                    optional_bool(credits.has_credits),
-                    optional_bool(credits.unlimited),
-                    optional_bool(credits.spend_blocked),
-                )),
-                Metric::Unknown => text.push_str("  Prepaid credits: unknown\n"),
-                Metric::Unsupported => text.push_str("  Prepaid credits: unsupported\n"),
-            }
-            match &account.usage.reset_credits {
-                Metric::Known(credits) => text.push_str(&format!(
-                    "  BANKED resets: {}; earliest expiry={}\n",
-                    metric(&credits.available),
-                    credits
-                        .earliest_expiry
-                        .as_deref()
-                        .map(terminal)
-                        .unwrap_or_else(|| "unknown".into()),
-                )),
-                Metric::Unknown => text.push_str("  BANKED resets: unknown\n"),
-                Metric::Unsupported => text.push_str("  BANKED resets: unsupported\n"),
-            }
-            text.push_str(&format!(
-                "  Ordinary usage allowed: {}\n",
-                optional_bool(account.usage.ordinary_usage_allowed),
-            ));
-            if let Some(error) = account.refresh_error {
-                text.push_str(&format!(
-                    "  Refresh FAILED: {error}. Cached data above was preserved.\n"
-                ));
-            }
-            if let Some(warning) = account.warning {
-                text.push_str(&format!("  Warning: {warning}\n"));
-            }
-            if let Some(id) = &account.pending_reset_id {
-                text.push_str(&format!(
-                    "  Unresolved reset request: {}; do not start a new reset.\n",
-                    terminal(id),
-                ));
-            }
-        }
-    }
-    text
-}
-
-fn account_status(status: &AccountStatus, now: u64) -> String {
-    match status {
-        AccountStatus::Available => "available".into(),
-        AccountStatus::NeedsLogin => "sign in again".into(),
-        AccountStatus::QuotaExhausted { reset_at } if *reset_at <= now => {
-            "local cooldown elapsed; provider availability not yet confirmed".into()
-        }
-        AccountStatus::QuotaExhausted { reset_at } => format!(
-            "quota exhausted; scheduled reset in {}s (Unix {reset_at})",
-            reset_at.saturating_sub(now),
-        ),
-    }
-}
-
-fn optional_bool(value: Option<bool>) -> &'static str {
-    match value {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unknown",
-    }
 }
 
 fn metric(value: &Metric<impl std::fmt::Display>) -> String {
@@ -295,26 +138,7 @@ pub(super) fn legacy_json(registry: &Registry) -> serde_json::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::account_usage::{
-        PrepaidCredits, ResetCredits, UsageCapabilities, UsageData, UsageError, UsageObservation,
-        UsageWindow,
-    };
-
-    fn account() -> AccountUsageView {
-        AccountUsageView {
-            id: "account".into(),
-            name: "personal".into(),
-            provider: "provider".into(),
-            active: true,
-            status: AccountStatus::Available,
-            capabilities: UsageCapabilities::default(),
-            usage: UsageData::default(),
-            observation: UsageObservation::default(),
-            refresh_error: None,
-            warning: None,
-            pending_reset_id: None,
-        }
-    }
+    use crate::domain::account_usage::UsageError;
 
     #[test]
     fn terminal_labels_are_bounded_and_cannot_emit_controls() {
@@ -329,83 +153,6 @@ mod tests {
         assert_eq!(metric(&Metric::Known(0)), "0");
         assert_eq!(metric(&Metric::<u64>::Unknown), "unknown");
         assert_eq!(metric(&Metric::<u64>::Unsupported), "unsupported");
-    }
-
-    #[test]
-    fn status_shows_provider_defined_windows_and_preserves_failed_refresh_data() {
-        let mut account = account();
-        account.usage = UsageData {
-            windows: Metric::Known(vec![UsageWindow {
-                id: "monthly".into(),
-                label: "Monthly\x1b[2J".into(),
-                scope: "workspace".into(),
-                duration_seconds: Some(2_592_000),
-                used_percent: Some(0.0),
-                reset_at: Some(200),
-            }]),
-            prepaid_credits: Metric::Known(PrepaidCredits {
-                balance: Metric::Known("0".into()),
-                unlimited: Some(true),
-                spend_blocked: Some(false),
-                ..PrepaidCredits::default()
-            }),
-            reset_credits: Metric::Known(ResetCredits {
-                available: Metric::Known(0),
-                earliest_expiry: Some("2027-01-01".into()),
-            }),
-            ordinary_usage_allowed: None,
-        };
-        account.refresh_error = Some(UsageError::Transport);
-        let text = status_table(
-            &StatusReport {
-                accounts: vec![account],
-                has_errors: true,
-            },
-            true,
-            100,
-        );
-        for expected in [
-            "Provider: provider",
-            "* active",
-            "Monthly",
-            "used 0.0%",
-            "2592000s duration",
-            "resets in 100s",
-            "balance=0",
-            "unlimited=yes",
-            "spend-blocked=no",
-            "BANKED resets: 0",
-            "2027-01-01",
-            "possibly stale",
-            "unknown age",
-            "Refresh FAILED",
-            "Cached data above was preserved",
-        ] {
-            assert!(text.contains(expected), "missing {expected}: {text}");
-        }
-        assert!(!text.contains('\x1b'));
-        assert!(!text.contains("5h"));
-    }
-
-    #[test]
-    fn missing_windows_are_not_fabricated_and_providers_are_grouped() {
-        let first = account();
-        let mut other = account();
-        other.provider = "another".into();
-        other.usage = UsageData::unsupported();
-        let text = status_table(
-            &StatusReport {
-                accounts: vec![first, other],
-                has_errors: false,
-            },
-            false,
-            100,
-        );
-        assert!(text.contains("Provider: another"));
-        assert!(text.contains("Provider: provider"));
-        assert!(text.contains("Windows: unknown"));
-        assert!(text.contains("Windows: unsupported"));
-        assert!(!text.contains("0.0%"));
     }
 
     #[test]

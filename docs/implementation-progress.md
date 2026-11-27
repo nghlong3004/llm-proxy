@@ -2,6 +2,9 @@
 
 ## State
 
+- `status` and `accounts status` display Vietnamese account cards grouped by
+  provider. The active account comes first. Alerts precede quota windows, each
+  with its own reset countdown. The JSON format keeps the existing schema.
 - Accounts can be renamed, removed and selected by name. New labels must be unique
   across providers in the same state directory. Existing ambiguous labels can be
   resolved with `--id`. Rename preserves credentials and quota metadata.
@@ -42,7 +45,8 @@
 | --- | --- |
 | `cargo fmt --check` and `git diff --check` | PASS |
 | `cargo clippy --all-targets --all-features --locked --offline -- -D warnings` | PASS |
-| `cargo test --locked --offline --no-fail-fast -- --include-ignored` | PASS, 283 tests with synthetic state and loopback upstreams. Covers account name mutations, duplicate names, hot selection, and normal failover. |
+| `cargo test --locked --offline --no-fail-fast -- --include-ignored` | PASS, 283 tests with synthetic state and loopback upstreams. Covers Vietnamese status ordering, independent quota resets, JSON compatibility, and account failover. |
+| Status CLI with synthetic accounts | PASS, inspected Vietnamese Codex and Claude Web output and verified the structured JSON on the same fixture. |
 | `cargo build --release --locked --offline` | PASS |
 | Native config copy and live switching | PASS on a disposable loopback process. All three selections updated `/health` without rewriting TOML. Long state path retained HTTP startup. No provider account or live generation was used. |
 | Authenticated Claude Web text | PASS, session import and buffered `/v1/messages` generation with `claude-sonnet-4-6`. Used disposable state and a random loopback port. State removed and proxy stopped. |
@@ -50,7 +54,7 @@
 
 ## Next
 
-- Run the updated binary for the next server process to use the account commands
-  and live provider switching. The installed binary and services were not updated.
+- Use the updated binary for Vietnamese status, account commands and live provider
+  switching. The installed binary and services were not updated.
 - Live streaming and upload checks require separate authorized requests.
   Agent clients that send tools need a provider that implements client tool calls.

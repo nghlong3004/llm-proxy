@@ -452,7 +452,7 @@ fn status_provider_filter_is_exact_and_can_select_existing_future_provider() {
             provider,
         ]);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown provider"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Provider không hợp lệ"));
     }
 }
 
@@ -460,26 +460,26 @@ fn status_provider_filter_is_exact_and_can_select_existing_future_provider() {
 fn status_table_labels_actual_accounts_and_sanitizes_terminal_sequences() {
     let dir = tempfile::tempdir().unwrap();
     synthetic_registry(dir.path());
-    let output = cli(&[
-        "--state-dir",
-        dir.path().to_str().unwrap(),
-        "accounts",
-        "status",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("Provider: codex"));
-    assert!(text.contains("Provider: future-provider"));
-    assert_eq!(text.matches("* active").count(), 2);
-    assert!(text.contains("cached"));
-    assert!(text.contains("source=inference"));
-    assert!(!text.contains('\u{1b}'));
-    assert!(!text.contains("\nlabel"));
-    assert!(!text.contains("0.0%"));
+    for command in [&["status"][..], &["accounts", "status"][..]] {
+        let mut args = vec!["--state-dir", dir.path().to_str().unwrap()];
+        args.extend_from_slice(command);
+        let output = cli(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with("CODEX\n  * "));
+        assert!(text.contains("\nFUTURE-PROVIDER\n  * "));
+        assert_eq!(text.matches("\n  * ").count(), 2);
+        assert!(text.contains("[Sẵn sàng]"));
+        assert!(text.contains("Cache từ"));
+        assert!(text.contains("(từ inference)"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("\nlabel"));
+        assert!(!text.contains("Đã dùng 0%"));
+    }
 }
 
 #[test]
@@ -674,7 +674,8 @@ fn accounts_can_be_renamed_selected_and_removed_by_name() {
     let status = accounts(&["status", "codex"]);
     assert!(status.status.success());
     let status = String::from_utf8(status.stdout).unwrap();
-    assert!(status.contains(&format!("* active {}  work new", work.id)));
+    assert!(status.contains("* work new [Sẵn sàng]"));
+    assert!(status.contains(&format!("ID {}", work.id)));
 
     let select = || server_store.select_at(&Default::default(), 100).unwrap();
     let lease = select();

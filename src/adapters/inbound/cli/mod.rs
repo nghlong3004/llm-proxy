@@ -1,4 +1,5 @@
 //! Resource/action CLI parsing and presentation, with hidden legacy account shortcuts.
+mod status;
 mod usage;
 use crate::{
     accounts::{AccountStatus, now},
@@ -29,7 +30,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Legacy shortcut for accounts status.
+    /// Xem trạng thái account.
     #[command(hide = true)]
     Status(StatusArgs),
     /// Legacy shortcut for accounts add.
@@ -65,7 +66,7 @@ enum Command {
 enum AccountsCommand {
     /// Add or renew a Codex, Antigravity (agy) or Claude Web account.
     Add(AddArgs),
-    /// Show cached account usage offline, or explicitly refresh from the provider.
+    /// Xem trạng thái, quota và lịch reset của account.
     Status(StatusArgs),
     /// Preview or redeem a BANKED reset; does not buy prepaid credits.
     ResetQuota(ResetQuotaArgs),
@@ -121,10 +122,12 @@ impl AccountTarget {
 }
 #[derive(Args)]
 struct StatusArgs {
-    /// Exact provider identifier; omit to show all existing accounts.
+    /// Lọc theo tên provider. Bỏ qua để xem tất cả account.
     provider: Option<String>,
+    /// Lấy dữ liệu mới từ provider thay vì chỉ đọc cache.
     #[arg(long)]
     refresh: bool,
+    /// Hiển thị dạng bảng hoặc JSON.
     #[arg(long, value_enum, default_value = "table", value_name = "FORMAT")]
     output_format: OutputFormat,
 }
@@ -225,13 +228,25 @@ pub async fn run() -> Result<()> {
                     output_format,
                 }),
         } => {
-            let report = bootstrap::account_status(store.await?, provider, refresh).await?;
+            let report = bootstrap::account_status(store.await?, provider, refresh)
+                .await
+                .map_err(|error| match output_format {
+                    OutputFormat::Table => anyhow::anyhow!(status::error_message(error)),
+                    OutputFormat::Json => error.into(),
+                })?;
             match output_format {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-                OutputFormat::Table => print!("{}", usage::status_table(&report, refresh, now())),
+                OutputFormat::Table => print!("{}", status::table(&report, refresh, now())),
             }
             if report.has_errors {
-                bail!("Account status includes errors; cached data is preserved above");
+                match output_format {
+                    OutputFormat::Table => {
+                        bail!("Một số account có lỗi. Xem chi tiết trong kết quả.")
+                    }
+                    OutputFormat::Json => {
+                        bail!("Account status includes errors; cached data is preserved above")
+                    }
+                }
             }
         }
         Command::Login(AddArgs {

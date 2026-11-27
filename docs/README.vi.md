@@ -102,6 +102,9 @@ dùng mapping của provider vừa chọn. [Cấu hình mapping](configuration.m
 Quản lý account theo tên bằng `llm-proxy accounts rename work work-new`,
 `llm-proxy accounts use work-new` hoặc `llm-proxy accounts remove old-backup`.
 Proxy ưu tiên account đã chọn trong provider tương ứng và tự chuyển theo quy tắc failover hiện tại.
+`llm-proxy status` hiển thị account được ưu tiên với dấu `*`. Mỗi khung quota có
+tỷ lệ đã dùng và thời gian reset riêng. Dùng `--refresh` khi cần lấy dữ liệu mới
+từ provider.
 [Lệnh quản lý account](configuration.md#accounts-and-offline-status).
 
 ## Cấu hình
