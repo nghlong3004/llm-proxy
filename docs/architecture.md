@@ -129,4 +129,5 @@ connect route, attempt and terminal events; upstream diagnostics are allowlisted
 
 Systemd/Docker deliver SIGINT with a 45-second grace period for refresh persistence.
 Docker runs UID/GID 10001 with a named volume at `/var/lib/llm-proxy`; the image seeds
-its private `state/` child through volume copy-up. Host publication remains loopback.
+its private `state/` child through volume copy-up. Compose uses host networking
+with the API listener on IPv4 loopback.

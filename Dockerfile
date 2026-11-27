@@ -22,4 +22,4 @@ USER 10001:10001
 EXPOSE 18765
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/llm-proxy"]
-CMD ["serve", "--listen-address", "0.0.0.0", "--listen-port", "18765", "--default-model", "gpt-6.1-sol"]
+CMD ["serve", "--listen-address", "127.0.0.1", "--listen-port", "18765", "--default-model", "gpt-6.1-sol"]

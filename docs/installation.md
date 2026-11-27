@@ -93,9 +93,14 @@ systemctl --user stop llm-proxy
 
 ## Docker Compose
 
-Install Docker Engine and the Docker Compose plugin using their supported
-installation instructions. No host Rust installation is required. From the source
-checkout, Compose builds the image locally:
+Use Docker Engine and the Docker Compose plugin on Linux. Compose builds the
+image from the source checkout and uses host networking. The proxy listens
+directly on the host's IPv4 loopback address. [Docker host networking](https://docs.docker.com/engine/network/drivers/host/)
+
+The default host port is `127.0.0.1:18765`. If it is occupied, set
+`LLM_PROXY_PORT=18766` in the checkout's local `.env` before starting Compose.
+Keep the same value for later updates and use that host port in the client.
+`LLM_PROXY_MODEL` overrides the example model `gpt-6.1-sol`.
 
 ```sh
 docker compose up -d --build
@@ -110,38 +115,39 @@ and used through `LLM_PROXY_STATE_DIR=/var/lib/llm-proxy/state`. Directories are
 `0700`, credential files `0600`. Keep this ownership/permissions if restoring or
 changing storage; a host bind mount does not receive the image's copy-up setup.
 
-Only `127.0.0.1:18765` is published. The wildcard listener is **inside the container**,
-not a reason to expose the unauthenticated API publicly. To change the host port,
-put `LLM_PROXY_PORT=18766` in the checkout's local `.env`, or export it in every
-terminal used for Compose. Reuse it for **every** later `up`, including updates;
-a one-command override is not persistent. Adjust health/client URLs accordingly.
-The Compose example model `gpt-6.1-sol` is not an access guarantee; set
-`LLM_PROXY_MODEL` to override it.
+### Connect a client on the host
+
+Use `http://127.0.0.1:18765` or the port set in `LLM_PROXY_PORT`. The API binds
+only to `127.0.0.1` and accepts requests directly on that socket. Requests from
+the proxy to providers follow the host's routing and VPN policy.
+[Client settings](configuration.md#client-configuration-example)
+
+### Manage the Compose deployment
 
 ```sh
 docker compose logs -f proxy  # follow logs; Ctrl+C only exits log following
 docker compose stop          # stop containers, keep state
 docker compose start         # start existing stopped containers
-docker compose down          # remove containers/network, keep named volume
+docker compose down          # remove containers, keep named volume
 ```
 
 **Do not use `docker compose down -v`: it deletes the state volume, including
 accounts and credentials.** Keep the same Compose project/volume when updating.
 
-AGY requires browser OAuth with `http://localhost:51121/oauth-callback`; it has no
-device-code flow. The supplied Compose configuration does **not** publish that
-callback, so browser login inside this container setup is unsupported. Do not
-expose the callback publicly to work around this. Native AGY setup and WSL
-localhost-forwarding considerations are in [Antigravity](antigravity.md).
+For AGY, run its browser sign-in command inside the container and open the printed
+URL in the browser on the Docker host. Its callback needs a free loopback port
+`51121`. [Antigravity setup](antigravity.md)
 
 ## Verify without contacting a provider
 
-With the server running, use another terminal:
+Check health from the host with the configured port.
 
 ```sh
 curl --fail http://127.0.0.1:18765/health
-llm-proxy accounts status  # Docker: docker compose exec proxy llm-proxy accounts status
 ```
+
+For cached account status, run `llm-proxy status` on a native installation or
+`docker compose exec proxy llm-proxy status` for Docker.
 
 Health `status: "ok"` means the HTTP process is healthy, **not** necessarily ready.
 Inspect `ready` and account counts; readiness reflects local eligibility, not a

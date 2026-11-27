@@ -8,10 +8,10 @@ llm-proxy status agy
 ```
 
 Browser OAuth uses PKCE and a state-checked callback at
-`http://localhost:51121/oauth-callback`. Use native Ubuntu/WSL for sign-in and
-keep the callback on loopback. AGY has no device-code flow and the shipped Docker
-configuration leaves this callback unpublished. Use the same state directory for
-login and serving. [Installation guide](installation.md)
+`http://localhost:51121/oauth-callback`. Use the same state directory for login and
+serving. With Linux host-network Compose, prefix the sign-in command with
+`docker compose exec proxy` and open the printed URL in the Docker host's browser.
+AGY uses browser OAuth. [Installation guide](installation.md)
 
 The proxy obtains OAuth client configuration on demand. [Client source and overrides](#provenance)
 

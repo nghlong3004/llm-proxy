@@ -153,7 +153,7 @@ Merge these keys into `env` in `~/.claude/settings.json`, preserving other setti
 }
 ```
 
-Use your published host port if different. Start a new client session after changing
+Use your configured host port if different. Start a new client session after changing
 its environment. These client variables belong to the coding agent, not the proxy
 process. `ANTHROPIC_AUTH_TOKEN=local` is a placeholder for client configuration:
 **the proxy does not authenticate incoming clients**, and does not forward that value

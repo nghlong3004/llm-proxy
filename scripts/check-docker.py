@@ -8,6 +8,7 @@ Only this script's uniquely named Compose project and volume are removed.
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import time
 import urllib.error
@@ -17,7 +18,10 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "llm-proxy-smoke-" + uuid.uuid4().hex[:12]
-ENV = {**os.environ, "LLM_PROXY_PORT": "0", "LLM_PROXY_MODEL": "gpt-6.1-sol"}
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    PORT = str(listener.getsockname()[1])
+ENV = {**os.environ, "LLM_PROXY_PORT": PORT, "LLM_PROXY_MODEL": "gpt-6.1-sol"}
 COMPOSE = [
     "docker", "compose", "--env-file", "/dev/null", "--file",
     str(ROOT / "compose.yaml"), "--project-name", PROJECT,
@@ -64,9 +68,12 @@ def start():
     compose("up", "--detach", "--no-build", "--force-recreate", "proxy")
     container = compose("ps", "--quiet", "proxy")
     details = json.loads(run(["docker", "inspect", container]))[0]
-    binding = details["NetworkSettings"]["Ports"]["18765/tcp"]
-    assert len(binding) == 1 and binding[0]["HostIp"] == "127.0.0.1", binding
-    base = "http://127.0.0.1:" + binding[0]["HostPort"]
+    assert details["HostConfig"]["NetworkMode"] == "host"
+    assert not details["HostConfig"]["PortBindings"]
+    command = details["Config"]["Cmd"]
+    assert command[command.index("--listen-address") + 1] == "127.0.0.1"
+    assert command[command.index("--listen-port") + 1] == PORT
+    base = "http://127.0.0.1:" + PORT
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         try:
@@ -129,7 +136,7 @@ def main():
         )
         assert permissions and all(line == "600 10001 10001" for line in permissions.splitlines()), permissions
         stop(container)
-        print("PASS: non-root, fresh private volume, listener overrides, HTTP, SIGINT/flush", flush=True)
+        print("PASS: non-root, private volume, direct host loopback, HTTP, SIGINT/flush", flush=True)
 
         account_id = str(uuid.uuid4())
         registry = {

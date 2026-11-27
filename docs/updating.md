@@ -77,8 +77,9 @@ docker compose up -d --build
 docker compose exec proxy llm-proxy accounts status
 ```
 
-`start` alone does not rebuild/recreate the image. Do not use `down -v`, remove the
-state volume, or switch project names accidentally: credentials must survive updates.
+During the move to host networking, Compose recreates the container and reuses its
+state volume. The configured port must be free on the host after the old container
+stops. Do not use `down -v` or switch the project name during an update.
 
 ## Verify and roll back
 
