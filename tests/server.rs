@@ -222,8 +222,8 @@ fn cancelled_token_count_keeps_admission_until_blocking_job_finishes() {
 async fn hard_quota_switches_but_generic_429_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let a = store.login("a", credential("a")).unwrap();
     let b = store.login("b", credential("b")).unwrap();
+    let a = store.login("a", credential("a")).unwrap();
     let calls = Arc::new(Mutex::new(vec![]));
     let quota = ProxyError::new(
         429,
@@ -250,10 +250,36 @@ async fn hard_quota_switches_but_generic_429_does_not() {
         config,
         registry,
     ));
+    let prefer_a = || async {
+        let path = dir.path().to_owned();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+                .arg("--state-dir")
+                .arg(path)
+                .args(["accounts", "use", "a"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    prefer_a().await;
     let response = app.clone().oneshot(req(false)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response_json(response).await["content"][0]["text"], "works");
-    assert_eq!(*calls.lock().unwrap(), vec![a.id, b.id.clone()]);
+    assert_eq!(*calls.lock().unwrap(), vec![a.id.clone(), b.id.clone()]);
+    prefer_a().await;
+    let response = app.oneshot(req(false)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![a.id, b.id.clone(), b.id.clone()]
+    );
     let fake = Fake {
         events: HashMap::from([(
             b.id.clone(),
@@ -279,7 +305,7 @@ async fn hard_quota_switches_but_generic_429_does_not() {
         app.oneshot(req(false)).await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(calls.lock().unwrap().len(), 4);
 }
 #[tokio::test]
 async fn quota_after_start_does_not_replay_or_emit_success() {

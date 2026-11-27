@@ -148,7 +148,7 @@ fn account_selection_is_scoped_to_provider_and_concurrent_adds_are_not_lost() {
         let store = store.clone();
         threads.push(std::thread::spawn(move || {
             store
-                .login("parallel", credential(&format!("u{i}"), "w"))
+                .login(&format!("parallel-{i}"), credential(&format!("u{i}"), "w"))
                 .unwrap()
         }));
     }
@@ -168,6 +168,35 @@ fn account_selection_is_scoped_to_provider_and_concurrent_adds_are_not_lost() {
             .id,
         other.id
     );
+}
+
+#[test]
+fn concurrent_logins_cannot_publish_the_same_name_across_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let tickets = ["codex", "agy"].map(|provider| store.begin_login(provider).unwrap());
+    let jobs = tickets.map(|ticket| {
+        let store = store.clone();
+        std::thread::spawn(move || store.finish_login(ticket, "shared", credential("a", "w")))
+    });
+    let [first, second] = jobs.map(|job| job.join().unwrap());
+    let (account, duplicate) = match (first, second) {
+        (Ok(account), Err(error)) | (Err(error), Ok(account)) => (account, error),
+        _ => panic!("exactly one account should claim the shared name"),
+    };
+    assert!(duplicate.to_string().contains("already in use"));
+    assert_eq!(store.list().unwrap().accounts.len(), 1);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("credentials"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let renewed = store
+        .login_for(&account.provider, "shared", credential("a", "w"))
+        .unwrap();
+    assert_eq!(renewed.id, account.id);
+    assert_ne!(renewed.generation, account.generation);
 }
 
 #[test]

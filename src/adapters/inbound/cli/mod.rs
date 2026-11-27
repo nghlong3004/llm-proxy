@@ -6,6 +6,7 @@ use crate::{
     application::account_commands,
     bootstrap,
     config::{CLAUDE_WEB_PROVIDER, PROVIDERS},
+    domain::account::AccountSelector,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -37,7 +38,7 @@ enum Command {
     /// Legacy shortcut for accounts reset-quota.
     #[command(hide = true)]
     ResetQuota(ResetQuotaArgs),
-    /// Sign in, inspect or remove subscription accounts.
+    /// Sign in and manage subscription accounts.
     Accounts {
         #[command(subcommand)]
         command: AccountsCommand,
@@ -82,11 +83,41 @@ enum AccountsCommand {
         #[arg(long, value_enum, default_value = "table", value_name = "FORMAT")]
         output_format: OutputFormat,
     },
-    /// Remove an account by full UUID or unique prefix (at least 8 characters).
-    Remove {
-        #[arg(value_name = "ACCOUNT_ID_OR_PREFIX")]
-        id: String,
+    /// Remove an account by name. UUIDs and unique ID prefixes also work.
+    Remove(AccountTarget),
+    /// Change an account's display name.
+    Rename {
+        #[command(flatten)]
+        target: AccountTarget,
+        #[arg(value_name = "NEW_NAME")]
+        new_name: String,
     },
+    /// Prefer an account for new requests to its provider.
+    Use(AccountTarget),
+}
+
+#[derive(Args)]
+struct AccountTarget {
+    #[arg(value_name = "NAME")]
+    value: String,
+    /// Match by full UUID or a unique ID prefix of at least 8 characters.
+    #[arg(long, conflicts_with = "name")]
+    id: bool,
+    /// Match only the exact name, even if it also matches an ID or ID prefix.
+    #[arg(long)]
+    name: bool,
+}
+
+impl AccountTarget {
+    fn selector(self) -> AccountSelector {
+        if self.id {
+            AccountSelector::Id(self.value)
+        } else if self.name {
+            AccountSelector::Name(self.value)
+        } else {
+            AccountSelector::NameOrId(self.value)
+        }
+    }
 }
 #[derive(Args)]
 struct StatusArgs {
@@ -312,12 +343,22 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Accounts {
-            command: AccountsCommand::Remove { id },
+            command: AccountsCommand::Remove(target),
         } => {
-            account_commands::remove(store.await?, id).await?;
-            println!(
-                "Account removed. Existing requests may finish; new requests use another account."
-            );
+            account_commands::remove(store.await?, target.selector()).await?;
+            println!("Account removed. Requests already sent may finish.");
+        }
+        Command::Accounts {
+            command: AccountsCommand::Rename { target, new_name },
+        } => {
+            account_commands::rename(store.await?, target.selector(), new_name).await?;
+            println!("Account renamed.");
+        }
+        Command::Accounts {
+            command: AccountsCommand::Use(target),
+        } => {
+            account_commands::use_account(store.await?, target.selector()).await?;
+            println!("Account preference saved.");
         }
         Command::Serve {
             default_model,

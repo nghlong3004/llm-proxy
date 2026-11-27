@@ -4,13 +4,13 @@ use crate::domain::account_usage::{
     ResetAttempt, ResetAttemptState, UsageObservation, UsageSource,
 };
 use crate::{
-    domain::account::AccountCatalog,
+    domain::account::{AccountCatalog, AccountSelector, validate_name},
     ports::account_repository::{
         AccountCommandRepository, AccountUsageRepository, InferenceAccountRepository, ResetGuard,
     },
     private_state::{atomic_bytes, lock_file, private_dir, private_open},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -41,6 +41,51 @@ impl Default for Registry {
         }
     }
 }
+
+impl Registry {
+    fn account_index(&self, selector: &AccountSelector) -> Result<usize> {
+        let (name, id) = match selector {
+            AccountSelector::Name(name) => (Some(name), None),
+            AccountSelector::Id(id) => (None, Some(id)),
+            AccountSelector::NameOrId(value) => (Some(value), Some(value)),
+        };
+        let prefix = id
+            .filter(|id| is_id_prefix(id))
+            .map(|id| id.to_ascii_lowercase());
+        ensure!(
+            name.is_some() || prefix.is_some(),
+            "Use a full account UUID or an ID prefix of at least 8 characters"
+        );
+        let mut matches = self.accounts.iter().enumerate().filter(|(_, account)| {
+            name == Some(&account.name)
+                || prefix
+                    .as_ref()
+                    .is_some_and(|prefix| account.id.starts_with(prefix))
+        });
+        let (index, _) = matches
+            .next()
+            .context("No account matches that name, ID or prefix")?;
+        ensure!(
+            matches.next().is_none(),
+            "Account selector is ambiguous. Use --id with the full account UUID"
+        );
+        Ok(index)
+    }
+
+    fn ensure_name_available(&self, name: &str, current: Option<usize>) -> Result<()> {
+        let in_use = self
+            .accounts
+            .iter()
+            .enumerate()
+            .any(|(index, account)| Some(index) != current && account.name == name);
+        ensure!(
+            !in_use,
+            "Account name is already in use. Choose a different name"
+        );
+        Ok(())
+    }
+}
+
 pub struct Lease {
     pub account: Account,
     pub credential: Credential,
@@ -133,9 +178,7 @@ impl Store {
         mut credential: Credential,
     ) -> Result<Account> {
         let provider = ticket.provider.as_str();
-        if name.trim().is_empty() || name.len() > 200 {
-            bail!("Account name must contain 1–200 bytes");
-        }
+        validate_name(name)?;
         if credential.subject.is_empty()
             || credential.account_id.is_empty()
             || credential.access_token.is_empty()
@@ -159,6 +202,7 @@ impl Store {
                 && a.subject == credential.subject
                 && a.workspace == credential.account_id
         });
+        registry.ensure_name_available(name, existing)?;
         let id = existing
             .map(|i| registry.accounts[i].id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -214,42 +258,27 @@ impl Store {
         File::open(directory)?.sync_all()?;
         Ok(())
     }
-    /// Resolve a unique UUID prefix while holding the same lock used for removal.
     pub fn remove(&self, id: &str) -> Result<()> {
-        if id.len() < 8
-            || id.len() > 36
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        {
-            bail!("Use a full account UUID or an ID prefix of at least 8 characters");
-        }
-        let prefix = id.to_ascii_lowercase();
+        self.remove_selected(&AccountSelector::Id(id.to_owned()))
+    }
+
+    fn remove_selected(&self, selector: &AccountSelector) -> Result<()> {
         let _guard = self.registry_lock()?;
         let mut registry = self.read_registry()?;
-        let mut matches = registry
-            .accounts
-            .iter()
-            .filter(|account| account.id.starts_with(&prefix));
-        let account = matches
-            .next()
-            .context("No account matches that ID or prefix")?
-            .clone();
-        if matches.next().is_some() {
-            bail!("Account ID prefix is ambiguous; use a longer prefix or the full UUID");
-        }
+        let index = registry.account_index(selector)?;
+        let account = registry.accounts.remove(index);
         let id = account.id.as_str();
         let sequence = next_operation(&mut registry)?;
         registry.identity_operations.insert(
             identity_key(&account.provider, &account.subject, &account.workspace)?,
             sequence,
         );
-        registry.accounts.retain(|a| a.id != id);
         registry.active.retain(|_, active| active != id);
         // Unpublish first; a late refresh must never resurrect a removed account.
         self.save_registry(&registry)?;
         self.cleanup_credentials(id, None)
     }
+
     fn load_lease(&self, registry: &Registry, id: &str) -> Result<Lease> {
         let account = registry
             .accounts
@@ -706,8 +735,29 @@ impl AccountCommandRepository for Store {
         Store::finish_login(self, ticket, name, credential)
     }
 
-    fn remove(&self, id: &str) -> Result<()> {
-        Store::remove(self, id)
+    fn remove(&self, selector: &AccountSelector) -> Result<()> {
+        self.remove_selected(selector)
+    }
+
+    fn rename(&self, selector: &AccountSelector, name: &str) -> Result<()> {
+        validate_name(name)?;
+        let _guard = self.registry_lock()?;
+        let mut registry = self.read_registry()?;
+        let index = registry.account_index(selector)?;
+        registry.ensure_name_available(name, Some(index))?;
+        registry.accounts[index].name = name.to_owned();
+        self.save_registry(&registry)
+    }
+
+    fn use_account(&self, selector: &AccountSelector) -> Result<()> {
+        let _guard = self.registry_lock()?;
+        let mut registry = self.read_registry()?;
+        let index = registry.account_index(selector)?;
+        let account = &registry.accounts[index];
+        registry
+            .active
+            .insert(account.provider.clone(), account.id.clone());
+        self.save_registry(&registry)
     }
 }
 
@@ -745,6 +795,13 @@ impl AccountUsageRepository for Store {
     fn try_quota_reset_lock(&self, id: &str) -> Result<Option<ResetGuard>> {
         Store::try_quota_reset_lock(self, id).map(|guard| guard.map(ResetGuard::new))
     }
+}
+
+fn is_id_prefix(value: &str) -> bool {
+    (8..=36).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 fn validate_id(id: &str) -> Result<()> {

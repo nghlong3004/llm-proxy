@@ -99,6 +99,11 @@ lấy cấu hình công khai từ reference đã ghim, kiểm tra hash và cache
 `llm-proxy use claude-web` hoặc `llm-proxy use codex`. Các request inference mới
 dùng mapping của provider vừa chọn. [Cấu hình mapping](configuration.md#switch-the-running-proxy).
 
+Quản lý account theo tên bằng `llm-proxy accounts rename work work-new`,
+`llm-proxy accounts use work-new` hoặc `llm-proxy accounts remove old-backup`.
+Proxy ưu tiên account đã chọn trong provider tương ứng và tự chuyển theo quy tắc failover hiện tại.
+[Lệnh quản lý account](configuration.md#accounts-and-offline-status).
+
 ## Cấu hình
 
 File nằm tại `<state-dir>/config.toml`; native mặc định là `$XDG_STATE_HOME/llm-proxy`

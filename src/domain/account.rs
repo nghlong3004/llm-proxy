@@ -73,6 +73,21 @@ pub struct AccountCatalog {
     pub active: BTreeMap<String, String>,
 }
 
+/// Exact display name, UUID or UUID prefix, or a single unambiguous match of either kind.
+pub enum AccountSelector {
+    Name(String),
+    Id(String),
+    NameOrId(String),
+}
+
+pub(crate) fn validate_name(name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && name.len() <= 200,
+        "Account name must contain 1–200 bytes"
+    );
+    Ok(())
+}
+
 /// Reserved before OAuth starts so an older login cannot undo a newer action.
 pub struct LoginTicket {
     pub(crate) provider: String,

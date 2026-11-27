@@ -3,7 +3,10 @@ use futures_util::future::BoxFuture;
 use llm_proxy::{
     application::{account_commands, account_usage::AccountUsageService},
     domain::{
-        account::{AccountCatalog, AccountIdentity, AccountSnapshot, AccountStatus, Credential},
+        account::{
+            AccountCatalog, AccountIdentity, AccountSelector, AccountSnapshot, AccountStatus,
+            Credential,
+        },
         account_usage::{
             Metric, ResetAttempt, ResetAttemptState, ResetCredits, ResetDispatchError,
             ResetOutcome, UsageCapabilities, UsageData, UsageError, UsageObservation, UsageRead,
@@ -92,8 +95,18 @@ impl AccountCommandRepository for Commands {
         })
     }
 
-    fn remove(&self, _: &str) -> anyhow::Result<()> {
+    fn remove(&self, _: &AccountSelector) -> anyhow::Result<()> {
         self.0.lock().unwrap().push("remove");
+        Ok(())
+    }
+
+    fn rename(&self, _: &AccountSelector, _: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push("rename");
+        Ok(())
+    }
+
+    fn use_account(&self, _: &AccountSelector) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push("use");
         Ok(())
     }
 }

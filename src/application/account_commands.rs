@@ -1,6 +1,6 @@
 //! Account command workflows, independent of CLI parsing and output formatting.
 use crate::{
-    domain::account::{AccountSnapshot, Credential},
+    domain::account::{AccountSelector, AccountSnapshot, Credential, validate_name},
     ports::account_repository::AccountCommandRepository,
 };
 use anyhow::Result;
@@ -24,10 +24,7 @@ where
     R: AccountCommandRepository + 'static,
     F: Future<Output = Result<Credential>>,
 {
-    anyhow::ensure!(
-        !name.trim().is_empty() && name.len() <= 200,
-        "Account name must contain 1–200 bytes"
-    );
+    validate_name(&name)?;
     let store = Arc::new(store);
     let login_store = store.clone();
     let ticket = tokio::task::spawn_blocking(move || login_store.begin_login(&provider)).await??;
@@ -36,6 +33,24 @@ where
     tokio::task::spawn_blocking(move || store.finish_login(ticket, &name, credential)).await?
 }
 
-pub async fn remove<R: AccountCommandRepository + 'static>(store: R, id: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || store.remove(&id)).await?
+pub async fn remove<R: AccountCommandRepository + 'static>(
+    store: R,
+    selector: AccountSelector,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || store.remove(&selector)).await?
+}
+
+pub async fn rename<R: AccountCommandRepository + 'static>(
+    store: R,
+    selector: AccountSelector,
+    name: String,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || store.rename(&selector, &name)).await?
+}
+
+pub async fn use_account<R: AccountCommandRepository + 'static>(
+    store: R,
+    selector: AccountSelector,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || store.use_account(&selector)).await?
 }

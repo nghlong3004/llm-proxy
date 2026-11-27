@@ -236,12 +236,21 @@ llm-proxy accounts status                            # cached, all existing acco
 llm-proxy accounts status codex                      # exact provider filter
 llm-proxy accounts status --output-format json       # public DTO, not credentials
 llm-proxy accounts status codex --refresh             # explicit live usage read
-llm-proxy accounts remove ACCOUNT_ID_OR_PREFIX
+llm-proxy accounts rename work work-new
+llm-proxy accounts use work-new
+llm-proxy accounts remove old-backup
 ```
 
 Repeat `add` to sign in another account or renew an existing identity. Browser sign-in
-may need a private window to choose another account. Active placement is provider-scoped
-and sticky; quota recovery does not displace a healthy active account.
+may need a private window to choose another account. Account names are case-sensitive
+and must be unique across providers in the same state directory. Quote names containing
+spaces. `rename` updates the display name and preserves the account ID, credentials and quota.
+
+`accounts use` saves the active account for that account's provider. A running proxy
+sharing the state directory sees the selection on the next request to that provider,
+and the selection survives restart. `accounts status` marks it with `* active`.
+The account pool skips unavailable accounts and normal failover still applies. After
+failover, the replacement stays active while healthy.
 
 `status` is offline unless `--refresh` is explicit. It shows observation age/source;
 cached data may be stale. `unknown` and `unsupported` are not reported zeroes. Provider
@@ -249,9 +258,11 @@ quota windows can differ: no universal five-hour/weekly window is assumed. If re
 fails, cached data is still printed with the error and the command returns nonzero.
 AGY live refresh currently reports unsupported rather than fabricated usage.
 
-`remove` accepts a full UUID or a unique prefix of at least eight characters; ambiguous
-prefixes require more characters. Quota-reset commands require a full account UUID.
-Removal unpublishes the account but does not revoke the provider's OAuth grant.
+`rename`, `use` and `remove` accept a name, full UUID or a unique ID prefix of at least
+eight characters. If legacy accounts share a name, use `accounts rename --id UUID NEW_NAME`
+to give one a unique name. Use `--name` or `--id` to specify how to match a name that
+also matches another account's UUID or prefix. Quota-reset commands require a full
+account UUID. Removal unpublishes the account and leaves OAuth grant revocation to the provider.
 
 For Docker, prefix supported commands with `docker compose exec proxy` and retain the
 same project/volume; do not use browser login through an unpublished callback.

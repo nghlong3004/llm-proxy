@@ -3,10 +3,11 @@
 - Rust 1.100.0, edition 2024, rustfmt width 100. Format macro bodies manually when
   rustfmt leaves dense statements. Follow responsibility-based `snake_case` modules.
 - CLI uses `resource action`: `accounts add <provider> --name NAME`,
-  `accounts status [provider]`, `accounts reset-quota <provider> <ACCOUNT_ID>`,
-  and `accounts remove <ACCOUNT_ID_OR_PREFIX>`. Removal accepts full UUIDs or unique
-  prefixes of at least 8 characters, resolved atomically across all providers;
-  quota resets require full UUIDs. Legacy `accounts login/list` and top-level
+  `accounts status [provider]`, `accounts rename OLD_NAME NEW_NAME`, `accounts use NAME`,
+  `accounts remove NAME`, and `accounts reset-quota <provider> <ACCOUNT_ID>`.
+  Name-based commands also match full UUIDs and unique ID prefixes of at least eight
+  characters under the registry lock. `--id` and `--name` disambiguate. Quota resets
+  require full UUIDs. Legacy `accounts login/list` and top-level
   `login/status/reset-quota` remain compatible but hidden from normal help.
   Flags use `kebab-case`; TOML uses `snake_case`; finite choices use enums.
   Login providers are `codex` (browser/device-code), `agy` (Google browser OAuth) and

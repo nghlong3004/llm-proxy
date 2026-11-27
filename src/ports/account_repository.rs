@@ -1,6 +1,8 @@
 //! Synchronous account lifecycle operations; callers offload blocking implementations.
 use crate::domain::{
-    account::{AccountCatalog, AccountSnapshot, AccountStatus, Credential, SelectionError},
+    account::{
+        AccountCatalog, AccountSelector, AccountSnapshot, AccountStatus, Credential, SelectionError,
+    },
     account_usage::{ResetAttempt, UsageObservation},
 };
 use anyhow::Result;
@@ -31,7 +33,9 @@ pub trait AccountCommandRepository: Send + Sync {
         name: &str,
         credential: Credential,
     ) -> Result<AccountSnapshot>;
-    fn remove(&self, id: &str) -> Result<()>;
+    fn remove(&self, selector: &AccountSelector) -> Result<()>;
+    fn rename(&self, selector: &AccountSelector, name: &str) -> Result<()>;
+    fn use_account(&self, selector: &AccountSelector) -> Result<()>;
 }
 
 /// Shared ownership of a repository's reset lock, released only after the last clone drops.

@@ -305,7 +305,9 @@ async fn generic_google_400_and_invalid_client_are_not_account_revocation() {
 async fn provider_mismatch_is_rejected_even_when_credential_is_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let codex = store.login("synthetic", credential(u64::MAX)).unwrap();
+    let codex = store
+        .login("synthetic-codex", credential(u64::MAX))
+        .unwrap();
     let agy = account(&store, u64::MAX);
     let google = AuthClient::agy().unwrap();
     let openai = AuthClient::with_issuer("http://127.0.0.1:1".into()).unwrap();

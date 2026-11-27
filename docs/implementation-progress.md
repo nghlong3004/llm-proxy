@@ -2,6 +2,12 @@
 
 ## State
 
+- Accounts can be renamed, removed and selected by name. New labels must be unique
+  across providers in the same state directory. Existing ambiguous labels can be
+  resolved with `--id`. Rename preserves credentials and quota metadata.
+- `accounts use NAME` persists the provider's active account for new requests. The
+  ordinary selection and failover rules skip unavailable accounts. A replacement
+  stays active while healthy. Provider selection remains independent.
 - `llm-proxy use codex|agy|claude-web` changes the provider for new inference
   on the running Unix proxy for the same state directory. The private control
   socket confirms the change. In-flight routes and account failover stay
@@ -36,7 +42,7 @@
 | --- | --- |
 | `cargo fmt --check` and `git diff --check` | PASS |
 | `cargo clippy --all-targets --all-features --locked --offline -- -D warnings` | PASS |
-| `cargo test --locked --offline -- --include-ignored` | PASS, 280 tests including live-switch CLI, model mapping and frozen-route contracts with synthetic state |
+| `cargo test --locked --offline --no-fail-fast -- --include-ignored` | PASS, 283 tests with synthetic state and loopback upstreams. Covers account name mutations, duplicate names, hot selection, and normal failover. |
 | `cargo build --release --locked --offline` | PASS |
 | Native config copy and live switching | PASS on a disposable loopback process. All three selections updated `/health` without rewriting TOML. Long state path retained HTTP startup. No provider account or live generation was used. |
 | Authenticated Claude Web text | PASS, session import and buffered `/v1/messages` generation with `claude-sonnet-4-6`. Used disposable state and a random loopback port. State removed and proxy stopped. |
@@ -44,7 +50,7 @@
 
 ## Next
 
-- Run the updated binary for the next server process before using live provider
-  switching. The prior installation does not recognize the new config table.
+- Run the updated binary for the next server process to use the account commands
+  and live provider switching. The installed binary and services were not updated.
 - Live streaming and upload checks require separate authorized requests.
   Agent clients that send tools need a provider that implements client tool calls.

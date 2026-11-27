@@ -17,7 +17,7 @@ fn resource_commands_and_flags_match_documented_convention() {
         ),
         (
             vec!["accounts", "--help"],
-            vec!["add", "status", "reset-quota", "remove"],
+            vec!["add", "status", "reset-quota", "remove", "rename", "use"],
         ),
         (
             vec!["accounts", "status", "--help"],
@@ -621,6 +621,115 @@ fn remove_accepts_unique_eight_character_prefix() {
     assert_eq!(registry["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(registry["accounts"][0]["id"], OTHER_ID);
     assert!(registry["active"].get("codex").is_none());
+}
+
+#[test]
+fn accounts_can_be_renamed_selected_and_removed_by_name() {
+    use llm_proxy::accounts::{Credential, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server_store = Store::open(dir.path()).unwrap();
+    let root = dir.path().to_str().unwrap();
+    let credential = |subject: &str| Credential {
+        subject: subject.into(),
+        account_id: "synthetic-workspace".into(),
+        access_token: "synthetic-access".into(),
+        refresh_token: "synthetic-refresh".into(),
+        id_token: None,
+        expires_at: u64::MAX,
+        generation: String::new(),
+    };
+    let personal = server_store
+        .login("personal", credential("personal"))
+        .unwrap();
+    let work = server_store.login("work", credential("work")).unwrap();
+    let agy = server_store
+        .login_for("agy", "google", credential("google"))
+        .unwrap();
+
+    let accounts = |args: &[&str]| {
+        let mut command = vec!["--state-dir", root, "accounts"];
+        command.extend_from_slice(args);
+        cli(&command)
+    };
+    let duplicate = accounts(&["rename", "work", "google"]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already in use"));
+
+    for args in [
+        &["rename", "work", "work new"][..],
+        &["use", "work new"][..],
+    ] {
+        let output = accounts(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(!accounts(&["use", "work"]).status.success());
+    let saved = Store::open(dir.path()).unwrap().list().unwrap();
+    assert_eq!(saved.active["codex"], work.id);
+    assert_eq!(saved.active["agy"], agy.id);
+    let status = accounts(&["status", "codex"]);
+    assert!(status.status.success());
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.contains(&format!("* active {}  work new", work.id)));
+
+    let select = || server_store.select_at(&Default::default(), 100).unwrap();
+    let lease = select();
+    assert_eq!(lease.account.identity(), work.identity());
+    assert_eq!(lease.account.name, "work new");
+    assert!(accounts(&["remove", "work new"]).status.success());
+    assert_eq!(select().account.id, personal.id);
+    assert_eq!(lease.credential.access_token, "synthetic-access");
+    assert!(server_store.lease(&work.id).is_err());
+}
+
+#[test]
+fn legacy_duplicate_names_and_id_collisions_require_disambiguation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = synthetic_registry(dir.path());
+    let path = dir.path().join("accounts.json");
+    registry["accounts"][0]["name"] = serde_json::json!("work");
+    registry["accounts"][1]["name"] = serde_json::json!("work");
+    let before = serde_json::to_vec(&registry).unwrap();
+    std::fs::write(&path, &before).unwrap();
+    let root = dir.path().to_str().unwrap();
+    let accounts = |args: &[&str]| {
+        let mut command = vec!["--state-dir", root, "accounts"];
+        command.extend_from_slice(args);
+        cli(&command)
+    };
+
+    for args in [
+        &["rename", "work", "unique"][..],
+        &["use", "work"][..],
+        &["remove", "work"][..],
+    ] {
+        let output = accounts(args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    assert!(
+        accounts(&["rename", "--id", OTHER_ID, CODEX_ID])
+            .status
+            .success()
+    );
+    registry["accounts"][1]["name"] = serde_json::json!(CODEX_ID);
+    let renamed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(renamed, registry);
+    let ambiguous = accounts(&["remove", CODEX_ID]);
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous"));
+    assert!(accounts(&["remove", "--name", CODEX_ID]).status.success());
+    assert!(accounts(&["use", "work"]).status.success());
+    let remaining: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(remaining["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["accounts"][0]["id"], CODEX_ID);
 }
 
 #[test]

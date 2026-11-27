@@ -65,6 +65,10 @@ validation. AGY capabilities and provenance are documented in [antigravity](anti
 ## Account lifecycle
 
 - Identity is user + workspace; selection is provider-scoped, sticky and insertion-ordered.
+- Account names are unique across providers on add and rename. Name/ID resolution
+  and registry mutations share a lock. Rename preserves the account generation.
+- Manual account selection writes the provider's existing active entry. Each request
+  reads it from the registry and uses the ordinary eligibility and failover rules.
 - Login reserves a sequence before authentication. Credentials publish before registry;
   generation checks/tombstones reject stale login, refresh and quota updates.
 - Remove unpublishes before deletion; re-login publishes before deleting old generations.

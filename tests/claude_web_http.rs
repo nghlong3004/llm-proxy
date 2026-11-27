@@ -295,12 +295,12 @@ impl Fixture {
         }
     }
 
-    async fn add(&self, cookie: &str, organization: Option<&str>) -> Account {
+    async fn add(&self, name: &str, cookie: &str, organization: Option<&str>) -> Account {
         let organization = organization.map(|id| id.parse().unwrap());
         llm_proxy::application::account_commands::login_for(
             self.store.clone(),
             "claude-web".into(),
-            "synthetic".into(),
+            name.into(),
             async {
                 Ok(self
                     .provider
@@ -393,14 +393,18 @@ async fn bootstrap_import_pins_user_workspace_and_generation() {
         .unwrap();
     assert_eq!(denied.status, 403);
 
-    let original = fixture.add("sessionKey=synthetic-one\n", None).await;
-    let renewed = fixture.add("synthetic-renewed", None).await;
+    let original = fixture
+        .add("primary", "sessionKey=synthetic-one\n", None)
+        .await;
+    let renewed = fixture.add("primary", "synthetic-renewed", None).await;
     assert_eq!(original.id, renewed.id);
     assert_eq!(renewed.subject, SUBJECT);
     assert_eq!(renewed.workspace, CHAT_ORG);
     assert_ne!(original.generation, renewed.generation);
-    let other_workspace = fixture.add("synthetic-renewed", Some(OTHER_ORG)).await;
-    let other_user = fixture.add("synthetic-two", None).await;
+    let other_workspace = fixture
+        .add("workspace", "synthetic-renewed", Some(OTHER_ORG))
+        .await;
+    let other_user = fixture.add("secondary", "synthetic-two", None).await;
     assert_ne!(renewed.id, other_workspace.id);
     assert_ne!(renewed.id, other_user.id);
     assert_eq!(other_workspace.workspace, OTHER_ORG);
@@ -410,7 +414,7 @@ async fn bootstrap_import_pins_user_workspace_and_generation() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn temporary_conversation_and_both_sse_modes_follow_clewdr_contract() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", None).await;
+    fixture.add("primary", "synthetic-one", None).await;
     fixture.take_calls();
     let mut conversation_ids = Vec::new();
 
@@ -509,7 +513,9 @@ async fn temporary_conversation_and_both_sse_modes_follow_clewdr_contract() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn image_upload_uses_selected_workspace_and_free_chats_use_provider_defaults() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", Some(OTHER_ORG)).await;
+    fixture
+        .add("workspace", "synthetic-one", Some(OTHER_ORG))
+        .await;
     fixture.take_calls();
     let mut request = text_request(false);
     request["messages"][3]["content"] = json!([
@@ -552,7 +558,7 @@ async fn image_upload_uses_selected_workspace_and_free_chats_use_provider_defaul
 #[ignore = "requires synthetic loopback sockets"]
 async fn unsupported_requests_fail_before_upstream_dispatch() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", None).await;
+    fixture.add("primary", "synthetic-one", None).await;
     fixture.take_calls();
     let mut request = text_request(false);
     request["output_config"] = json!({"format":{"type":"json_schema","schema":{"type":"object"}}});
@@ -577,7 +583,7 @@ async fn unsupported_requests_fail_before_upstream_dispatch() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn oversized_completion_payload_fails_before_creating_or_uploading() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", None).await;
+    fixture.add("primary", "synthetic-one", None).await;
     fixture.take_calls();
     let mut request = json!({
         "model": "sonnet",
@@ -598,7 +604,7 @@ async fn oversized_completion_payload_fails_before_creating_or_uploading() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn preserves_web_terminal_reasons_in_buffered_and_streamed_responses() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", None).await;
+    fixture.add("primary", "synthetic-one", None).await;
     for reason in ["pause_turn", "refusal", "model_context_window_exceeded"] {
         fixture.reply(Reply::Stop(reason));
         let (status, _, body) = fixture.send(text_request(false)).await;
@@ -625,7 +631,7 @@ async fn preserves_web_terminal_reasons_in_buffered_and_streamed_responses() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn failed_settings_and_unexpected_stream_blocks_do_not_finish_a_turn() {
     let fixture = Fixture::new().await;
-    fixture.add("synthetic-one", None).await;
+    fixture.add("primary", "synthetic-one", None).await;
     fixture.take_calls();
     *fixture.upstream.settings_failure.lock().unwrap() = Some(StatusCode::BAD_GATEWAY);
     assert_eq!(
@@ -650,8 +656,8 @@ async fn failed_settings_and_unexpected_stream_blocks_do_not_finish_a_turn() {
 #[ignore = "requires synthetic loopback sockets"]
 async fn only_definite_auth_rejection_reselects_an_account() {
     let fixture = Fixture::new().await;
-    let first = fixture.add("synthetic-one", None).await;
-    fixture.add("synthetic-two", None).await;
+    let first = fixture.add("primary", "synthetic-one", None).await;
+    fixture.add("secondary", "synthetic-two", None).await;
     fixture.take_calls();
 
     for upstream in [StatusCode::TOO_MANY_REQUESTS, StatusCode::FORBIDDEN] {

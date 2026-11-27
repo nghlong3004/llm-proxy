@@ -105,6 +105,11 @@ Switch the running proxy with `llm-proxy use agy`, `llm-proxy use claude-web`,
 or `llm-proxy use codex`. Subsequent inference uses the selected provider's model
 mapping. [Live switching and mapping](docs/configuration.md#switch-the-running-proxy).
 
+Manage accounts by name with `llm-proxy accounts rename work work-new`,
+`llm-proxy accounts use work-new`, or `llm-proxy accounts remove old-backup`.
+The selected account is tried first for its provider and normal failover still applies.
+[Account commands](docs/configuration.md#accounts-and-offline-status).
+
 ## Configuration
 
 Configuration lives in `<state-dir>/config.toml`; the native default is
