@@ -1,15 +1,12 @@
 # Claude Web
 
-`claude-web` is an outbound provider for the Claude.ai web service. It uses an
-existing authenticated session and the proxy's Anthropic Messages endpoint.
-The adapter follows Clewdr v0.13.8 and sends private web requests to
-`https://api.anthropic.com/`.
+`claude-web` uses an existing Claude.ai session to serve Anthropic Messages
+requests through the private web API at `https://api.anthropic.com/`.
 
 ## Add a session and route a model
 
-Import the `sessionKey` belonging to your own Claude.ai browser session. Pass the
-value, or `sessionKey=<value>`, on stdin. This Bash command reads a pasted value
-with terminal echo disabled.
+Import your Claude.ai `sessionKey` on stdin as a bare value or
+`sessionKey=<value>`. This Bash example disables terminal echo.
 
 ```bash
 (
@@ -20,20 +17,14 @@ with terminal echo disabled.
 llm-proxy accounts status claude-web
 ```
 
-The proxy verifies the authenticated account UUID through `GET /api/bootstrap`
-and looks up chat organizations. By default it picks the chat organization with
-the most advertised capabilities. Pass `--organization UUID` to pick an
-eligible organization explicitly. Reimporting a session for the same account and
-organization replaces its credential generation atomically. Reimport on session
-expiry. The proxy reuses the pinned account and organization on each request.
+The proxy verifies account and organization identity. It picks the chat organization
+with the most advertised capabilities by default. Use `--organization UUID` to select
+an eligible organization. Reimport an expired session to renew the credentials for
+the same account and organization.
 
-Add a route in the same state's `config.toml`. This example keeps Codex as the
-default and sends `sonnet` to Claude Web.
+Merge this route into the same state's `config.toml`.
 
 ```toml
-default_provider = "codex"
-default_model = "gpt-6.1-sol"
-
 [aliases]
 sonnet = "claude-sonnet-4-6"
 
@@ -41,11 +32,11 @@ sonnet = "claude-sonnet-4-6"
 provider = "claude-web"
 ```
 
-To use Claude Web as the default, set `default_provider = "claude-web"` and
-`default_model = "claude-sonnet-4-6"` above. If using Claude Code action review,
-route it explicitly to a provider that supports structured output, as shown in
-[configuration](configuration.md#action-review--auto-mode-routing).
-Run `llm-proxy serve` with the same state directory before sending the text request.
+Set `default_provider = "claude-web"` and `default_model = "claude-sonnet-4-6"` if
+Claude Web should be the default. Use a supporting provider for Claude Code
+action review. [Action-review routing](configuration.md#action-review--auto-mode-routing)
+
+Start `llm-proxy serve` with the same state directory and try a text request.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:18765/v1/messages \
@@ -53,15 +44,15 @@ curl --fail-with-body http://127.0.0.1:18765/v1/messages \
   -d '{"model":"sonnet","max_tokens":128,"messages":[{"role":"user","content":"Reply with hello."}]}'
 ```
 
-Add `"stream":true` for SSE. Register a model ID enabled for your organization.
-For paid chat organizations, the canonical model is sent to Anthropic. For free
-chat organizations, Anthropic chooses the default model. The client response
-uses the model alias from the request.
+Add `"stream":true` for SSE. Paid chat organizations send the configured canonical
+model. Anthropic selects the model for free chat organizations. Responses retain
+the client's requested alias.
 
 ## HTTP flow
 
-Each request checks the session with `GET /api/bootstrap` and
-`GET /api/organizations`. It then creates a temporary chat with
+Each request checks the pinned session with `GET /api/bootstrap` and
+`GET /api/organizations`. Organization responses may contain both a numeric `id`
+and a string `uuid`. Chat requests use the `uuid`. The adapter creates a temporary chat with
 `POST /api/organizations/{org}/chat_conversations` and a fresh UUID. A `PUT`
 to the conversation sets `settings.paprika_mode`. Base64 images are uploaded as
 multipart files to `POST /api/{org}/upload`. The proxy sends the resulting file
@@ -81,10 +72,11 @@ private account storage. Requests carry `Origin` and the conversation's
 | Tools and structured output | Client tools, tool history, hosted search, structured output and action review are unsupported. Route requests that need those features to another configured provider. |
 | Usage | Upstream token fields are used when present. The proxy's count-tokens route uses its local estimate. Account usage refresh and quota resets are unsupported. |
 
-The adapter checks each setup response before completion. A definite HTTP 401 can
-reselect an account and mark the rejected credential generation as needing
-login. A permission response, browser challenge, generic HTTP 429, transport
-failure or incomplete SSE frame ends the attempt. Requests use direct HTTPS.
+The adapter bounds the completion body before creating a chat or uploading images.
+SSE uses the upstream idle timeout and preserves refusal, pause and context-limit
+stop reasons. A definite HTTP 401 can reselect an account and mark the rejected
+generation as needing login. Permission responses, browser challenges, generic
+HTTP 429, transport failures and incomplete SSE frames end the attempt.
 
 ## Provenance and checks
 

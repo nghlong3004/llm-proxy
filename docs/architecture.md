@@ -56,11 +56,9 @@ Provider routing precedence is explicit review provider, then the effective cano
 model's provider policy, then `default_provider` until a live provider is selected.
 Explicit native Claude model registrations override generic Claude-family aliases.
 Provider overrides are applied before Codex service-tier suffix normalization; the
-original request model remains the client-facing response identity. Omitted reasoning
-effort differs from an explicit finite effort value: Codex applies the legacy medium
-default centralized in config, while AGY currently rejects explicit effort before account selection.
-Token count only recognizes the client model; it does not run generation capability
-validation. AGY capabilities and provenance are documented in [antigravity](antigravity.md).
+original request model remains the client-facing response identity. Token count uses
+model recognition without generation capability validation. Provider-specific effort
+policies are in [Codex](codex.md#model-and-execution-options) and [Antigravity](antigravity.md#current-limits-and-operational-notes).
 
 ## Account lifecycle
 
@@ -75,17 +73,13 @@ validation. AGY capabilities and provenance are documented in [antigravity](anti
   Existing leases retain credentials in memory; cleanup failure does not roll back login.
 - Registry locks cover atomic filesystem updates only. Account refresh locks span the
   refresh transaction, which survives client cancellation and drains on shutdown.
-  `authentication/oauth.rs` owns this lifecycle and generation-safe publication;
+  `authentication/oauth.rs` owns this lifecycle and generation-safe publication.
   `codex.rs` and `agy.rs` own their grants, wire formats and revocation semantics.
-  AGY lazily resolves its OAuth client from an integrity-pinned, data-only public
-  reference cached in the selected private state; a complete environment pair can
-  override it. No client values are embedded in source/fixtures, and construction
-  or offline status never downloads configuration.
+  [AGY OAuth client source and cache](antigravity.md#provenance)
 - Confirmed quota or definite credential rejection can switch accounts before output;
   removed/changed accounts can reselect before dispatch. Never replay uncertain work
   or events already emitted. Quota reset does not displace a healthy active account.
-
-- Quota reset locks cross the repository boundary as opaque cloneable RAII guards;
+- Quota reset locks cross the repository boundary as opaque cloneable RAII guards.
   blocking journal/reconciliation jobs retain a guard until completion even if their
   async waiter is cancelled. Raw filesystem handles never enter application code.
 - Legacy account-list JSON is formatted from the concrete registry at the
@@ -95,28 +89,22 @@ validation. AGY capabilities and provenance are documented in [antigravity](anti
 
 ## Account telemetry and manual resets
 
-`accounts status [provider]` reads cached registry metadata without credentials, model config,
-HTTP setup or eligibility changes. An optional account-usage port provides native
-snapshot decoding, live reads and reset capabilities independently of inference.
-Bootstrap wires it; application filters providers and orchestrates bounded refreshes;
-CLI renders allowlisted DTOs. Windows are provider-defined; unknown, unsupported,
-known zero, unlimited, stale observations and read errors remain distinct.
+The account-usage port supplies cache decoding, live reads and resets independently
+of inference. Bootstrap wires implementations, the application filters providers and
+bounds refresh work, and the CLI renders allowlisted DTOs. Offline status reads metadata
+without loading credentials, model configuration or HTTP clients or changing eligibility.
 
 `accounts status --refresh` explicitly uses proxy-owned OAuth and stores observed usage only
 for the captured generation. Authoritative live `ordinary_usage_allowed=true` also
 clears a captured quota-exhausted state via generation/status-revision checks, so
 resets performed outside the proxy can be recognized manually. It never clears
 NeedsLogin, changes active placement, or overwrites a newer status observation.
-Missing/false availability, read errors and cached observations do not recover quota;
-percentages never mark exhaustion. There is no background polling. Codex uses a
-separate account API base; its verified backend contract and source pin are documented
-beside the adapter. No Codex CLI process is started.
+Missing/false availability, read errors and cached observations do not recover quota.
+Percentages never mark exhaustion. Reads are explicit. [Codex account API](codex.md#usage-and-quota-resets)
 
-`accounts reset-quota` requires one provider/account and explicit `--yes`. It consumes a banked
-reset, not a prepaid-credit purchase. A private atomic journal reserves the logical
-request UUID before dispatch; a separate cross-process lock serializes each account's
-resets. Uncertain dispatch remains pending/unknown and blocks a new key; only an
-explicit retry reuses the recorded key. Backend idempotency retention is not promised.
+A private atomic journal reserves the reset request UUID before dispatch. A separate
+cross-process lock serializes each account's resets. An uncertain dispatch remains
+pending and blocks a new key. Explicit retry reuses the recorded key.
 Confirmed results survive failed follow-up reads. Only authoritative post-reset
 availability can clear captured quota via generation/status-revision compare-and-set;
 it never clears revoked authentication, resurrects accounts or steals active placement.

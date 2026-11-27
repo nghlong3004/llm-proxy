@@ -2,6 +2,10 @@
 
 [Project overview](../README.md) · [Installation](installation.md) · [Updating](updating.md)
 
+[State directory](#state-directory) · [Model routing](#model-routing) ·
+[Claude Code setup](#client-configuration-example) · [Account commands](#accounts-and-offline-status) ·
+[Quota resets](#quota-reset-and-uncertain-outcomes)
+
 ## State directory
 
 All commands sharing accounts must use the same private state directory:
@@ -56,20 +60,8 @@ match versioned IDs such as `claude-sonnet-4-6[1m]`. Models declared for the sel
 provider can also be used directly. An unmapped request with no model on the
 selected provider returns an error.
 
-The example uses these model mappings:
-
-| Claude Code | Codex | AGY | Claude Web |
-| --- | --- | --- | --- |
-| Sonnet | `gpt-6.2-sol` | `claude-sonnet-5-5` | `claude-sonnet-5-5` |
-| Opus | `gpt-6.2-astra` | `claude-opus-5-5` | `claude-opus-5-5` |
-| Haiku | `gpt-6-luna` | `gemini-4-hydrogen` | `claude-haiku-5-5` |
-
-Model access depends on the signed-in account. AGY's Gemini route handles text
-and images. Claude Web and AGY retain their documented feature limits, so a
-request for unsupported tools or structured output can fail on the selected
-provider. [OpenAI model selection](https://developers.openai.com/api/docs/guides/model-selection),
-[Google Antigravity models](https://antigravity.google/docs/models),
-[Claude model menu](https://support.claude.com/en/articles/8664678-change-the-model-effort-and-thinking-settings).
+Use models your account can access. The example file includes Sonnet, Opus and
+Haiku mappings for all three providers. [Example configuration](../config.example.toml)
 
 For Docker, run the command inside the proxy container with the same state
 directory. The Compose service can be reached with
@@ -128,49 +120,13 @@ It never automatically moves AGY requests to Codex, or vice versa.
 
 ### Codex execution options
 
-```toml
-[models."gpt-6.1-sol"]
-responses_lite = false
-# search_model = "another-account-supported-search-model"
-```
-
-The GPT-5.6/GPT-6 families default to Responses Lite. An explicit full-lane policy can
-allow parallel tools where supported; client restrictions still apply. Codex
-`-fast`/`-ultrafast` suffixes select priority/ultrafast service tiers after the final
-provider has been selected. AGY native IDs are not rewritten using these Codex tiers.
+See the Codex guide for Lite and full lanes, service tiers, search and account usage.
+[Codex execution options](codex.md#model-and-execution-options)
 
 ### Antigravity
 
-Native browser sign-in does not require a manually supplied OAuth client pair:
-
-```sh
-llm-proxy accounts add agy --name google-personal
-llm-proxy accounts status agy
-```
-
-The localhost callback is `http://localhost:51121/oauth-callback`. AGY has no device-code
-login or automatic import of credentials from the installed Antigravity application.
-Login can onboard a managed project when necessary; discovery failure is an error,
-not a guessed project ID. Keep callback listeners on loopback. The shipped Docker
-configuration does not publish this browser callback.
-
-An uncached login/refresh acquires public OAuth client configuration from an
-integrity-pinned reference and caches it privately in the selected state directory.
-Complete `LLM_PROXY_AGY_CLIENT_ID` and `LLM_PROXY_AGY_CLIENT_SECRET` environment overrides
-are optional; partial or empty overrides fail. Do not put client secrets in TOML, Git
-or client settings. See [the source, hash and trust boundary](antigravity.md#provenance).
-
-AGY supports only the documented subset. In particular, **omit reasoning effort**:
-explicit `output_config.effort` or `reasoning_effort` returns
-`unsupported_reasoning_effort` before account selection/dispatch, including explicit
-`none` or `medium`. Omission retains the configured thinking policy for Claude
-`-thinking` models; no unverified effort-to-budget mapping is invented. Clients that
-automatically send effort need to omit it or choose a supporting provider.
-
-Also unsupported: Gemini function tools, structured output, hosted search, compaction,
-forced tool choice, live usage and banked quota resets. Rich function schemas use
-`parametersJsonSchema`; acceptance by the internal service has not been verified live.
-See [all AGY limits](antigravity.md#current-limits-and-operational-notes).
+Use native browser sign-in and omit explicit reasoning effort from AGY requests.
+[Antigravity setup and limits](antigravity.md)
 
 ## Claude Web
 
@@ -230,79 +186,59 @@ not prove the resulting classifier is safe.
 ## Accounts and offline status
 
 ```sh
-llm-proxy accounts add codex --name personal --login-method device-code
-llm-proxy accounts add codex --name work              # browser login
-llm-proxy accounts status                            # cached, all existing accounts
-llm-proxy accounts status codex                      # exact provider filter
-llm-proxy accounts status --output-format json       # public DTO, not credentials
-llm-proxy accounts status codex --refresh             # explicit live usage read
-llm-proxy accounts rename work work-new
-llm-proxy accounts use work-new
+llm-proxy accounts add codex --name work
+llm-proxy status
+llm-proxy accounts rename work "work primary"
+llm-proxy accounts use "work primary"
 llm-proxy accounts remove old-backup
 ```
 
-Repeat `add` to sign in another account or renew an existing identity. Browser sign-in
-may need a private window to choose another account. Account names are case-sensitive
-and must be unique across providers in the same state directory. Quote names containing
-spaces. `rename` updates the display name and preserves the account ID, credentials and quota.
+Account names are case-sensitive and unique across providers in the same state
+directory. Quote names with spaces. `rename` keeps the account ID, credentials and
+quota. `remove` removes local access, and the provider manages OAuth grant revocation.
 
-`accounts use` saves the active account for that account's provider. A running proxy
-sharing the state directory sees the selection on the next request to that provider,
-and the selection survives restart. The Vietnamese `accounts status` table lists
-that account first within its provider and marks it with `*`.
-The account pool skips unavailable accounts and normal failover still applies. After
-failover, the replacement stays active while healthy.
+`accounts use` applies to the next request for that provider and survives restart.
+The Vietnamese `status` table shows the preferred account first with `*` and lists
+each quota window's reset countdown. Failover stays within the provider and can
+follow confirmed quota exhaustion, a definite credential rejection before output
+or an account change before dispatch.
 
-`status` is offline unless `--refresh` is explicit. It shows observation age/source;
-cached data may be stale. `unknown` and `unsupported` are not reported zeroes. Provider
-quota windows can differ. The table orders the main windows from shortest to longest
-and prints each window's usage and reset countdown. Additional windows follow the
-main windows. The JSON format exposes the same structured fields as before. If refresh
-fails, cached data is still printed with the error and the command returns nonzero.
-AGY live refresh currently reports unsupported rather than fabricated usage.
+Both `status` and `accounts status` read cache by default. Pass a provider name to
+filter, `--output-format json` for scripts, or `--refresh` for an authenticated usage
+read where supported. If refresh fails, the command shows cached data and returns
+a nonzero exit code.
 
-`rename`, `use` and `remove` accept a name, full UUID or a unique ID prefix of at least
-eight characters. If legacy accounts share a name, use `accounts rename --id UUID NEW_NAME`
-to give one a unique name. Use `--name` or `--id` to specify how to match a name that
-also matches another account's UUID or prefix. Quota-reset commands require a full
-account UUID. Removal unpublishes the account and leaves OAuth grant revocation to the provider.
+Use `--id UUID` for duplicate legacy names and `--name` to force an exact name
+match. A unique UUID prefix of at least eight characters works with `rename`,
+`use` and `remove`. Quota resets require a full UUID.
 
-For Docker, prefix supported commands with `docker compose exec proxy` and retain the
-same project/volume; do not use browser login through an unpublished callback.
+For Docker, prefix commands with `docker compose exec proxy`. Use the documented
+sign-in method for your provider. [Docker Compose setup](installation.md#docker-compose)
 
 ## Quota reset and uncertain outcomes
 
-Three different concepts must not be confused:
-
-- **Scheduled reset:** the provider's ordinary window recovery time.
-- **Prepaid credits:** a separate balance/spend entitlement when reported.
-- **Banked resets:** accumulated rights that an explicit reset redemption consumes.
-
-Codex banked-reset commands, where the backend/account supports them:
+The countdown in `status` shows the provider's scheduled quota reset. Prepaid
+credits are a separate balance. When supported by the Codex account, the command
+below previews or spends one banked reset.
 
 ```sh
 llm-proxy accounts reset-quota codex ACCOUNT_ID             # preview only
 llm-proxy accounts reset-quota codex ACCOUNT_ID --yes       # consume a banked reset
 ```
 
-This does not buy prepaid credits or merely wait for scheduled recovery. There is
-no automatic redemption or background usage polling. If a reset happened outside
-the proxy, run `accounts status codex --refresh`: authoritative availability may clear
-the captured local quota state without clearing `NeedsLogin`, changing the generation
-or taking over the active placement. Missing/false data or percentages alone do not
-prove recovery. Generic 429/capacity/model/network/5xx failures do not prove exhaustion.
+After a reset outside the proxy, run `llm-proxy accounts status codex --refresh`.
+The proxy clears its quota-exhausted state only when Codex confirms ordinary usage
+is allowed. Sign-in status and the active account stay as they were.
 
-A timeout after dispatch may mean the reset was consumed. Keep the reported request
-ID; do not start a new logical request. Only when deliberately reconciling/retrying
-the same operation, use:
+A timeout after dispatch may mean the reset was consumed. To retry that operation,
+reuse the reported request ID.
 
 ```sh
 llm-proxy accounts reset-quota codex ACCOUNT_ID --yes --retry REQUEST_ID
 ```
 
-Mutations are not automatically retried. Backend idempotency retention is not
-promised; follow-up or uncertain outcomes return nonzero even when a redemption may
-have succeeded. AGY banked resets are unsupported.
+The backend may expire idempotency records. If the result is uncertain or the
+follow-up check fails, the command can exit nonzero after a successful redemption.
 
 ## Legacy commands
 
