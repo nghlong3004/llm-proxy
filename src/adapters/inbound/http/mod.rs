@@ -3,7 +3,7 @@ pub mod anthropic;
 use crate::{
     application::{Application, WorkPermit},
     domain::{
-        GenerationEvent, RequestContext,
+        GenerationEvent, GenerationRequest, RequestContext,
         accumulator::Accumulator,
         error::{FailureKind, ProxyError},
     },
@@ -118,9 +118,7 @@ async fn generate_response(
     let permit = admit(&state)?;
     let headers = request.headers().clone();
     let value = read_json(&state, request).await?;
-    let purpose = state.protocol.request_purpose(&value);
-    let mut request = state.protocol.decode(value)?;
-    request.purpose = purpose;
+    let request = decode_request(state.protocol.as_ref(), value)?;
     let stream = request.stream;
     let session_id = headers
         .get("x-claude-code-session-id")
@@ -212,9 +210,19 @@ async fn count_tokens(State(state): State<AppState>, request: Request) -> Respon
 async fn token_count(state: &AppState, request: Request) -> Result<Json<Value>, ProxyError> {
     let permit = admit(state)?;
     let value = read_json(state, request).await?;
-    let request = state.protocol.decode(value)?;
+    let request = decode_request(state.protocol.as_ref(), value)?;
     let count = state.application.count_tokens(request, permit).await?;
     Ok(Json(json!({"input_tokens":count})))
+}
+
+fn decode_request(
+    protocol: &dyn ProtocolAdapter,
+    value: Value,
+) -> Result<GenerationRequest, ProxyError> {
+    let purpose = protocol.request_purpose(&value);
+    let mut request = protocol.decode(value)?;
+    request.purpose = purpose;
+    Ok(request)
 }
 async fn models(State(state): State<AppState>) -> Json<Value> {
     let models = state

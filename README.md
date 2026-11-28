@@ -64,4 +64,4 @@ unencrypted credentials.
 Report problems with the version or revision, deployment method and a redacted
 error. [Open an issue](https://github.com/nghlong3004/llm-proxy/issues)
 
-[MIT license and attribution](LICENSE)
+[MIT license and third-party notices](LICENSE)

@@ -2,9 +2,10 @@
 name = "llm-proxy"
 version = "0.1.0"
 edition = "2024"
+default-run = "llm-proxy"
 rust-version = "1.100"
 description = "Local Anthropic Messages proxy with native providers and account routing"
-license = "MIT"
+license = "MIT AND Apache-2.0"
 publish = false
 
 [dependencies]

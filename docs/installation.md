@@ -24,7 +24,7 @@ sudo apt-get update
 sudo apt-get install -y build-essential pkg-config cmake curl ca-certificates
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0
 . "$HOME/.cargo/env"
-cargo install --path . --locked --root "$HOME/.local"
+cargo install --path . --locked --root "$HOME/.local" --bin llm-proxy
 export PATH="$HOME/.local/bin:$PATH"
 ```
 

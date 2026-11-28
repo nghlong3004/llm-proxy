@@ -3,6 +3,7 @@ pub mod account_commands;
 mod account_failover;
 pub mod account_usage;
 pub mod request_routing;
+mod tool_output;
 
 use crate::{
     config::Config,
@@ -106,9 +107,15 @@ impl Application {
         let store = self.store.clone();
         let provider_name = route.provider.clone();
         let preparation_permit = permit.clone();
-        let account = tokio::task::spawn_blocking(move || {
+        let compaction = self.config.tool_result_compaction;
+        let (account, request) = tokio::task::spawn_blocking(move || {
             let _permit = preparation_permit;
-            store.select_for_provider_at(&provider_name, &std::collections::HashSet::new(), now())
+            let account = store.select_for_provider_at(
+                &provider_name,
+                &std::collections::HashSet::new(),
+                now(),
+            )?;
+            Ok::<_, ProxyError>((account, tool_output::prepare(request, compaction)))
         })
         .await
         .map_err(|_| ProxyError::storage())??;
@@ -143,9 +150,10 @@ impl Application {
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
         let estimator = self.token_estimator.clone();
+        let compaction = self.config.tool_result_compaction;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            estimator.estimate(&request)
+            estimator.estimate(&tool_output::prepare(request, compaction))
         })
         .await
         .map_err(|_| ProxyError::protocol("Token estimator failed"))

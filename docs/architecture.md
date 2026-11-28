@@ -44,6 +44,17 @@ these dependencies. Both response modes consume the same neutral EventStream.
 4. HTTP encodes events or accumulates a response. Drop cancels inference; blocking
    jobs retain work permits until completion.
 
+When enabled, application prepares eligible tool-result text after first-account
+selection and before freezing the request shared by failover attempts. Generation
+and local token counting use the same deterministic, bounded strategies. They
+match prior assistant calls to user results by ID without running tools or changing
+wire structure. The scan is capped at 4,096 messages and 4,096 top-level blocks,
+512 KiB of result text per request, and 64 KiB / 2,048 lines per result. Existing
+blocking jobs own the admission permit. Action reviews and signed reasoning history
+are not compacted. `src/tool_output/` owns the pure strategies shared by this
+filter and the separately invoked `llm-proxy-wrap` client binary. Only the
+wrapper binary owns subprocess handling; no serving or bootstrap path calls it.
+
 Action-review detection belongs to the Anthropic adapter: non-streaming, no tools,
 exact system prefix. Policy uses neutral RequestPurpose. Reviews retain transcript,
 schema and requested effort but omit session/cache identity and encrypted replay;

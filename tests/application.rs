@@ -113,6 +113,7 @@ struct Seen {
     model: String,
     session: Option<String>,
     purpose: RequestPurpose,
+    tool_result: Option<String>,
 }
 struct FakeProvider(Arc<Mutex<Vec<Seen>>>, &'static str);
 impl Provider for FakeProvider {
@@ -132,6 +133,7 @@ impl Provider for FakeProvider {
             model: route.model.clone(),
             session: context.session_id,
             purpose: request.purpose,
+            tool_result: latest_result(&request).map(str::to_owned),
         });
         Box::pin(async move {
             Ok(futures_util::stream::iter([
@@ -166,6 +168,167 @@ fn request(purpose: RequestPurpose) -> GenerationRequest {
         compact: false,
     }
 }
+fn latest_result(request: &GenerationRequest) -> Option<&str> {
+    let block = request.messages.last()?.content.last()?;
+    if let Content::ToolResult { content, .. } = block
+        && let [Content::Text(text)] = content.as_slice()
+    {
+        return Some(text);
+    }
+    None
+}
+
+struct ResultLengthEstimator;
+impl TokenEstimator for ResultLengthEstimator {
+    fn estimate(&self, request: &GenerationRequest) -> u64 {
+        latest_result(request).map_or(0, |text| text.len() as u64)
+    }
+}
+
+#[tokio::test]
+async fn compaction_shares_prepared_tool_result_between_inference_and_counting() {
+    let raw = format!(
+        "running 16 tests\n{}\ntest result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        (0..16)
+            .map(|i| format!("test suite::check_{i} ... ok\n"))
+            .collect::<String>(),
+    );
+    for (enabled, purpose) in [
+        (true, RequestPurpose::Conversation),
+        (false, RequestPurpose::Conversation),
+        (true, RequestPurpose::ActionReview),
+    ] {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let mut providers = ProviderRegistry::default();
+        providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
+        let config = Config {
+            default_provider: "fake".into(),
+            default_model: Some("main-model".into()),
+            tool_result_compaction: llm_proxy::config::ToolResultCompactionConfig {
+                enabled,
+                previews: false,
+            },
+            ..Default::default()
+        };
+        let app = Application::new(
+            MemoryAccounts::new(None),
+            config,
+            providers,
+            Arc::new(ResultLengthEstimator),
+        );
+        let mut request = request(purpose);
+        request.messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![Content::ToolCall {
+                    id: "synthetic-tool".into(),
+                    name: "Bash".into(),
+                    arguments: serde_json::json!({"command": "cargo test"}),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![Content::ToolResult {
+                    id: "synthetic-tool".into(),
+                    content: vec![Content::Text(raw.clone())],
+                    is_error: false,
+                }],
+            },
+        ];
+        let unprepared = request.clone();
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
+        let count = app.count_tokens(request.clone(), permit).await.unwrap();
+        let permit = Arc::new(permits.acquire_owned().await.unwrap());
+        let context = RequestContext {
+            request_id: "synthetic".into(),
+            session_id: None,
+        };
+        let mut response = app.generate(request, context, permit).await.unwrap();
+        assert!(response.next().await.unwrap().is_ok());
+        let records = seen.lock().unwrap();
+        let effective = records[0].tool_result.as_deref().unwrap();
+        assert_eq!(count, effective.len() as u64);
+        if enabled && purpose == RequestPurpose::Conversation {
+            assert!(effective.len() < raw.len());
+            assert!(effective.contains("16 passed"));
+            let mut prepared = unprepared.clone();
+            let Content::ToolResult { content, .. } = &mut prepared.messages[1].content[0] else {
+                panic!("missing fixture tool result");
+            };
+            content[0] = Content::Text(effective.into());
+            let estimator = llm_proxy::adapters::outbound::codex::CodexTokenEstimator;
+            let before = estimator.estimate(&unprepared);
+            let after = estimator.estimate(&prepared);
+            assert!(after < before);
+            eprintln!("synthetic Cargo fixture: {before} -> {after} estimated input tokens");
+        } else {
+            assert_eq!(effective, raw);
+        }
+    }
+}
+
+#[tokio::test]
+async fn count_endpoint_keeps_review_history_even_without_current_tool_declarations() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use llm_proxy::adapters::inbound::http::{AppState, anthropic::Anthropic, router};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let config = Config {
+        default_model: Some("main-model".into()),
+        tool_result_compaction: llm_proxy::config::ToolResultCompactionConfig {
+            enabled: true,
+            previews: false,
+        },
+        ..Default::default()
+    };
+    let app = Application::new(
+        MemoryAccounts::new(None),
+        config,
+        ProviderRegistry::default(),
+        Arc::new(ResultLengthEstimator),
+    );
+    let api = router(AppState::new(app, Arc::new(Anthropic)));
+    let raw = format!(
+        "running 20 tests\n{}\ntest result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        (0..20)
+            .map(|i| format!("test item_{i} ... ok\n"))
+            .collect::<String>(),
+    );
+    for (system, review) in [
+        ("Ordinary conversation", false),
+        (
+            "You are a security monitor for autonomous AI coding agents.",
+            true,
+        ),
+    ] {
+        let payload = json!({
+            "model": "sonnet",
+            "system": system,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1", "name": "Bash", "input": {"command":"cargo test"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": raw}]}
+            ]
+        });
+        let request = Request::post("/v1/messages/count_tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let response = api.clone().oneshot(request).await.unwrap();
+        assert!(response.status().is_success());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+        let input = decoded["input_tokens"].as_u64().unwrap();
+        if review {
+            assert_eq!(input, raw.len() as u64);
+        } else {
+            assert!(input < raw.len() as u64);
+        }
+    }
+}
+
 #[tokio::test]
 async fn application_routes_reviews_and_counts_through_injected_ports_without_http() {
     let store = MemoryAccounts::new(None);

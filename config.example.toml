@@ -33,6 +33,11 @@ log_level = "info"
 model = "gpt-6-luna"
 # model = "sonnet" # Explicitly follow the main default model instead.
 
+# Filter recognized tool-result text before inference and local token counting.
+[tool_result_compaction]
+enabled = false
+previews = false
+
 # Unmapped Claude aliases use default_model. Explicitly registered native Claude
 # model IDs win over this fallback. Override individual aliases here.
 [aliases]
