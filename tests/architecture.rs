@@ -41,6 +41,30 @@ fn inner_layers_never_import_concrete_adapters_bootstrap_or_http_libraries() {
     }
 }
 #[test]
+fn tool_output_strategies_and_server_request_path_do_not_execute_commands() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for layer in [
+        "tool_output",
+        "application",
+        "adapters/inbound/http",
+        "bootstrap",
+    ] {
+        let mut files = Vec::new();
+        rust_files(&root.join(layer), &mut files);
+        for file in files {
+            let source = fs::read_to_string(&file).unwrap();
+            for forbidden in ["Command::new", "tokio::process", "llm-proxy-wrap"] {
+                assert!(
+                    !source.contains(forbidden),
+                    "{} refers to {forbidden}",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn oauth_lifecycle_and_provider_wire_flows_stay_separate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/authentication");
     let lifecycle = fs::read_to_string(root.join("oauth.rs")).unwrap();

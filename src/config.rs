@@ -57,6 +57,7 @@ pub struct Config {
     pub agy_thinking_budget: u32,
     pub log_level: String,
     pub auto_review: AutoReviewConfig,
+    pub tool_result_compaction: ToolResultCompactionConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -75,6 +76,7 @@ impl Default for Config {
             agy_thinking_budget: 32000,
             log_level: "info".into(),
             auto_review: AutoReviewConfig::default(),
+            tool_result_compaction: ToolResultCompactionConfig::default(),
         }
     }
 }
@@ -92,6 +94,14 @@ impl Default for AutoReviewConfig {
             model: Some("gpt-6-luna".into()),
         }
     }
+}
+
+/// Opt-in filtering of recognized tool-result text. Previews are separately opt-in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolResultCompactionConfig {
+    pub enabled: bool,
+    pub previews: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

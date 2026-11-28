@@ -9,3 +9,4 @@ pub mod domain;
 pub mod logging;
 pub mod ports;
 mod private_state;
+pub mod tool_output;

@@ -183,6 +183,85 @@ client-specific `CLAUDE_CODE_AUTO_MODE_SERVER=0` selects the client-side classif
 it does not disable permission checks. Changing a client model/configuration does
 not prove the resulting classifier is safe.
 
+### Tool-result compaction
+
+```toml
+[tool_result_compaction]
+enabled = false
+previews = false
+```
+
+Enable this to compact recognized text from a matched tool call and result.
+The proxy never runs the command, rewrites its arguments, or stores the output
+for retrieval. Unknown or ambiguous command forms, pipes, quoted arguments,
+structured results, signed reasoning history, and action reviews pass through.
+The local `/v1/messages/count_tokens` estimate uses the same preparation but is
+not an upstream billing count. Changing settings during a conversation may
+change the prompt-cache prefix. Previews, where supported, require both flags.
+
+Only the following recognized output profiles are eligible. A command in the
+list is not a guarantee of compaction: short, truncated, custom, or ambiguous
+output remains unchanged, as does output that would not get shorter.
+
+| Family | Supported profiles |
+| --- | --- |
+| Tests | Plain-text `cargo test`, `cargo nextest run`, quiet pytest progress (`pytest` or `python -m pytest`), verbose Go test RUN/PASS pairs, Jest suite rows, `vitest run`, Playwright list reporter, Bun/Deno, Gradle test/connected test, Maven Surefire `test`, and sbt ScalaTest/MUnit. Only known progress is removed; non-Cargo/nextest/pytest errors are unchanged. |
+| Build / package | Cargo `build`, `check`, `clippy`, `install <crate>`; Gradle `build`; Maven `install`; `pnpm install` with the recognized single-project progress format; `next build`, `ng build`, `basedpyright --verbose`, `pre-commit run`, and `quarto render <file.qmd>`. |
+| Git | English `git status`; `git log --format=medium`; `git show --no-patch --format=medium`; completed object progress for `git push`, `pull`, or `fetch` with `--progress`. |
+| Search / listings | `rg --no-config --heading --line-number --color=never PATTERN ROOT`, `tree --charset=UTF-8`, `ls -l --time-style=long-iso --color=never --quoting-style=escape`, `wc FILE`, `wc -l FILE`, and `df -lP`. |
+| Local Docker | With `docker --host unix:///var/run/docker.sock`, recognized native ASCII tables from `ps`, `images`, and `compose ps` are reprinted with tabs without dropping columns. `logs --timestamps NAME` folds only adjacent identical timestamped `INFO` records. Custom formats and implicit contexts are not compacted. |
+| Optional previews | Single Markdown file via `cat` or native `Read` (path only, recognized numbered output), and complete one-file/one-hunk human display from `git diff --color=always`. Plain patches, `head`/`tail`, and JSON are unchanged. |
+
+`npm test` and `pnpm test` also recognize an explicit package-script banner
+for Jest, `vitest run`, or Playwright list mode. Maven Failsafe integration tests
+can reuse the supported successful Maven test format. Additional exact listing
+profiles: `git ls-tree -r --name-only REF`, `find ROOT -type f`,
+`grep -rnH PATTERN ROOT`, and `rg --no-config --with-filename --line-number --color=never PATTERN ROOT`.
+Unknown package scripts, other reporter modes, and tools not listed here
+pass through. Path listings group consecutive paths by directory: for example,
+`src/ a.rs b.rs` denotes `src/a.rs` and `src/b.rs`. The pure strategies were validated on
+synthetic fixtures before integration. RTK CLI references are pinned to
+[16b02ac8](https://github.com/rtk-ai/rtk/tree/16b02ac8fdd8b8ea6e4b7d178d08854b772b165e);
+adapted portions retain the RTK Apache-2.0 notice in the root [LICENSE](../LICENSE).
+No RTK daemon, engine, subprocess runner, or retrieval code is included.
+
+### Explicit local output wrapper
+
+```sh
+cargo install --path . --locked --root "$HOME/.local" --bin llm-proxy-wrap
+llm-proxy-wrap -- cargo test --locked
+llm-proxy-wrap --raw -- cargo test --locked
+llm-proxy-wrap --human-porcelain -- git status --porcelain=v1
+```
+
+`llm-proxy-wrap` is a client executable, independent of the server and its
+settings. It runs the specified argument vector once, with the caller's working
+directory, environment, and stdin, and does not invoke a shell automatically.
+It only buffers eligible stdout, forwards stderr unchanged, and returns the
+child's exit code (or `128 + signal` on Unix). Output larger than 64 KiB, failed
+runs, and unrecognized output are forwarded from the same run without replay.
+Capture may reorder stdout relative to stderr. Use `--raw` for scripts or
+pipelines that need exact output and timing, and `--previews` only if omissions
+are acceptable. Local capture is skipped for interactive terminals.
+
+The wrapper recognizes the shared profiles above where they apply to stdout.
+It does not emulate native `Read`, wrap Git `push`/`pull`/`fetch`, or reconfigure
+reporters to force compaction. `--human-porcelain` only accepts the exact
+`git status --porcelain=v1` invocation; the wrapper does not add that flag
+itself. Without this opt-in, porcelain stays machine-readable. Unsupported
+commands may be rejected; invoke those directly. The binary is not included in
+the server container.
+
+The remaining scope is **not** advertised as compacted: `sbt testOnly` on
+Bash request text; additional runner and reporter variants; Go build/vet;
+Go/JS/Python lint and package outputs outside the table; additional Gradle,
+Maven and sbt build goals; Spring Boot, Make, Just, Task and Mise output;
+more Git branch/stash/worktree and local `jj`/`yadm`/`gt` formats; AST search;
+`du`, `stat`, `ps`, `systemctl`; other Docker table layouts and Compose logs/build; local SQL,
+loopback network clients and dependency/environment reports. Plain patches,
+machine-consumed JSON, and already-selected `head`/`tail` ranges stay intact
+by design.
+
 ## Accounts and offline status
 
 ```sh
