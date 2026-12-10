@@ -16,10 +16,13 @@
   model. The proxy forwards cached/live controls, bounded public search history,
   and citations; only Codex upstream fetches URLs. Model targets come from
   configuration; the routing test uses a synthetic target.
-- Baseline `ae3f28b`. References: official Codex `rust-v0.175.0` at
-  `e238de1bcd1053af0d24da373a37391f5dd4df63` and cliproxy-rs at
-  `5c64274a6fb47544316c5e43bd4a70ff49296e06`.
-  [Source paths and decisions](architecture.md#responses-implementation-provenance)
+- [Three configuration examples](installation.md#configuration-examples) under
+  `docs/config/` share the same loopback port. The proxy example keeps Claude
+  family mappings and 1:1 Codex routes; the client examples use `sonnet` and
+  `gpt-6.2-sol`. The live search setting is paired with the proxy route opt-in.
+  Legacy redirects and overlapping Docker notes were removed; deployment
+  provenance remains in the conventions and architecture guides.
+- [Protocol source references and implementation decisions](architecture.md#responses-implementation-provenance).
 
 ## Verification
 
@@ -27,8 +30,8 @@
 | --- | --- |
 | Pinned Codex CLI `0.175.0` | PASS against a loopback wire stub and the release proxy with synthetic upstream. Cached and live declarations and public search replay passed (two requests each); disabled route returned a capability error with zero upstream requests. Existing tool, Code Mode, error, dropped SSE, reasoning replay and compaction-bypass cases passed. |
 | Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 385 locked/offline tests including ignored loopback contracts, and locked/offline release build. The tracker and citation tests cover buffered/SSE parity and rejection of opaque output. |
-| Docs and script static checks | PASS: Python syntax, TOML snippets, and default/opt-in example configuration. |
-| Authorized live check of the existing deployment | Legacy `/v1/messages` returned `200` and `OK`; `/v1/responses` returned `404` from the older running binary before reaching Codex. No restart or credential inspection. Live native compatibility of this build remains unverified. |
+| Documentation examples | PASS: all three templates parse and agree on the loopback routes, live search and model policies; all local Markdown links and anchors resolve. The Rust suite validates the relocated proxy template. |
+| Live upstream | Not run for this build. Native Responses and hosted search remain unverified on a real account. |
 
 ## Next
 

@@ -23,12 +23,13 @@ khoản Antigravity và Claude Web cũ nhưng không thể định tuyến yêu 
 ## Bắt đầu
 
 1. [Cài đặt trực tiếp hoặc dùng Docker Compose](installation.md).
-2. Nếu chạy trực tiếp, đăng nhập Codex rồi khởi động proxy với model mà tài khoản
-   được phép dùng. Cả hai lệnh phải dùng cùng thư mục trạng thái:
+2. Ghép [cấu hình mẫu của proxy](installation.md#configuration-examples) vào
+   `config.toml` trong thư mục trạng thái và chọn model mà tài khoản được phép dùng.
+   Nếu chạy trực tiếp, đăng nhập rồi khởi động proxy với cùng thư mục trạng thái:
 
    ```sh
    llm-proxy accounts add codex --name personal --login-method device-code
-   llm-proxy serve --default-model gpt-5.5
+   llm-proxy serve
    ```
 
 3. Kiểm tra bằng `curl --fail http://127.0.0.1:18765/health` từ terminal khác.
@@ -42,6 +43,6 @@ khoản Antigravity và Claude Web cũ nhưng không thể định tuyến yêu 
 
 - [Cài đặt và thư mục trạng thái](installation.md) · [Cập nhật và khôi phục](updating.md)
 - [Lệnh CLI, quản lý tài khoản và trình bao lệnh cục bộ tùy chọn](reference/cli.md)
-- [TOML, biến môi trường và định tuyến](reference/configuration.md) · [Cấu hình mẫu](../config.example.toml)
+- [TOML, biến môi trường và định tuyến](reference/configuration.md) · [Cấu hình mẫu cho proxy và các client](installation.md#configuration-examples)
 - [Đăng nhập Codex, model và hạn mức](providers/codex.md) · Quản lý tài khoản cũ: [Antigravity](antigravity.md), [Claude Web](claude-web.md)
 - [Kiến trúc](architecture.md) · [Phát triển và kiểm tra](conventions.md) · [Tiến độ hiện tại](implementation-progress.md)

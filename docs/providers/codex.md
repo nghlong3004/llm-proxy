@@ -39,8 +39,10 @@ policy overrides it. Set `responses_lite = false` to use the full lane, which
 allows parallel tools when the request, model and account support them. The
 `-fast` and `-ultrafast` suffixes request the `priority` and `ultrafast` service
 tiers. The legacy Anthropic hosted WebSearch translation uses the full search lane
-and accepts a `search_model` override. Responses inbound requires a full lane
-and rejects hosted tools.
+and accepts a `search_model` override. Native Responses also requires a full
+lane and can forward hosted `web_search` when
+[`native_web_search` is enabled](../inbounds/codex-cli.md#hosted-web-search-optional)
+on the resolved target.
 
 ```toml
 [models."gpt-6.1-sol"]

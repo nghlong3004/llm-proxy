@@ -1,5 +1,8 @@
 use std::process::Command;
 
+const EXAMPLE_CONFIG: &str =
+    include_str!("../docs/config/.local/state/llm-proxy/config.toml.example");
+
 fn cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
         .args(args)
@@ -77,7 +80,7 @@ async fn use_accepts_codex_only_without_rewriting_config() {
             .success()
     );
     assert!(!missing.exists());
-    let config = include_str!("../config.example.toml");
+    let config = EXAMPLE_CONFIG;
     let config_path = state.path().join("config.toml");
     std::fs::write(&config_path, config).unwrap();
     let offline = cli(&["--state-dir", root, "use", "codex"]);
@@ -785,8 +788,7 @@ fn reset_quota_still_requires_full_uuid_not_removal_prefix() {
 
 #[test]
 fn example_config_and_codex_endpoint_remain_valid_after_rust_module_renames() {
-    let config: llm_proxy::config::Config =
-        toml::from_str(include_str!("../config.example.toml")).unwrap();
+    let config: llm_proxy::config::Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
     config.validate().unwrap();
     assert_eq!(config.default_provider, "codex");
     assert_eq!(

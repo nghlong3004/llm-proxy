@@ -18,11 +18,11 @@ proxy resolves it in this order:
 
 The file is `<state-dir>/config.toml`. Keep the state directory private (`0700`)
 and the configuration file `0600` on Unix. Review and merge
-[`config.example.toml`](../../config.example.toml) into existing settings rather
-than overwriting them. A missing file uses built-in defaults; unreadable or
-invalid files are errors. Omitted keys use their built-in defaults, **not** the
-example's values. Unknown keys in the fixed schema are errors, except for the
-[legacy keys](#legacy-configuration) listed below.
+the [proxy example](../config/.local/state/llm-proxy/config.toml.example) into
+existing settings rather than overwriting them. A missing file uses built-in
+defaults; unreadable or invalid files are errors. Omitted keys use their built-in
+defaults, **not** the example's values. Unknown keys in the fixed schema are
+errors, except for the [legacy keys](#legacy-configuration) listed below.
 
 On startup, `serve` loads the file and then applies `--default-model`,
 `--listen-address`, and `--listen-port` over the corresponding TOML values for
@@ -113,6 +113,9 @@ be nonblank; `codex` is the sole supported target provider. Conflicting targets
 for the same input/provider across groups are errors; identical entries are
 allowed. Exact matches are found across groups, not restricted to a particular
 HTTP protocol. `claude_code` is special only for its Claude-family fallback.
+The [proxy example](../config/.local/state/llm-proxy/config.toml.example) also
+shows explicit 1:1 Codex mappings. Recognized Codex IDs already route directly,
+so those entries are optional.
 
 ```toml
 [model_mappings.claude_code]

@@ -5,113 +5,66 @@ JSON by default or HTTP server-sent events (SSE) with `stream: true`. This is a
 subset of OpenAI Responses, not the Chat Completions API. It does not expose a
 WebSocket, a Responses compaction endpoint, or stored continuation.
 
-The tested client is **Codex CLI 0.175.0** with its bundled model catalog and
-WebSocket disabled, against a synthetic upstream. Its local tools execute in the CLI, not in the proxy. The
-listener is unauthenticated and loopback-only by default; there is no client
-key to generate. The proxy owns the upstream Codex OAuth credentials.
+The tested client is **Codex CLI 0.175.0** with its bundled `gpt-5.5` profile
+and WebSocket disabled, against a synthetic upstream. The configuration examples
+below select `gpt-6.2-sol`; they are not a live verification of that model. Local
+tools execute in the CLI. The listener is unauthenticated and loopback-only by
+default; the proxy owns the upstream Codex OAuth credentials.
 
 ## Set up the proxy
 
 Follow [installation](../installation.md) and sign in to a [Codex
 subscription account](../providers/codex.md#sign-in) in the same state directory
-that the server will use. Choose an account-accessible, **non-Lite** model.
-For the pinned CLI profile below, use this minimal proxy `<state-dir>/config.toml`:
-
-```toml
-default_model = "gpt-5.5"
-```
-
-Start it with `llm-proxy serve` or
-`llm-proxy --state-dir /absolute/path/to/state serve`. No separate config flag or
-client token is needed. Compose users should set the example `LLM_PROXY_MODEL`
-to `gpt-5.5` if they want the Compose default to match, and use the Compose port
-in the client URL. Explicit `model: "gpt-5.5"` remains an explicit request model.
+that the server will use. Merge the
+[proxy example](../config/.local/state/llm-proxy/config.toml.example) into
+`<state-dir>/config.toml`, keeping existing settings. Choose a model your account
+can access and a **non-Lite** route. Run `llm-proxy serve` with the same state
+and restart after config changes. The server's `default_model` does not replace
+an explicit model sent by Codex CLI.
 
 ## Configure Codex CLI
 
-Use the client's `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` when
-`CODEX_HOME` is set). The client base URL **includes `/v1`**, but not
-`/responses`. A separate `CODEX_HOME` keeps this setup from replacing your
-regular Codex settings:
+Merge the [Codex CLI example](../config/.codex/config.toml.example) into
+`~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). Do not duplicate tables.
+Adjust the loopback port to match your proxy. The base URL ends in **`/v1`**,
+not `/responses`; no client API key or `env_key` is needed. Set
+`web_search = "disabled"` if you want to test without hosted search first.
 
-```sh
-export CODEX_HOME="$HOME/.codex-llm-proxy"
-install -d -m 700 "$CODEX_HOME"
-```
-
-Add this profile to `$CODEX_HOME/config.toml`. Do not duplicate tables when
-merging settings. Adjust the port to match your proxy.
-
-```toml
-model = "gpt-5.5"
-model_provider = "llm_proxy"
-web_search = "disabled"
-
-[model_providers.llm_proxy]
-name = "llm-proxy"
-base_url = "http://127.0.0.1:18765/v1"
-wire_api = "responses"
-supports_websockets = false
-requires_openai_auth = false
-request_max_retries = 0
-stream_max_retries = 0
-
-```
-
-The bundled `gpt-5.5` catalog keeps native freeform `apply_patch` and advertises
-client-side Tool Search. No custom catalog or multi-agent override is required
-for this profile. The sample keeps the separate hosted search tool disabled until
-an eligible model route is configured. The tested profile does not need `env_key`.
-`/v1/models` lists recognized IDs in OpenAI format; it is **not** the Codex
-capabilities catalog and should not be used as `model_catalog_url`. No discovery
-GET was observed for this profile. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
+The tested `gpt-5.5` profile uses native freeform `apply_patch` and client-side
+Tool Search without a custom catalog or multi-agent override. Model selection
+can change the client's tool profile. `/v1/models` is an OpenAI-style local
+catalog, not a Codex `model_catalog_url`. Increasing client retries can start
+new requests with separate proxy budgets. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
 and [pinned config schema](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/config.schema.json).
-Increasing client retries can start new HTTP requests, each with its own proxy budget.
 
 ## Routing
 
-Keep a model ID in the client's bundled catalog, then map the ID in the proxy's
-`config.toml` if you want a different upstream target. Leave the client on
-`model = "gpt-5.5"` and replace `YOUR_UPSTREAM_MODEL` below with a model your
-account can access:
+Select an account-supported model in Codex CLI, either with `/model` or the
+client's `model` setting. The CLI sends its selected model ID even if you omit
+`model` from its config. The proxy routes recognized IDs to the same upstream
+ID by default; no alias or identity mapping is needed. Configure
+`responses_lite = false` on the target if it defaults to Lite.
+The [proxy example](../config/.local/state/llm-proxy/config.toml.example) shows
+optional explicit 1:1 mappings and the non-Lite model policies.
 
-```toml
-[aliases]
-"gpt-5.5" = "YOUR_UPSTREAM_MODEL"
-
-[model_mappings.codex_cli]
-"gpt-5.5" = { codex = "YOUR_UPSTREAM_MODEL" }
-
-[models."YOUR_UPSTREAM_MODEL"]
-responses_lite = false
-```
-
-`[aliases]` applies in startup routing. The exact mapping applies after
-`llm-proxy use codex` (use the same state directory as the server); it takes
-precedence over the built-in ID. The group name `codex_cli` is organizational,
-not an inbound filter. Neither table changes the client's capabilities catalog.
+If you intentionally want to change an ID, use `[aliases]` in startup routing
+or an exact `[model_mappings.<group>]` entry after `llm-proxy use codex` (use the
+same state directory as the server). The group name is organizational, not an
+inbound filter. Mapping an ID does not change the client's capabilities catalog.
 The `use` command does not reload TOML. An in-flight request keeps its route;
 account reselection is subject to the [recovery policy](#recovery-ownership-and-telemetry).
 Manual `accounts use` affects new requests and invalidates old session affinity.
-Keeping `gpt-5.5` as the client label retains the bundled tool profile used by
-the smoke test. See [the example configuration](../../config.example.toml) and
-[routing precedence](../reference/configuration.md#model-routing).
+See [routing precedence](../reference/configuration.md#model-routing).
 
 ## Hosted web search (optional)
 
 Only opt in if your upstream model and account support the hosted `web_search`
-tool. In the **proxy's** config, enable it on the resolved target. The example
-below assumes `gpt-5.5` is not mapped; otherwise use the target's model table.
-Update an existing table rather than duplicating it:
-
-```toml
-[models."gpt-5.5"]
-responses_lite = false
-native_web_search = true
-```
-
-In the **client's** config, replace `web_search = "disabled"` with
-`web_search = "cached"` or, if you explicitly want live access, `web_search = "live"`.
+tool. The example files pair `web_search = "live"` in the **client** with
+`native_web_search = true` on the resolved `gpt-6.2-sol` route in the **proxy**.
+If you use another target, set `native_web_search = true` in its non-Lite model
+table instead. Restart the proxy after edits. In the client, choose `"cached"`
+to request cached search, `"live"` for live access, or `"disabled"` to omit the
+hosted tool.
 The proxy forwards the requested mode and options unchanged. Codex upstream
 performs the search; the proxy never fetches result URLs. This is independent
 of client Tool Search (`tool_search`) and Anthropic Messages WebSearch.
@@ -130,9 +83,9 @@ Git workspace.
 ```sh
 base=http://127.0.0.1:18765/v1
 curl --fail-with-body "$base/responses" -H 'Content-Type: application/json' \
-  --data '{"model":"gpt-5.5","input":"Say hello in one sentence.","store":false}'
+  --data '{"model":"gpt-6.2-sol","input":"Say hello in one sentence.","store":false}'
 curl --no-buffer --fail-with-body "$base/responses" -H 'Content-Type: application/json' \
-  --data '{"model":"gpt-5.5","input":"Say hello in one sentence.","store":false,"stream":true}'
+  --data '{"model":"gpt-6.2-sol","input":"Say hello in one sentence.","store":false,"stream":true}'
 codex exec --strict-config --ephemeral 'Reply with one short greeting; do not use tools.'
 ```
 
@@ -213,46 +166,27 @@ Use a fresh conversation if a long session needs unsupported compaction.
 
 ## Recovery, ownership and telemetry
 
-1. Admission, decode, route/capability validation, and account selection precede
-   inference. The provider/model does not change on recovery. Dispatch counts
-   include the same-account resend after a definite HTTP 401; OAuth operations
-   are separate from inference. Reqwest automatic retries are disabled.
-2. `[recovery]` defaults: 64 account selections (1–64), 128 inference sends
-   (1–128), 300 seconds until semantic commitment (1–3600). The legacy 64
-   selections could each send twice. The deadline covers in-flight pre-output work
-   even when upstream sends nothing. Post-commit, existing provider I/O limits apply.
-3. Codex handshake metadata is reduced to private Ping/identity, not a bootstrap
-   replay signal. Application commits on its first non-Ping/non-quota event. The
-   Responses HTTP route primes to that same event before sending headers; no
-   early heartbeat commits HTTP 200. Before commitment HTTP failures are JSON.
-   After commitment, failures terminate SSE as `response.failed`; a real incomplete
-   terminal stays incomplete. EOF without a terminal is not success.
-4. Confirmed quota, definite credential rejection, and account replacement are
-   the only account-switch cases. Generic 429, permissions, 5xx and uncertain
-   transport failures do not exhaust accounts or trigger retry. Retry-After is
-   surfaced when supported; the proxy does not sleep/retry generic failures. A
-   disconnect drops inference and waits; dispatched refresh persistence continues.
-5. Explicit Responses identity is the first valid `thread-id`, `thread_id`,
-   `session-id`, `session_id`, in that order. IDs are 1–256 ASCII identifier
-   characters. A fork with a distinct thread ID starts without affinity; using
-   the same ID shares affinity. Turn metadata, window IDs and cache keys do not
-   infer inheritance or merge sessions. Bindings are bounded and process-local
-   per store, canonical route and session: up to 1,024 bindings, with a 30-minute
-   sliding expiry refreshed after successful turns. Account identity includes
-   generation, user and workspace. Explicit manual account selection invalidates
-   old affinity. Optional publication is bounded to 100 ms and skips a busy store.
-6. Signed reasoning is independently checked against the selected account,
-   generation, canonical model and reasoning item ID. Mismatch, key rotation or
-   replacement requires resending without encrypted reasoning. The key persists
-   in private proxy state, so a matching envelope can survive restart even though
-   affinity does not. Envelopes do not have a separate time-to-live; expiry of
-   affinity does not authorize replay with a different login.
+The proxy uses the shared [recovery budgets and retry rules](../reference/configuration.md#recovery).
+It waits for semantic output before sending SSE headers: failures before then
+are HTTP JSON errors; failures after commitment end with `response.failed`.
+Handshake and quota frames do not commit a request. EOF is not success.
 
-Request/attempt records contain route, classified outcomes, retry eligibility,
-commitment and elapsed time, and terminal usage. Codex records observed first
-body bytes after headers separately from the first semantic event; unsupported
-stages are not measured. Prompts, arguments/results, metadata headers, raw error
-bodies, credentials and reasoning envelopes are not logged.
+For affinity, the first valid header wins: `thread-id`, `thread_id`, `session-id`,
+then `session_id`. IDs are 1–256 ASCII identifier characters. A distinct thread
+ID does not inherit affinity; window IDs, turn metadata and cache keys do not
+merge sessions. The process retains up to 1,024 bindings with a 30-minute sliding
+expiry. Manual account changes invalidate old affinity.
+
+Encrypted reasoning is checked independently of affinity against the selected
+account, generation, canonical model and reasoning item ID. A matching signed
+envelope can survive restart because its signing key persists privately. A
+mismatch requires resending without encrypted reasoning or starting a new turn
+without that history.
+
+Request and attempt logs contain timing, route, outcome and terminal usage, not
+prompts, tool payloads, credentials or reasoning envelopes. See
+[architecture](../architecture.md#controlled-native-responses-path) for the wire
+and telemetry boundaries.
 
 [Architecture and provenance](../architecture.md#responses-implementation-provenance) ·
 [Upstream Codex setup](../providers/codex.md) · [Verification checkpoint](../implementation-progress.md)
