@@ -109,12 +109,17 @@ impl Codex {
         let (estimated, prepared_native) = tokio::task::spawn_blocking(move || {
             // Provider futures may be dropped while an uncancellable blocking job runs.
             let _permit = preparation;
-            let estimated = request::estimate_tokens(&count_request);
+            // Native usage comes from the backend; the Anthropic lane retains its local estimate.
+            let estimated = if count_request.transcript.is_none() {
+                request::estimate_tokens(&count_request)
+            } else {
+                0
+            };
             let native = count_request
                 .transcript
                 .as_ref()
                 .map(|_| {
-                    let value = native_request::translate(
+                    let value = native_request::prepare(
                         &count_request,
                         &native_route,
                         &selected.id,
@@ -221,13 +226,20 @@ impl Codex {
             responses_lite = lite,
             event = "upstream_attempt"
         );
+        let upstream_headers = |credential: &Credential| {
+            let mut headers = headers(credential, &context, lite, query.is_some())?;
+            if native.is_some() {
+                // Derive ordinary identity headers from the same validated hint as affinity.
+                // Raw turn metadata and unsupported capability advertisements stay local.
+                headers.remove("x-codex-beta-features");
+                if let Some(thread) = headers.get("session-id").cloned() {
+                    headers.insert("thread-id", thread);
+                }
+            }
+            Ok::<_, ProxyError>(headers)
+        };
         let mut response = self
-            .send(
-                &url,
-                &body,
-                headers(&credential, &context, lite, query.is_some())?,
-                &budget,
-            )
+            .send(&url, &body, upstream_headers(&credential)?, &budget)
             .await?;
         if response.status().as_u16() == 401 {
             // A definite authorization rejection is the only automatic same-account replay.
@@ -248,12 +260,7 @@ impl Codex {
                 return Err(account_changed());
             }
             response = self
-                .send(
-                    &url,
-                    &body,
-                    headers(&credential, &context, lite, query.is_some())?,
-                    &budget,
-                )
+                .send(&url, &body, upstream_headers(&credential)?, &budget)
                 .await?;
             if response.status().as_u16() == 401 {
                 let store = self.store.clone();

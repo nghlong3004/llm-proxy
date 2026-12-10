@@ -11,7 +11,7 @@ requests; the client runs tools and owns the agent loop.
 | Client / protocol | HTTP interface | Client base URL |
 | --- | --- | --- |
 | [Claude Code / Anthropic Messages](docs/inbounds/claude-code.md) | `POST /v1/messages` (JSON or SSE), `POST /v1/messages/count_tokens` (local estimate) | `http://127.0.0.1:18765` |
-| [Codex CLI / OpenAI Responses](docs/inbounds/codex-cli.md) | `POST /v1/responses` (JSON or SSE, full transcript); pinned CLI profile supports function and raw custom tools | `http://127.0.0.1:18765/v1` |
+| [Codex CLI / OpenAI Responses](docs/inbounds/codex-cli.md) | `POST /v1/responses` (JSON or SSE, full transcript); pinned CLI supports function and raw custom tools, namespaces, and client tool search | `http://127.0.0.1:18765/v1` |
 
 Shared endpoints: `GET /health` and `GET /v1/models` (OpenAI-style list).
 There is no Chat Completions, Responses WebSocket, native Responses compaction,

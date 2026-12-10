@@ -76,11 +76,13 @@ impl StreamEncoder for Encoder {
                 let index = *index;
                 self.output.accept(event)?;
                 let item = self.item(index)?;
-                let value = item_json(&self.item_id(index, item), item, "in_progress");
-                frames.push(self.frame(
-                    "response.output_item.added",
-                    json!({"output_index":index,"item":value}),
-                ));
+                if !matches!(item, TranscriptItem::Extension { .. }) {
+                    let value = item_json(&self.item_id(index, item), item, "in_progress");
+                    frames.push(self.frame(
+                        "response.output_item.added",
+                        json!({"output_index":index,"item":value}),
+                    ));
+                }
             }
             GenerationEvent::ItemDelta {
                 index,
@@ -130,7 +132,9 @@ impl StreamEncoder for Encoder {
                 self.output.accept(event)?;
                 frames.push(self.frame(name, value));
             }
-            GenerationEvent::Signature { .. } => self.output.accept(event)?,
+            GenerationEvent::Signature { .. }
+            | GenerationEvent::ItemPhase { .. }
+            | GenerationEvent::NativeMetadata { .. } => self.output.accept(event)?,
             GenerationEvent::BlockEnd { index } => {
                 let index = *index;
                 self.output.accept(event)?;
@@ -182,7 +186,7 @@ impl StreamEncoder for Encoder {
                             }),
                         )),
                     },
-                    TranscriptItem::Result { .. } => {}
+                    TranscriptItem::Result { .. } | TranscriptItem::Extension { .. } => {}
                 }
                 done.push((
                     "response.output_item.done",
@@ -265,6 +269,9 @@ pub(super) fn buffered(output: GenerationOutput, created: u64) -> Value {
         .collect();
     let mut response = envelope(&output.id, &output.model, created, status, items);
     response["usage"] = usage(&output.usage);
+    if let Some(end_turn) = output.native_end_turn {
+        response["end_turn"] = json!(end_turn);
+    }
     if output.reason.incomplete() {
         response["incomplete_details"] = match output.reason {
             StopReason::MaxTokens => json!({"reason":"max_output_tokens"}),
@@ -297,6 +304,7 @@ fn item_id(response: &str, index: usize, item: &TranscriptItem) -> String {
             },
         ),
         TranscriptItem::Result { item_id, .. } => (item_id, "out"),
+        TranscriptItem::Extension { id, .. } => (id, "ts"),
     };
     id.clone()
         .unwrap_or_else(|| format!("{prefix}_{response}_{index}"))
@@ -304,9 +312,14 @@ fn item_id(response: &str, index: usize, item: &TranscriptItem) -> String {
 
 fn item_json(id: &str, item: &TranscriptItem, status: &str) -> Value {
     let mut result = match item {
-        TranscriptItem::Message { parts, .. } => json!({
-            "type":"message","id":id,"role":"assistant","content":parts.iter().map(part_json).collect::<Vec<_>>(),
-        }),
+        TranscriptItem::Message { parts, phase, .. } => {
+            let mut item = json!({
+                "type": "message", "id": id, "role": "assistant",
+                "content": parts.iter().map(part_json).collect::<Vec<_>>(),
+            });
+            set_optional(&mut item, "phase", phase.as_deref());
+            item
+        }
         TranscriptItem::Reasoning {
             summary, signature, ..
         } => {
@@ -320,27 +333,52 @@ fn item_json(id: &str, item: &TranscriptItem, status: &str) -> Value {
             call_id,
             name,
             input,
+            namespace,
             ..
-        } => match input {
-            ToolInput::Function(args) => {
-                json!({"type":"function_call","id":id,"call_id":call_id,"name":name,"arguments":args})
-            }
-            ToolInput::Custom(input) => {
-                json!({"type":"custom_tool_call","id":id,"call_id":call_id,"name":name,"input":input})
-            }
-        },
+        } => {
+            let mut item = match input {
+                ToolInput::Function(args) => json!({
+                    "type": "function_call", "id": id, "call_id": call_id,
+                    "name": name, "arguments": args,
+                }),
+                ToolInput::Custom(input) => json!({
+                    "type": "custom_tool_call", "id": id, "call_id": call_id,
+                    "name": name, "input": input,
+                }),
+            };
+            set_optional(&mut item, "namespace", namespace.as_deref());
+            item
+        }
         TranscriptItem::Result {
             call_id,
             custom,
             output,
+            name,
+            namespace,
             ..
-        } => json!({
-            "type":if *custom { "custom_tool_call_output" } else { "function_call_output" },
-            "id":id,"call_id":call_id,"output":output,
-        }),
+        } => {
+            let mut item = json!({
+                "type": if *custom { "custom_tool_call_output" } else { "function_call_output" },
+                "id": id, "call_id": call_id, "output": output,
+            });
+            set_optional(&mut item, "name", name.as_deref());
+            set_optional(&mut item, "namespace", namespace.as_deref());
+            item
+        }
+        TranscriptItem::Extension { id, payload } => {
+            let mut item = payload.clone();
+            set_optional(&mut item, "id", id.as_deref());
+            item
+        }
     };
     result["status"] = json!(status);
     result
+}
+
+fn set_optional(item: &mut Value, field: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        item[field] = json!(value);
+    }
 }
 
 fn part_json(part: &MessagePart) -> Value {

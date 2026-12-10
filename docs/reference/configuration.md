@@ -89,6 +89,11 @@ one requested. Use an account-supported model and tier: `GET /v1/models` is a
 local catalog (built-ins and configured names/targets), not a capability or
 entitlement check. No account switch changes the already-resolved route.
 
+For native Responses, an explicit `service_tier` must exactly match the tier
+selected by this routing policy. It cannot override a route or turn on a tier
+by itself. Omit it to use just the route policy. Proxy acceptance does not
+establish account entitlement for the tier.
+
 ```toml
 default_model = "gpt-6.1-sol"
 

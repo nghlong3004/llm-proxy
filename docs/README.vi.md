@@ -11,7 +11,7 @@ cầu; client thực thi công cụ và điều khiển phiên làm việc.
 | Client / giao thức | API HTTP | URL gốc cho client |
 | --- | --- | --- |
 | [Claude Code / Anthropic Messages](inbounds/claude-code.md) | `POST /v1/messages` (JSON hoặc SSE), `POST /v1/messages/count_tokens` (ước tính cục bộ) | `http://127.0.0.1:18765` |
-| [Codex CLI / OpenAI Responses](inbounds/codex-cli.md) | `POST /v1/responses` (JSON hoặc SSE, gửi lại toàn bộ hội thoại); cấu hình đã thử hỗ trợ công cụ hàm và công cụ tùy chỉnh nhận văn bản thô | `http://127.0.0.1:18765/v1` |
+| [Codex CLI / OpenAI Responses](inbounds/codex-cli.md) | `POST /v1/responses` (JSON hoặc SSE, gửi lại toàn bộ hội thoại); CLI đã thử hỗ trợ công cụ hàm, công cụ tùy chỉnh nhận văn bản thô, không gian tên và tìm công cụ phía client | `http://127.0.0.1:18765/v1` |
 
 Hai client dùng chung `GET /health` và `GET /v1/models` (danh sách theo định dạng
 OpenAI). Proxy không hỗ trợ Chat Completions, Responses qua WebSocket, nén hội

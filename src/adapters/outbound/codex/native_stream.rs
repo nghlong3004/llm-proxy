@@ -5,7 +5,7 @@ use crate::domain::{
     *,
 };
 use axum::http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_INDEX: usize = 4096;
@@ -26,11 +26,11 @@ impl Budget {
         Ok(())
     }
 
-    fn part(&mut self) -> Result<(), ProxyError> {
-        if self.parts >= MAX_INDEX {
+    fn parts(&mut self, count: usize) -> Result<(), ProxyError> {
+        if count > MAX_INDEX - self.parts {
             return Err(ProxyError::protocol("Too many native response parts"));
         }
-        self.parts += 1;
+        self.parts += count;
         Ok(())
     }
 }
@@ -165,7 +165,10 @@ impl InputKind {
 }
 
 enum Body {
-    Message(Vec<Part>),
+    Message {
+        parts: Vec<Part>,
+        phase: Option<String>,
+    },
     Reasoning {
         summary: Vec<Part>,
         encrypted: Option<String>,
@@ -174,12 +177,19 @@ enum Body {
         kind: InputKind,
         call_id: String,
         name: String,
+        namespace: Option<String>,
         input: Part,
     },
     Result {
         kind: InputKind,
         call_id: String,
-        output: Option<String>,
+        name: Option<String>,
+        namespace: Option<String>,
+        output: Option<Value>,
+    },
+    Search {
+        call_id: String,
+        arguments: Option<Value>,
     },
 }
 
@@ -192,31 +202,58 @@ struct Item {
 
 #[derive(Clone, Copy)]
 enum Shape<'a> {
-    Message,
+    Message {
+        phase: Option<&'a str>,
+    },
     Reasoning,
     Call {
         kind: InputKind,
         call_id: &'a str,
         name: &'a str,
+        namespace: Option<&'a str>,
     },
     Result {
         kind: InputKind,
+        call_id: &'a str,
+        name: Option<&'a str>,
+        namespace: Option<&'a str>,
+    },
+    Search {
         call_id: &'a str,
     },
 }
 
 impl<'a> Shape<'a> {
     fn parse(item: &'a Value) -> Result<Self, ProxyError> {
-        let shape = match string(item, "type")? {
+        let kind = string(item, "type")?;
+        if (kind != "reasoning" && present(item, "encrypted_content"))
+            || present(item, "encrypted_function_args")
+            || present(item, "internal_chat_message_metadata_passthrough")
+        {
+            return Err(ProxyError::protocol("Unsupported native item state"));
+        }
+        let shape = match kind {
             "message" => {
                 if optional_string(item, "role")?.is_some_and(|role| role != "assistant") {
                     return Err(ProxyError::protocol(
                         "Native output message is not from the assistant",
                     ));
                 }
-                Self::Message
+                let phase = optional_string(item, "phase")?;
+                if !matches!(
+                    phase,
+                    None | Some("commentary" | "partial_answer" | "final_answer")
+                ) {
+                    return Err(ProxyError::protocol("Unsupported native message phase"));
+                }
+                Self::Message { phase }
             }
-            "reasoning" => Self::Reasoning,
+            "reasoning" => {
+                if optional_array(item, "content")?.is_some_and(|content| !content.is_empty()) {
+                    return Err(ProxyError::protocol("Unsupported native reasoning content"));
+                }
+                Self::Reasoning
+            }
             value @ ("function_call" | "custom_tool_call") => Self::Call {
                 kind: if value == "function_call" {
                     InputKind::Function
@@ -224,16 +261,35 @@ impl<'a> Shape<'a> {
                     InputKind::Custom
                 },
                 call_id: identifier(item, "call_id")?,
-                name: identifier(item, "name")?,
+                name: tool_identifier(item, "name", false)?
+                    .ok_or_else(|| ProxyError::protocol("Missing native tool name"))?,
+                namespace: tool_identifier(item, "namespace", true)?,
             },
-            value @ ("function_call_output" | "custom_tool_call_output") => Self::Result {
-                kind: if value == "function_call_output" {
+            value @ ("function_call_output" | "custom_tool_call_output") => {
+                let namespace = tool_identifier(item, "namespace", true)?;
+                let kind = if value == "function_call_output" {
                     InputKind::Function
                 } else {
+                    if namespace.is_some() {
+                        return Err(ProxyError::protocol("Custom tool result has a namespace"));
+                    }
                     InputKind::Custom
-                },
-                call_id: identifier(item, "call_id")?,
-            },
+                };
+                Self::Result {
+                    kind,
+                    call_id: identifier(item, "call_id")?,
+                    name: tool_identifier(item, "name", false)?,
+                    namespace,
+                }
+            }
+            "tool_search_call" => {
+                if string(item, "execution")? != "client" {
+                    return Err(ProxyError::protocol("Only client tool search is supported"));
+                }
+                Self::Search {
+                    call_id: identifier(item, "call_id")?,
+                }
+            }
             _ => {
                 return Err(ProxyError::protocol(
                     "Unsupported native response item type",
@@ -248,7 +304,13 @@ impl Item {
     fn new(id: Option<&str>, shape: Shape<'_>, budget: &mut Budget) -> Result<Self, ProxyError> {
         budget.bytes(id.map_or(0, str::len))?;
         let body = match shape {
-            Shape::Message => Body::Message(Vec::new()),
+            Shape::Message { phase } => {
+                budget.bytes(phase.map_or(0, str::len))?;
+                Body::Message {
+                    parts: Vec::new(),
+                    phase: phase.map(str::to_owned),
+                }
+            }
             Shape::Reasoning => Body::Reasoning {
                 summary: Vec::new(),
                 encrypted: None,
@@ -257,21 +319,39 @@ impl Item {
                 kind,
                 call_id,
                 name,
+                namespace,
             } => {
-                budget.bytes(call_id.len().saturating_add(name.len()))?;
+                budget.bytes(call_id.len() + name.len() + namespace.map_or(0, str::len))?;
                 Body::Call {
                     kind,
                     call_id: call_id.into(),
                     name: name.into(),
+                    namespace: namespace.map(str::to_owned),
                     input: Part::new(kind.delta()),
                 }
             }
-            Shape::Result { kind, call_id } => {
-                budget.bytes(call_id.len())?;
+            Shape::Result {
+                kind,
+                call_id,
+                name,
+                namespace,
+            } => {
+                budget.bytes(
+                    call_id.len() + name.map_or(0, str::len) + namespace.map_or(0, str::len),
+                )?;
                 Body::Result {
                     kind,
                     call_id: call_id.into(),
+                    name: name.map(str::to_owned),
+                    namespace: namespace.map(str::to_owned),
                     output: None,
+                }
+            }
+            Shape::Search { call_id } => {
+                budget.bytes(call_id.len())?;
+                Body::Search {
+                    call_id: call_id.into(),
+                    arguments: None,
                 }
             }
         };
@@ -285,27 +365,37 @@ impl Item {
 
     fn check_identity(&self, id: Option<&str>, shape: Shape<'_>) -> Result<(), ProxyError> {
         let same = match (&self.body, shape) {
-            (Body::Message(_), Shape::Message) | (Body::Reasoning { .. }, Shape::Reasoning) => true,
+            (Body::Message { .. }, Shape::Message { .. })
+            | (Body::Reasoning { .. }, Shape::Reasoning) => true,
             (
                 Body::Call {
                     kind,
                     call_id,
                     name,
+                    namespace,
                     ..
                 },
                 Shape::Call {
                     kind: other,
                     call_id: id,
                     name: next,
+                    namespace: next_namespace,
                 },
-            ) => *kind == other && call_id == id && name == next,
+            ) => {
+                *kind == other
+                    && call_id == id
+                    && name == next
+                    && namespace.as_deref() == next_namespace
+            }
             (
                 Body::Result { kind, call_id, .. },
                 Shape::Result {
                     kind: other,
                     call_id: id,
+                    ..
                 },
             ) => *kind == other && call_id == id,
+            (Body::Search { call_id, .. }, Shape::Search { call_id: id }) => call_id == id,
             _ => false,
         };
         if !same || id != self.id.as_deref() {
@@ -316,11 +406,50 @@ impl Item {
         Ok(())
     }
 
+    fn observe_metadata(
+        &mut self,
+        index: usize,
+        shape: Shape<'_>,
+        budget: &mut Budget,
+        out: &mut Vec<GenerationEvent>,
+    ) -> Result<(), ProxyError> {
+        let mutable = self.phase != Phase::Done;
+        match (&mut self.body, shape) {
+            (Body::Message { phase, .. }, Shape::Message { phase: next }) => {
+                if append_metadata(phase, next, mutable, budget)?
+                    && self.started
+                    && let Some(phase) = phase
+                {
+                    out.push(GenerationEvent::ItemPhase {
+                        index,
+                        phase: phase.clone(),
+                    });
+                }
+            }
+            (
+                Body::Result {
+                    name, namespace, ..
+                },
+                Shape::Result {
+                    name: next,
+                    namespace: next_namespace,
+                    ..
+                },
+            ) => {
+                append_metadata(name, next, mutable, budget)?;
+                append_metadata(namespace, next_namespace, mutable, budget)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn block(&self) -> Option<TranscriptItem> {
         let id = self.id.clone();
         Some(match &self.body {
-            Body::Message(_) => TranscriptItem::Message {
+            Body::Message { phase, .. } => TranscriptItem::Message {
                 id,
+                phase: phase.clone(),
                 parts: Vec::new(),
             },
             Body::Reasoning { .. } => TranscriptItem::Reasoning {
@@ -332,28 +461,56 @@ impl Item {
                 kind,
                 call_id,
                 name,
+                namespace,
                 ..
             } => TranscriptItem::Call {
                 item_id: id,
                 call_id: call_id.clone(),
                 name: name.clone(),
+                namespace: namespace.clone(),
                 input: match kind {
                     InputKind::Function => ToolInput::Function(String::new()),
                     InputKind::Custom => ToolInput::Custom(String::new()),
                 },
             },
-            // Result payloads have no delta representation; publish only the final payload.
+            // Results and search calls are snapshots, not delta streams.
             Body::Result {
                 kind,
                 call_id,
+                name,
+                namespace,
                 output,
-            } if self.phase == Phase::Done => TranscriptItem::Result {
+            } => TranscriptItem::Result {
                 item_id: id,
                 call_id: call_id.clone(),
                 custom: *kind == InputKind::Custom,
+                name: name.clone(),
+                namespace: namespace.clone(),
                 output: output.clone()?,
             },
-            Body::Result { .. } => return None,
+            Body::Search { call_id, arguments } => TranscriptItem::Extension {
+                id,
+                payload: json!({
+                    "type": "tool_search_call", "call_id": call_id,
+                    "execution": "client", "arguments": arguments.as_ref()?,
+                }),
+            },
+        })
+    }
+
+    fn deferred(&self) -> bool {
+        matches!(self.body, Body::Result { .. } | Body::Search { .. })
+    }
+
+    fn take_start(&mut self, index: usize) -> Option<GenerationEvent> {
+        if self.started {
+            return None;
+        }
+        let block = self.block()?;
+        self.started = true;
+        Some(GenerationEvent::BlockStart {
+            index,
+            block: Content::Item(Box::new(block)),
         })
     }
 
@@ -366,7 +523,7 @@ impl Item {
     ) -> Result<(), ProxyError> {
         let Fragment { part, kind, patch } = fragment;
         let state = match &mut self.body {
-            Body::Message(parts)
+            Body::Message { parts, .. }
                 if matches!(kind, ItemDeltaKind::Text | ItemDeltaKind::Refusal) =>
             {
                 part_state(parts, part, kind, budget)?
@@ -392,7 +549,7 @@ fn part_state<'a>(
     budget: &mut Budget,
 ) -> Result<&'a mut Part, ProxyError> {
     if part == parts.len() {
-        budget.part()?;
+        budget.parts(1)?;
         parts.push(Part::new(kind));
     }
     parts
@@ -426,10 +583,16 @@ fn emit_part(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Tool(InputKind),
+    Search,
+}
+
 #[derive(Default)]
 struct CallIdentity {
-    call: Option<InputKind>,
-    result: Option<InputKind>,
+    call: Option<CallKind>,
+    result: Option<CallKind>,
 }
 
 pub(super) struct NativeTranslator {
@@ -512,15 +675,9 @@ impl NativeTranslator {
     }
 
     fn begin_item(&mut self, index: usize, item: &mut Item, out: &mut Vec<GenerationEvent>) {
-        if !item.started
-            && let Some(block) = item.block()
-        {
+        if let Some(start) = item.take_start(index) {
             self.start(out);
-            item.started = true;
-            out.push(GenerationEvent::BlockStart {
-                index,
-                block: Content::Item(Box::new(block)),
-            });
+            out.push(start);
         }
     }
 
@@ -533,8 +690,9 @@ impl NativeTranslator {
             self.ids.insert(id.into());
         }
         let (call_id, kind, is_call) = match shape {
-            Shape::Call { call_id, kind, .. } => (call_id, kind, true),
-            Shape::Result { call_id, kind } => (call_id, kind, false),
+            Shape::Call { call_id, kind, .. } => (call_id, CallKind::Tool(kind), true),
+            Shape::Result { call_id, kind, .. } => (call_id, CallKind::Tool(kind), false),
+            Shape::Search { call_id } => (call_id, CallKind::Search, true),
             _ => return Ok(()),
         };
         if !self.calls.contains_key(call_id) {
@@ -593,8 +751,10 @@ impl NativeTranslator {
             }
             _ => {}
         }
-        // Start before any deltas. Results are started separately once the payload is known.
-        self.begin_item(index, &mut item, out);
+        item.observe_metadata(index, shape, &mut self.budget, out)?;
+        if !item.deferred() {
+            self.begin_item(index, &mut item, out);
+        }
         self.apply_item(index, &mut item, wire, source, phase, out)?;
         item.phase = phase;
         if phase == Phase::Done && old_phase != Phase::Done {
@@ -628,7 +788,7 @@ impl NativeTranslator {
     ) -> Result<(), ProxyError> {
         let budget = &mut self.budget;
         match &mut item.body {
-            Body::Message(parts) => apply_parts(
+            Body::Message { parts, .. } => apply_parts(
                 index,
                 parts,
                 wire,
@@ -699,22 +859,10 @@ impl NativeTranslator {
                 }
             }
             Body::Result { output, .. } => {
-                let full = if phase == Phase::Done {
-                    Some(string(wire, "output")?)
-                } else {
-                    optional_string(wire, "output")?
-                };
-                if let Some(full) = full {
-                    let current = output.as_deref().unwrap_or_default();
-                    if !full.starts_with(current) || (item.phase == Phase::Done && full != current)
-                    {
-                        return Err(ProxyError::protocol("Native tool result changed"));
-                    }
-                    budget.bytes(full.len() - current.len())?;
-                    if output.is_none() || full != current {
-                        *output = Some(full.into());
-                    }
-                }
+                update_result(output, wire, item.phase, phase, budget)?;
+            }
+            Body::Search { arguments, .. } => {
+                update_search(arguments, wire, item.phase, phase, budget)?;
             }
         }
         Ok(())
@@ -748,6 +896,11 @@ impl NativeTranslator {
             && !matches!(&item.body, Body::Call { name: actual, .. } if actual == name)
         {
             return Err(ProxyError::protocol("Native delta call name changed"));
+        }
+        if let Some(namespace) = tool_identifier(event, "namespace", true)?
+            && !matches!(&item.body, Body::Call { namespace: actual, .. } if actual.as_deref() == Some(namespace))
+        {
+            return Err(ProxyError::protocol("Native delta call namespace changed"));
         }
         item.part_update(index, fragment, &mut self.budget, out)
     }
@@ -832,6 +985,9 @@ impl NativeTranslator {
         };
         self.start(out);
         self.finished = true;
+        if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
+            out.push(GenerationEvent::NativeMetadata { end_turn });
+        }
         out.push(GenerationEvent::Finish { usage, reason });
         Ok(())
     }
@@ -869,7 +1025,11 @@ impl NativeTranslator {
                 self.observe_id(event.get("response").unwrap_or(&Value::Null))?;
                 out.push(GenerationEvent::Ping);
             }
-            "keepalive" => out.push(GenerationEvent::Ping),
+            // The pinned client distinguishes these control notifications from semantic items.
+            "keepalive"
+            | "response.metadata"
+            | "codex.response.metadata"
+            | "responsesapi.websocket_timing" => out.push(GenerationEvent::Ping),
             "response.output_item.added" | "response.output_item.done" => {
                 let source = if ty == "response.output_item.added" {
                     Source::Added
@@ -905,13 +1065,139 @@ impl NativeTranslator {
                 ));
             }
             _ => {
-                if let Some(fragment) = event_fragment(ty, event)? {
-                    self.update(event, fragment, &mut out)?;
-                }
+                let fragment = event_fragment(ty, event)?
+                    .ok_or_else(|| ProxyError::protocol("Unsupported native response event"))?;
+                self.update(event, fragment, &mut out)?;
             }
         }
         Ok(out)
     }
+}
+
+fn append_metadata(
+    current: &mut Option<String>,
+    next: Option<&str>,
+    open: bool,
+    budget: &mut Budget,
+) -> Result<bool, ProxyError> {
+    match (current.as_deref(), next) {
+        (_, None) => Ok(false),
+        (Some(current), Some(next)) if current == next => Ok(false),
+        (None, Some(next)) if open => {
+            budget.bytes(next.len())?;
+            *current = Some(next.into());
+            Ok(true)
+        }
+        _ => Err(ProxyError::protocol(
+            "Native response item metadata changed",
+        )),
+    }
+}
+
+fn update_result(
+    current: &mut Option<Value>,
+    wire: &Value,
+    old_phase: Phase,
+    phase: Phase,
+    budget: &mut Budget,
+) -> Result<(), ProxyError> {
+    let Some(next) = wire.get("output").filter(|value| !value.is_null()) else {
+        return if phase == Phase::Done {
+            Err(ProxyError::protocol(
+                "Completed native tool result has no output",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    if current.as_ref() == Some(next) {
+        return Ok(());
+    }
+    let changed = || ProxyError::protocol("Native tool result changed");
+    if old_phase == Phase::Done {
+        return Err(changed());
+    }
+    match next {
+        Value::String(next) => {
+            let prefix = match current.as_ref() {
+                None => "",
+                Some(Value::String(prefix)) => prefix,
+                _ => return Err(changed()),
+            };
+            let suffix = next.strip_prefix(prefix).ok_or_else(changed)?;
+            budget.bytes(suffix.len())?;
+        }
+        Value::Array(parts) => {
+            let prefix = match current.as_ref() {
+                None => &[],
+                Some(Value::Array(prefix)) => prefix.as_slice(),
+                _ => return Err(changed()),
+            };
+            let suffix = parts.strip_prefix(prefix).ok_or_else(changed)?;
+            budget.parts(suffix.len())?;
+            for part in suffix {
+                if !part.as_object().is_some_and(|object| object.len() == 2)
+                    || string(part, "type")? != "input_text"
+                    || part.get("text").and_then(Value::as_str).is_none()
+                {
+                    return Err(ProxyError::protocol("Unsupported native tool result part"));
+                }
+                budget.bytes(json_retained_bytes(part)?)?;
+            }
+        }
+        _ => return Err(ProxyError::protocol("Invalid native tool result output")),
+    }
+    *current = Some(next.clone());
+    Ok(())
+}
+
+fn update_search(
+    current: &mut Option<Value>,
+    wire: &Value,
+    old_phase: Phase,
+    phase: Phase,
+    budget: &mut Budget,
+) -> Result<(), ProxyError> {
+    let arguments = wire.get("arguments").filter(|value| !value.is_null());
+    if phase != Phase::Done
+        && current.is_none()
+        && arguments.is_none_or(|args| args.as_object().is_some_and(|object| object.is_empty()))
+    {
+        // Codex can announce the item with an empty argument stub.
+        return Ok(());
+    }
+    let invalid = || ProxyError::protocol("Invalid client tool search arguments");
+    let arguments = arguments.ok_or_else(invalid)?;
+    let fields = arguments.as_object().ok_or_else(invalid)?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "query" | "limit"))
+    {
+        return Err(invalid());
+    }
+    let query = string(arguments, "query")?;
+    if query.len() > MAX_TOOL_INPUT
+        || query.trim().is_empty()
+        || fields
+            .get("limit")
+            .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+    {
+        return Err(invalid());
+    }
+    if let Some(previous) = current {
+        if previous == arguments {
+            return Ok(());
+        }
+        return Err(ProxyError::protocol("Native tool search arguments changed"));
+    }
+    if old_phase == Phase::Done {
+        return Err(ProxyError::protocol(
+            "Native tool search arguments arrived after completion",
+        ));
+    }
+    budget.bytes(json_retained_bytes(arguments)?)?;
+    *current = Some(arguments.clone());
+    Ok(())
 }
 
 fn apply_parts(
@@ -954,9 +1240,23 @@ fn apply_parts(
     Ok(())
 }
 
+fn reject_text_metadata(value: &Value) -> Result<(), ProxyError> {
+    for field in ["annotations", "logprobs"] {
+        if optional_array(value, field)?.is_some_and(|values| !values.is_empty()) {
+            return Err(ProxyError::protocol(
+                "Unsupported native output text metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_part(summary: bool, part: &Value) -> Result<(ItemDeltaKind, &str), ProxyError> {
     match (summary, string(part, "type")?) {
-        (false, "output_text") => Ok((ItemDeltaKind::Text, string(part, "text")?)),
+        (false, "output_text") => {
+            reject_text_metadata(part)?;
+            Ok((ItemDeltaKind::Text, string(part, "text")?))
+        }
         (false, "refusal") => Ok((ItemDeltaKind::Refusal, string(part, "refusal")?)),
         (true, "summary_text") => Ok((ItemDeltaKind::Summary, string(part, "text")?)),
         _ => Err(ProxyError::protocol(
@@ -990,7 +1290,10 @@ fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>
                 return Ok(None);
             };
             let (kind, index, field) = match base {
-                "response.output_text" => (ItemDeltaKind::Text, Some("content_index"), "text"),
+                "response.output_text" => {
+                    reject_text_metadata(event)?;
+                    (ItemDeltaKind::Text, Some("content_index"), "text")
+                }
                 "response.refusal" => (ItemDeltaKind::Refusal, Some("content_index"), "refusal"),
                 "response.reasoning_summary_text" => {
                     (ItemDeltaKind::Summary, Some("summary_index"), "text")
@@ -1038,8 +1341,14 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
 
 fn optional_id<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, ProxyError> {
     let id = optional_string(value, field)?;
-    if id == Some("") {
-        return Err(ProxyError::protocol("Empty native response identifier"));
+    if id.is_some_and(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    }) {
+        return Err(ProxyError::protocol("Invalid native response identifier"));
     }
     Ok(id)
 }
@@ -1047,6 +1356,30 @@ fn optional_id<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, Pro
 fn identifier<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
     optional_id(value, field)?
         .ok_or_else(|| ProxyError::protocol("Missing native response identifier"))
+}
+
+fn tool_identifier<'a>(
+    value: &'a Value,
+    field: &str,
+    allow_empty: bool,
+) -> Result<Option<&'a str>, ProxyError> {
+    let id = optional_string(value, field)?;
+    if id.is_some_and(|id| {
+        (!allow_empty && id.is_empty())
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }) {
+        return Err(ProxyError::protocol(
+            "Invalid native tool name or namespace",
+        ));
+    }
+    Ok(id)
+}
+
+fn present(value: &Value, field: &str) -> bool {
+    value.get(field).is_some_and(|value| !value.is_null())
 }
 
 fn optional_array<'a>(value: &'a Value, field: &str) -> Result<Option<&'a [Value]>, ProxyError> {
@@ -1298,6 +1631,56 @@ mod tests {
             part.apply(Patch::Delta(&chunk), &mut budget).unwrap();
             assert!(part.apply(Patch::Delta("x"), &mut budget).is_err());
         }
+    }
+
+    #[test]
+    fn namespaces_preserve_equal_local_names_but_not_conflicting_call_identity() {
+        let call = |index, namespace| {
+            json!({
+                "type":"response.output_item.added", "output_index":index,
+                "item":{"type":"function_call","id":format!("fc_{index}"),
+                    "call_id":format!("call_{index}"),"namespace":namespace,"name":"lookup","arguments":""}
+            })
+        };
+        let mut t = translator(false);
+        for (index, expected) in [(0, "left"), (1, "right")] {
+            assert!(t.accept(&call(index, expected)).unwrap().iter().any(|event| matches!(event,
+                GenerationEvent::BlockStart { block: Content::Item(item), .. }
+                    if matches!(item.as_ref(), TranscriptItem::Call { namespace: Some(ns), name, .. }
+                        if ns == expected && name == "lookup"))));
+        }
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done", "output_index":0,
+                "item":{"type":"function_call","id":"fc_0","call_id":"call_0",
+                    "namespace":"right","name":"lookup","arguments":"{}"}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_opaque_items_and_unknown_semantic_events_before_output() {
+        let mut t = translator(false);
+        assert!(
+            t.accept(&json!({"type":"codex.response.metadata"}))
+                .unwrap()
+                .iter()
+                .all(|event| !event.commits_generation())
+        );
+        assert!(
+            t.accept(&json!({"type":"response.unverified_tool.delta"}))
+                .is_err()
+        );
+        let mut t = translator(false);
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","name":"lookup","call_id":"call_0",
+                    "arguments":"{}","encrypted_function_args":["opaque"]}
+            }))
+            .is_err()
+        );
     }
 
     #[test]

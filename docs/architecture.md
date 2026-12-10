@@ -32,7 +32,7 @@ account commands, usage/reset); blocking implementations remain behind `spawn_bl
 Provider ports receive a narrow account identity, not the serialized registry record.
 `bootstrap::http_state` composes injectable components; architecture tests guard
 these dependencies. Both protocols and response modes share the admission pool and consume the same type
-of neutral EventStream. [Responses field and capability matrix](inbounds/codex-cli.md#field-and-capability-matrix)
+of generation event stream. [Responses field and capability matrix](inbounds/codex-cli.md#field-and-capability-matrix)
 
 ## Request lifecycle
 
@@ -140,7 +140,46 @@ Docker runs UID/GID 10001 with a named volume at `/var/lib/llm-proxy`; the image
 its private `state/` child through volume copy-up. Compose uses host networking
 with the API listener on IPv4 loopback.
 
+## Controlled native Responses path
+
+The Responses adapter keeps an allowlisted, structurally validated JSON body
+in `domain::NativeRequest`, with the existing shared request model and delivery
+flag. The application routes, selects an account and commits on semantic output
+as before. Native upstream preparation strips client metadata, applies route
+and delivery policy, verifies signed reasoning ownership, and serializes under
+the outbound size limit. Anthropic continues through its normalized transcript
+translation; it never enters native preparation.
+
+The Codex stream tracker validates typed item identities, authoritative snapshots,
+terminal state and resource bounds before emitting shared generation events.
+Namespace, assistant phase, client search items, structured text results and
+`end_turn` have explicit representations. Unknown semantic events fail closed;
+known control events do not commit a generation. Both HTTP delivery modes use
+the same terminal/lifecycle information.
+
+Upstream headers are built from the selected proxy credential. No incoming
+Authorization, Cookie, Host, connection/framing, capability or turn-metadata
+headers are relayed. Native thread/session headers derive from the validated
+local hint. HTTP failures use sanitized, classified status and errors rather
+than preserving arbitrary upstream status or bodies. A numeric `Retry-After`
+is propagated when available; after commitment errors become protocol-specific
+SSE events. Usage is extracted from the terminal response; cached and reasoning
+counts are not added again to input/output totals. The Anthropic path retains
+its local estimate fallback; native missing usage counters default to zero.
+
 ## Responses implementation provenance
+
+Client contract source: [`openai/codex` `rust-v0.175.0`](https://github.com/openai/codex/tree/e238de1bcd1053af0d24da373a37391f5dd4df63),
+commit `e238de1bcd1053af0d24da373a37391f5dd4df63`, matching the installed CLI.
+`codex-api/src/common.rs` and `core/src/client.rs` define the request;
+`tools/src/{tool_spec,responses_api,tool_search}.rs`, `core/src/tools/{router,handlers/tool_search}.rs`
+and `protocol/src/models.rs` define declarations and transcript items.
+`codex-api/src/sse/responses.rs` consumes stream events. The bundled model
+catalog is in `models-manager/models.json`; `model-provider/src/models_endpoint.rs`
+selects discovery. `core/src/compact_remote_v2_attempt.rs` and the pinned
+`core/tests/suite/compact_remote.rs` establish the compaction trigger and route.
+The project started from `5662e51`; changes between `f7c8214` and that checkout
+were documentation-only, including the moves to `docs/inbounds` and `docs/providers`.
 
 Reference: [`vayungodara/cliproxy-rs@5c64274a6fb47544316c5e43bd4a70ff49296e06`](https://github.com/vayungodara/cliproxy-rs/tree/5c64274a6fb47544316c5e43bd4a70ff49296e06) (read-only source review).
 

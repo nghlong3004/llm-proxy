@@ -1,14 +1,22 @@
-use crate::domain::{error::ProxyError, *};
+use crate::domain::{
+    GenerationRequest, NativeRequest, ReasoningEffort, RequestPurpose, ToolChoice,
+    error::ProxyError,
+};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const MAX_ITEMS: usize = 4096;
+const MAX_MODEL_ID: usize = 256;
 const MAX_TOOL_INPUT: usize = 1024 * 1024;
 const MAX_REASONING_ENVELOPE: usize = 12 * 1024 * 1024;
+const DEFAULT_NAMESPACE: &str = "functions";
 
 pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
-    fields(
-        &value,
+    let Value::Object(body) = value else {
+        return Err(ProxyError::invalid("Expected a JSON object"));
+    };
+    allowed_fields(
+        &body,
         &[
             "model",
             "input",
@@ -24,381 +32,641 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
             "max_output_tokens",
             "prompt_cache_key",
             "client_metadata",
+            "service_tier",
         ],
     )?;
-    if boolean(&value, "store", false)? {
+    if body
+        .get("store")
+        .is_some_and(|value| value.as_bool() != Some(false))
+    {
         return Err(ProxyError::invalid("Stored Responses are not supported"));
     }
-    // Codex sends advisory client metadata. Never forward it or use it as identity.
-    if let Some(metadata) = value.get("client_metadata")
-        && !metadata.is_null()
-        && !metadata.as_object().is_some_and(|m| m.len() <= 32)
+    if body
+        .get("service_tier")
+        .is_some_and(|value| !matches!(value.as_str(), Some("priority" | "ultrafast")))
+    {
+        return Err(ProxyError::invalid("Unsupported service_tier value"));
+    }
+    // Advisory metadata never controls routing. Outbound strips it before dispatch.
+    if let Some(metadata) = non_null(&body, "client_metadata")
+        && !metadata
+            .as_object()
+            .is_some_and(|m| m.len() <= 32 && m.values().all(Value::is_string))
     {
         return Err(ProxyError::invalid("Invalid client metadata"));
     }
-    let model = required(&value, "model")?;
-    let system = optional(&value, "instructions")?.unwrap_or_default();
-    let input = value
-        .get("input")
-        .ok_or_else(|| ProxyError::invalid("input is required"))?;
-    let messages = match input {
-        Value::String(text) => vec![Message {
-            role: Role::User,
-            content: vec![Content::Text(text.clone())],
-        }],
-        _ => decode_items(array(input)?)?,
-    };
-    let (tools, types) = decode_tools(value.get("tools"))?;
-    let tool_choice = match value.get("tool_choice") {
-        None | Some(Value::Null) => ToolChoice::Auto,
-        Some(Value::String(s)) => match s.as_str() {
-            "auto" => ToolChoice::Auto,
-            "none" => ToolChoice::None,
-            "required" => ToolChoice::Required,
-            _ => return Err(ProxyError::invalid("Unsupported tool choice")),
-        },
-        Some(choice) => {
-            fields(choice, &["type", "name"])?;
-            let name = required(choice, "name")?;
-            let kind = required(choice, "type")?;
-            if types.get(name.as_str()).copied() != Some(kind.as_str()) {
-                return Err(ProxyError::invalid(
-                    "Tool choice does not match a declaration",
-                ));
-            }
-            ToolChoice::Named(name)
-        }
-    };
-    if tool_choice == ToolChoice::Required && tools.is_empty() {
-        return Err(ProxyError::invalid(
-            "Required tool choice needs at least one tool",
-        ));
+    let model = required_string(&body, "model")?;
+    if model.len() > MAX_MODEL_ID || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ProxyError::invalid("Invalid model ID"));
     }
-    let mut options = TranscriptOptions::default();
-    if let Some(include) = value.get("include").filter(|v| !v.is_null()) {
-        for item in array(include)? {
-            if item.as_str() != Some("reasoning.encrypted_content") {
-                return Err(ProxyError::invalid("Unsupported include value"));
-            }
-            options.encrypted_reasoning = true;
-        }
-    }
-    options.cache_key = optional(&value, "prompt_cache_key")?;
-    if options
-        .cache_key
-        .as_ref()
-        .is_some_and(|s| !super::valid_identifier(s))
+    let model = model.to_owned();
+    let stream = boolean(&body, "stream")?.unwrap_or_default();
+    optional_string(&body, "instructions")?;
+    boolean(&body, "parallel_tool_calls")?;
+    if optional_string(&body, "prompt_cache_key")?.is_some_and(|key| !super::valid_identifier(key))
     {
         return Err(ProxyError::invalid("Invalid prompt_cache_key"));
     }
-    let mut effort = None;
-    if let Some(reasoning) = value.get("reasoning").filter(|v| !v.is_null()) {
-        fields(reasoning, &["effort", "summary"])?;
-        effort = optional(reasoning, "effort")?
-            .map(|e| e.parse())
-            .transpose()?;
-        options.reasoning_summary = choice(reasoning, "summary", &["auto", "concise", "detailed"])?;
+    let input = body
+        .get("input")
+        .ok_or_else(|| ProxyError::invalid("input is required"))?;
+    if !input.is_string() {
+        validate_items(array(input)?)?;
     }
-    let mut output_format = None;
-    if let Some(text) = value.get("text").filter(|v| !v.is_null()) {
-        fields(text, &["format", "verbosity"])?;
-        options.verbosity = choice(text, "verbosity", &["low", "medium", "high"])?;
-        if let Some(format) = text.get("format").filter(|v| !v.is_null()) {
-            match format.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    fields(format, &["type"])?;
-                }
-                Some("json_schema") => {
-                    fields(format, &["type", "name", "description", "schema", "strict"])?;
-                    required(format, "name")?;
-                    optional(format, "description")?;
-                    boolean(format, "strict", false)?;
-                    if !format.get("schema").is_some_and(Value::is_object) {
-                        return Err(ProxyError::invalid(
-                            "Structured output requires a schema object",
-                        ));
-                    }
-                    output_format = Some(format.clone());
-                }
-                _ => return Err(ProxyError::invalid("Unsupported text format")),
-            }
-        }
+    let tools = non_null(&body, "tools")
+        .map(array)
+        .transpose()?
+        .unwrap_or_default();
+    let catalog = validate_tools(tools, ToolList::Request)?;
+    validate_tool_choice(&body, &catalog)?;
+    validate_controls(&body)?;
+    let include = non_null(&body, "include")
+        .map(array)
+        .transpose()?
+        .unwrap_or_default();
+    if include
+        .iter()
+        .any(|item| item.as_str() != Some("reasoning.encrypted_content"))
+    {
+        return Err(ProxyError::invalid("Unsupported include value"));
     }
-    let max_output_tokens = value
-        .get("max_output_tokens")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_u64()
+    let max_output_tokens = non_null(&body, "max_output_tokens")
+        .map(|value| {
+            value
+                .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| n > 0)
                 .ok_or_else(|| ProxyError::invalid("max_output_tokens must be a positive integer"))
         })
         .transpose()?;
+    let encrypted_reasoning = !include.is_empty();
     Ok(GenerationRequest {
         purpose: RequestPurpose::Conversation,
-        transcript: Some(options),
+        transcript: Some(NativeRequest {
+            body,
+            encrypted_reasoning,
+        }),
         model,
-        system,
-        messages,
-        tools,
-        tool_choice,
-        parallel_tools: boolean(&value, "parallel_tool_calls", true)?,
-        stream: boolean(&value, "stream", false)?,
-        effort,
+        system: String::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: ToolChoice::Auto,
+        parallel_tools: false,
+        stream,
+        effort: None,
         thinking: false,
         max_output_tokens,
-        output_format,
+        output_format: None,
         compact: false,
     })
 }
 
-fn decode_items(items: &[Value]) -> Result<Vec<Message>, ProxyError> {
+fn validate_controls(body: &Map<String, Value>) -> Result<(), ProxyError> {
+    if let Some(reasoning) = non_null(body, "reasoning") {
+        let reasoning = fields(reasoning, &["effort", "summary"])?;
+        if let Some(effort) = optional_string(reasoning, "effort")? {
+            effort.parse::<ReasoningEffort>()?;
+        }
+        choice(reasoning, "summary", &["auto", "concise", "detailed"])?;
+    }
+    if let Some(text) = non_null(body, "text") {
+        let text = fields(text, &["format", "verbosity"])?;
+        choice(text, "verbosity", &["low", "medium", "high"])?;
+        if let Some(format) = non_null(text, "format") {
+            match format.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    fields(format, &["type"])?;
+                }
+                Some("json_schema") => {
+                    let format =
+                        fields(format, &["type", "name", "description", "schema", "strict"])?;
+                    required_string(format, "name")?;
+                    optional_string(format, "description")?;
+                    boolean(format, "strict")?;
+                    if !format.get("schema").is_some_and(Value::is_object) {
+                        return Err(ProxyError::invalid(
+                            "Structured output requires a schema object",
+                        ));
+                    }
+                }
+                _ => return Err(ProxyError::invalid("Unsupported text format")),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Function,
+    Custom,
+    Search,
+}
+
+struct Call<'a> {
+    kind: CallKind,
+    name: Option<&'a str>,
+    namespace: &'a str,
+    completed: bool,
+}
+
+fn validate_items(items: &[Value]) -> Result<(), ProxyError> {
     let mut item_ids = HashSet::new();
-    let mut pending = HashMap::new();
-    let mut call_ids = HashSet::new();
-    let mut messages = Vec::with_capacity(items.len());
+    let mut calls = HashMap::new();
     for item in items {
-        let id = optional(item, "id")?;
-        if let Some(id) = id.as_deref()
-            && (!super::valid_identifier(id) || !item_ids.insert(required_ref(item, "id")?))
+        let object = object(item)?;
+        let id = optional_string(object, "id")?;
+        if let Some(id) = id
+            && (!super::valid_identifier(id) || !item_ids.insert(id))
         {
             return Err(ProxyError::invalid("Invalid or duplicate item ID"));
         }
-        choice(item, "status", &["completed"])?;
-        let (role, body) = match item
-            .get("type")
-            .map(|_| required_ref(item, "type"))
-            .transpose()?
-            .unwrap_or("message")
-        {
-            "message" => {
-                fields(item, &["type", "id", "role", "content", "status"])?;
-                let role = match required_ref(item, "role")? {
-                    "system" => Role::System,
-                    "developer" => Role::Developer,
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    _ => return Err(ProxyError::invalid("Unsupported message role")),
-                };
-                let content = item
-                    .get("content")
-                    .ok_or_else(|| ProxyError::invalid("Missing message content"))?;
-                let parts = if let Some(text) = content.as_str() {
-                    vec![MessagePart::Text(text.to_owned())]
-                } else {
-                    array(content)?.iter().map(|part| match required_ref(part, "type")? {
-                        "input_text" if role != Role::Assistant => {
-                            fields(part, &["type", "text"])?;
-                            Ok(MessagePart::Text(string(part, "text")?))
-                        }
-                        "output_text" if role == Role::Assistant => {
-                            fields(part, &["type", "text", "annotations", "logprobs"])?;
-                            for name in ["annotations", "logprobs"] {
-                                if let Some(v) = part.get(name) && !v.is_null() && !array(v)?.is_empty() {
-                                    return Err(ProxyError::invalid("Nonempty historical annotations or logprobs are unsupported"));
-                                }
-                            }
-                            Ok(MessagePart::Text(string(part, "text")?))
-                        }
-                        "refusal" if role == Role::Assistant => {
-                            fields(part, &["type", "refusal"])?;
-                            Ok(MessagePart::Refusal(string(part, "refusal")?))
-                        }
-                        _ => Err(ProxyError::invalid("Unsupported message content for role")),
-                    }).collect::<Result<Vec<_>, _>>()?
-                };
-                (role, TranscriptItem::Message { id, parts })
-            }
-            kind @ ("custom_tool_call" | "function_call") => {
-                let custom = kind == "custom_tool_call";
-                let field = if custom { "input" } else { "arguments" };
-                fields(item, &["type", "id", "call_id", "name", field, "status"])?;
-                let key = checked_id(item, "call_id")?;
-                if !call_ids.insert(key) {
-                    return Err(ProxyError::invalid("Duplicate tool call ID"));
+        choice(object, "status", &["completed"])?;
+        match object.get("type") {
+            None => validate_message(object)?,
+            Some(value) => match value.as_str() {
+                Some("message") => validate_message(object)?,
+                Some("function_call") => register_call(object, CallKind::Function, &mut calls)?,
+                Some("custom_tool_call") => register_call(object, CallKind::Custom, &mut calls)?,
+                Some("tool_search_call") => register_call(object, CallKind::Search, &mut calls)?,
+                Some("function_call_output") => {
+                    validate_result(object, CallKind::Function, &mut calls)?
                 }
-                pending.insert(key, custom);
-                let name = tool_name(item)?;
-                let raw = required(item, field)?;
-                if raw.len() > MAX_TOOL_INPUT {
-                    return Err(ProxyError::invalid("Tool input exceeds 1 MiB"));
+                Some("custom_tool_call_output") => {
+                    validate_result(object, CallKind::Custom, &mut calls)?
                 }
-                let input = if custom {
-                    ToolInput::Custom(raw)
-                } else {
-                    if !serde_json::from_str::<Value>(&raw).is_ok_and(|v| v.is_object()) {
-                        return Err(ProxyError::invalid(
-                            "Function arguments must be a JSON object",
-                        ));
-                    }
-                    ToolInput::Function(raw)
-                };
-                (
-                    Role::Assistant,
-                    TranscriptItem::Call {
-                        item_id: id,
-                        call_id: key.to_owned(),
-                        name,
-                        input,
-                    },
-                )
-            }
-            kind @ ("custom_tool_call_output" | "function_call_output") => {
-                fields(item, &["type", "id", "call_id", "output", "status"])?;
-                let custom = kind == "custom_tool_call_output";
-                let key = checked_id(item, "call_id")?;
-                if pending.remove(key) != Some(custom) {
-                    return Err(ProxyError::invalid(
-                        "Tool output does not match a prior call",
-                    ));
+                Some("tool_search_output") => {
+                    validate_result(object, CallKind::Search, &mut calls)?
                 }
-                let output = string(item, "output")?;
-                (
-                    Role::User,
-                    TranscriptItem::Result {
-                        item_id: id,
-                        call_id: key.to_owned(),
-                        custom,
-                        output,
-                    },
-                )
-            }
-            "reasoning" => {
-                fields(
-                    item,
-                    &[
-                        "type",
-                        "id",
-                        "summary",
-                        "encrypted_content",
-                        "content",
-                        "status",
-                    ],
-                )?;
-                // Codex serializes the unpopulated private-content field as JSON null.
-                if item
-                    .get("content")
-                    .is_some_and(|content| !content.is_null())
-                {
-                    return Err(ProxyError::invalid(
-                        "Plain private reasoning is unsupported",
-                    ));
+                Some("reasoning") => validate_reasoning(object, id)?,
+                Some(
+                    "compaction_trigger" | "compaction" | "compaction_summary"
+                    | "context_compaction",
+                ) => {
+                    return Err(ProxyError::invalid("Native compaction is not supported")
+                        .with_code("unsupported_compaction"));
                 }
-                let mut summary = Vec::new();
-                if let Some(parts) = item.get("summary") {
-                    for part in array(parts)? {
-                        fields(part, &["type", "text"])?;
-                        if required_ref(part, "type")? != "summary_text" {
-                            return Err(ProxyError::invalid("Unsupported reasoning summary part"));
-                        }
-                        summary.push(string(part, "text")?);
-                    }
-                }
-                let signature = optional(item, "encrypted_content")?;
-                if signature
-                    .as_ref()
-                    .is_some_and(|s| id.is_none() || s.len() > MAX_REASONING_ENVELOPE)
-                {
-                    return Err(ProxyError::invalid("Invalid reasoning envelope"));
-                }
-                (
-                    Role::Assistant,
-                    TranscriptItem::Reasoning {
-                        id,
-                        summary,
-                        signature,
-                    },
-                )
-            }
-            _ => return Err(ProxyError::invalid("Unsupported input item type")),
-        };
-        messages.push(Message {
-            role,
-            content: vec![Content::Item(Box::new(body))],
-        });
-    }
-    Ok(messages)
-}
-
-fn decode_tools(value: Option<&Value>) -> Result<(Vec<Tool>, HashMap<&str, &str>), ProxyError> {
-    let mut types = HashMap::new();
-    let mut tools = Vec::new();
-    if let Some(value) = value.filter(|v| !v.is_null()) {
-        for tool in array(value)? {
-            let kind = required_ref(tool, "type")?;
-            let name = tool_name(tool)?;
-            if types.insert(required_ref(tool, "name")?, kind).is_some() {
-                return Err(ProxyError::invalid("Conflicting tool declarations"));
-            }
-            let description = optional(tool, "description")?;
-            tools.push(match kind {
-                "function" => {
-                    fields(
-                        tool,
-                        &["type", "name", "description", "parameters", "strict"],
-                    )?;
-                    let parameters = tool.get("parameters").filter(|v| !v.is_null()).cloned();
-                    if parameters.as_ref().is_some_and(|v| !v.is_object()) {
-                        return Err(ProxyError::invalid(
-                            "Function parameters must be a schema object",
-                        ));
-                    }
-                    let strict = tool
-                        .get("strict")
-                        .filter(|v| !v.is_null())
-                        .map(|_| boolean(tool, "strict", false))
-                        .transpose()?;
-                    Tool::FunctionSpec {
-                        name,
-                        description,
-                        parameters,
-                        strict,
-                    }
-                }
-                "custom" => {
-                    fields(tool, &["type", "name", "description", "format"])?;
-                    let grammar = match tool.get("format").filter(|v| !v.is_null()) {
-                        None => None,
-                        Some(format) => match required_ref(format, "type")? {
-                            "text" => {
-                                fields(format, &["type"])?;
-                                None
-                            }
-                            "grammar" => {
-                                fields(format, &["type", "syntax", "definition"])?;
-                                let syntax = choice(format, "syntax", &["lark", "regex"])?
-                                    .ok_or_else(|| ProxyError::invalid("Missing grammar syntax"))?;
-                                let definition = required(format, "definition")?;
-                                if definition.len() > MAX_TOOL_INPUT {
-                                    return Err(ProxyError::invalid("Tool grammar exceeds 1 MiB"));
-                                }
-                                Some(Grammar { syntax, definition })
-                            }
-                            _ => return Err(ProxyError::invalid("Unsupported custom tool format")),
-                        },
-                    };
-                    Tool::Custom {
-                        name,
-                        description,
-                        grammar,
-                    }
-                }
-                _ => return Err(ProxyError::invalid("Unsupported tool declaration type")),
-            });
+                _ => return Err(ProxyError::invalid("Unsupported input item type")),
+            },
         }
     }
-    Ok((tools, types))
+    Ok(())
+}
+
+fn validate_message(item: &Map<String, Value>) -> Result<(), ProxyError> {
+    allowed_fields(item, &["type", "id", "role", "content", "phase", "status"])?;
+    let assistant = match required_string(item, "role")? {
+        "assistant" => true,
+        "system" | "developer" | "user" => false,
+        _ => return Err(ProxyError::invalid("Unsupported message role")),
+    };
+    if choice(
+        item,
+        "phase",
+        &["commentary", "partial_answer", "final_answer"],
+    )?
+    .is_some()
+        && !assistant
+    {
+        return Err(ProxyError::invalid(
+            "Message phase requires the assistant role",
+        ));
+    }
+    let content = item
+        .get("content")
+        .ok_or_else(|| ProxyError::invalid("Missing message content"))?;
+    if !content.is_string() {
+        for part in array(content)? {
+            let part = object(part)?;
+            match required_string(part, "type")? {
+                "input_text" if !assistant => validate_input_text(part)?,
+                "output_text" if assistant => {
+                    allowed_fields(part, &["type", "text", "annotations", "logprobs"])?;
+                    for name in ["annotations", "logprobs"] {
+                        if let Some(value) = non_null(part, name)
+                            && !array(value)?.is_empty()
+                        {
+                            return Err(ProxyError::invalid(
+                                "Nonempty historical annotations or logprobs are unsupported",
+                            ));
+                        }
+                    }
+                    string(part, "text")?;
+                }
+                "refusal" if assistant => {
+                    allowed_fields(part, &["type", "refusal"])?;
+                    string(part, "refusal")?;
+                }
+                _ => return Err(ProxyError::invalid("Unsupported message content for role")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_input_text(part: &Map<String, Value>) -> Result<(), ProxyError> {
+    allowed_fields(part, &["type", "text"])?;
+    string(part, "text")?;
+    Ok(())
+}
+
+fn register_call<'a>(
+    item: &'a Map<String, Value>,
+    kind: CallKind,
+    calls: &mut HashMap<&'a str, Call<'a>>,
+) -> Result<(), ProxyError> {
+    let (name, namespace) = match kind {
+        CallKind::Search => {
+            allowed_fields(
+                item,
+                &["type", "id", "call_id", "status", "execution", "arguments"],
+            )?;
+            validate_client_execution(item)?;
+            let arguments = item
+                .get("arguments")
+                .ok_or_else(|| ProxyError::invalid("Tool search requires arguments"))?;
+            let arguments = fields(arguments, &["query", "limit"])?;
+            let query = string(arguments, "query")?;
+            if query.len() > MAX_TOOL_INPUT || query.trim().is_empty() {
+                return Err(ProxyError::invalid(
+                    "Tool search requires a nonblank query of at most 1 MiB",
+                ));
+            }
+            if non_null(arguments, "limit").is_some_and(|limit| limit.as_u64().is_none()) {
+                return Err(ProxyError::invalid(
+                    "Tool search limit must be an unsigned integer",
+                ));
+            }
+            (None, DEFAULT_NAMESPACE)
+        }
+        CallKind::Function | CallKind::Custom => {
+            let field = if kind == CallKind::Function {
+                "arguments"
+            } else {
+                "input"
+            };
+            allowed_fields(
+                item,
+                &[
+                    "type",
+                    "id",
+                    "call_id",
+                    "name",
+                    "namespace",
+                    field,
+                    "status",
+                ],
+            )?;
+            let raw = required_string(item, field)?;
+            if raw.len() > MAX_TOOL_INPUT {
+                return Err(ProxyError::invalid("Tool input exceeds 1 MiB"));
+            }
+            if kind == CallKind::Function
+                && !serde_json::from_str::<Value>(raw).is_ok_and(|value| value.is_object())
+            {
+                return Err(ProxyError::invalid(
+                    "Function arguments must be a JSON object",
+                ));
+            }
+            (
+                Some(tool_name(item)?),
+                namespace(item)?.unwrap_or(DEFAULT_NAMESPACE),
+            )
+        }
+    };
+    if calls
+        .insert(
+            checked_id(item, "call_id")?,
+            Call {
+                kind,
+                name,
+                namespace,
+                completed: false,
+            },
+        )
+        .is_some()
+    {
+        return Err(ProxyError::invalid("Duplicate tool call ID"));
+    }
+    Ok(())
+}
+
+fn validate_result(
+    item: &Map<String, Value>,
+    kind: CallKind,
+    calls: &mut HashMap<&str, Call<'_>>,
+) -> Result<(), ProxyError> {
+    let call_id = checked_id(item, "call_id")?;
+    let call = calls
+        .get_mut(call_id)
+        .filter(|entry| entry.kind == kind && !entry.completed)
+        .ok_or_else(|| ProxyError::invalid("Tool output does not match a prior call"))?;
+    match kind {
+        CallKind::Search => {
+            allowed_fields(
+                item,
+                &["type", "id", "call_id", "status", "execution", "tools"],
+            )?;
+            validate_client_execution(item)?;
+            if required_string(item, "status")? != "completed" {
+                return Err(ProxyError::invalid("Tool search output must be completed"));
+            }
+            let tools = item
+                .get("tools")
+                .ok_or_else(|| ProxyError::invalid("Tool search output requires tools"))?;
+            validate_tools(array(tools)?, ToolList::SearchResult)?;
+        }
+        CallKind::Function | CallKind::Custom => {
+            let allowed: &[&str] = if kind == CallKind::Function {
+                &[
+                    "type",
+                    "id",
+                    "call_id",
+                    "name",
+                    "namespace",
+                    "output",
+                    "status",
+                ]
+            } else {
+                &["type", "id", "call_id", "name", "output", "status"]
+            };
+            allowed_fields(item, allowed)?;
+            if optional_string(item, "name")?.is_some_and(|name| Some(name) != call.name)
+                || namespace(item)?.is_some_and(|namespace| namespace != call.namespace)
+            {
+                return Err(ProxyError::invalid(
+                    "Tool output does not match a prior call",
+                ));
+            }
+            let output = item
+                .get("output")
+                .ok_or_else(|| ProxyError::invalid("Tool result requires output"))?;
+            if !output.is_string() {
+                for part in array(output)? {
+                    let part = object(part)?;
+                    if required_string(part, "type")? != "input_text" {
+                        return Err(ProxyError::invalid("Unsupported tool output content"));
+                    }
+                    validate_input_text(part)?;
+                }
+            }
+        }
+    }
+    call.completed = true;
+    Ok(())
+}
+
+fn validate_reasoning(item: &Map<String, Value>, id: Option<&str>) -> Result<(), ProxyError> {
+    allowed_fields(
+        item,
+        &[
+            "type",
+            "id",
+            "summary",
+            "encrypted_content",
+            "content",
+            "status",
+        ],
+    )?;
+    if non_null(item, "content").is_some() {
+        return Err(ProxyError::invalid(
+            "Plain private reasoning is unsupported",
+        ));
+    }
+    if let Some(parts) = item.get("summary") {
+        for part in array(parts)? {
+            let part = fields(part, &["type", "text"])?;
+            if required_string(part, "type")? != "summary_text" {
+                return Err(ProxyError::invalid("Unsupported reasoning summary part"));
+            }
+            string(part, "text")?;
+        }
+    }
+    if let Some(signature) = optional_string(item, "encrypted_content")?
+        && (id.is_none() || !valid_reasoning_envelope(signature))
+    {
+        return Err(ProxyError::invalid("Invalid reasoning envelope"));
+    }
+    Ok(())
+}
+
+fn valid_reasoning_envelope(signature: &str) -> bool {
+    if signature.len() > MAX_REASONING_ENVELOPE {
+        return false;
+    }
+    // Recognize the signer wire shape without allocating or decoding ciphertext here.
+    signature
+        .strip_prefix("llmp:codex:v1:")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(payload, tag)| tag.len() == 43 && base64url(payload) && base64url(tag))
+}
+
+fn base64url(value: &str) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let Some(last) = value
+        .as_bytes()
+        .last()
+        .and_then(|b| ALPHABET.iter().position(|c| c == b))
+    else {
+        return false;
+    };
+    let tail_bits = match value.len() % 4 {
+        0 => 0,
+        2 => 4,
+        3 => 2,
+        _ => return false,
+    };
+    last.trailing_zeros() >= tail_bits
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolList {
+    Request,
+    SearchResult,
+}
+
+#[derive(Default)]
+struct Catalog<'a> {
+    tools: HashMap<(&'a str, &'a str), CallKind>,
+    namespaces: HashSet<&'a str>,
+    search: bool,
+}
+
+fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyError> {
+    let mut catalog = Catalog::default();
+    for tool in tools {
+        let tool = object(tool)?;
+        match required_string(tool, "type")? {
+            "namespace" => {
+                allowed_fields(tool, &["type", "name", "description", "tools"])?;
+                let namespace = tool_name(tool)?;
+                string(tool, "description")?;
+                if !catalog.namespaces.insert(namespace) {
+                    return Err(ProxyError::invalid("Conflicting tool namespaces"));
+                }
+                let children = tool
+                    .get("tools")
+                    .ok_or_else(|| ProxyError::invalid("Namespace requires tools"))?;
+                for child in array(children)? {
+                    register_tool(object(child)?, namespace, list, &mut catalog)?;
+                }
+            }
+            "tool_search" if list == ToolList::Request => {
+                allowed_fields(tool, &["type", "execution", "description", "parameters"])?;
+                validate_client_execution(tool)?;
+                string(tool, "description")?;
+                if !tool.get("parameters").is_some_and(Value::is_object) {
+                    return Err(ProxyError::invalid("Tool search requires a schema object"));
+                }
+                if catalog.search {
+                    return Err(ProxyError::invalid("Conflicting tool declarations"));
+                }
+                catalog.search = true;
+            }
+            "custom" if list == ToolList::SearchResult => {
+                return Err(ProxyError::invalid(
+                    "Search result custom tool requires a namespace",
+                ));
+            }
+            _ => register_tool(tool, DEFAULT_NAMESPACE, list, &mut catalog)?,
+        }
+    }
+    Ok(catalog)
+}
+
+fn register_tool<'a>(
+    tool: &'a Map<String, Value>,
+    namespace: &'a str,
+    list: ToolList,
+    catalog: &mut Catalog<'a>,
+) -> Result<(), ProxyError> {
+    let kind = match required_string(tool, "type")? {
+        "function" => {
+            allowed_fields(
+                tool,
+                &[
+                    "type",
+                    "name",
+                    "description",
+                    "parameters",
+                    "strict",
+                    "defer_loading",
+                ],
+            )?;
+            boolean(tool, "strict")?;
+            if non_null(tool, "parameters").is_some_and(|value| !value.is_object()) {
+                return Err(ProxyError::invalid(
+                    "Function parameters must be a schema object",
+                ));
+            }
+            CallKind::Function
+        }
+        "custom" => {
+            allowed_fields(
+                tool,
+                &["type", "name", "description", "format", "defer_loading"],
+            )?;
+            validate_custom_format(tool)?;
+            CallKind::Custom
+        }
+        _ => return Err(ProxyError::invalid("Unsupported tool declaration type")),
+    };
+    let deferred = boolean(tool, "defer_loading")?;
+    if list == ToolList::SearchResult && deferred != Some(true) {
+        return Err(ProxyError::invalid("Search result tool must defer loading"));
+    }
+    optional_string(tool, "description")?;
+    let name = tool_name(tool)?;
+    if catalog.tools.len() >= MAX_ITEMS {
+        return Err(ProxyError::invalid(
+            "Tool catalog exceeds 4096 declarations",
+        ));
+    }
+    if catalog.tools.insert((namespace, name), kind).is_some() {
+        return Err(ProxyError::invalid("Conflicting tool declarations"));
+    }
+    Ok(())
+}
+
+fn validate_custom_format(tool: &Map<String, Value>) -> Result<(), ProxyError> {
+    if let Some(format) = non_null(tool, "format") {
+        let format = object(format)?;
+        match required_string(format, "type")? {
+            "text" => allowed_fields(format, &["type"])?,
+            "grammar" => {
+                allowed_fields(format, &["type", "syntax", "definition"])?;
+                choice(format, "syntax", &["lark", "regex"])?
+                    .ok_or_else(|| ProxyError::invalid("Missing grammar syntax"))?;
+                if required_string(format, "definition")?.len() > MAX_TOOL_INPUT {
+                    return Err(ProxyError::invalid("Tool grammar exceeds 1 MiB"));
+                }
+            }
+            _ => return Err(ProxyError::invalid("Unsupported custom tool format")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_choice(
+    body: &Map<String, Value>,
+    catalog: &Catalog<'_>,
+) -> Result<(), ProxyError> {
+    let Some(choice) = non_null(body, "tool_choice") else {
+        return Ok(());
+    };
+    if let Some(choice) = choice.as_str() {
+        return match choice {
+            "auto" | "none" => Ok(()),
+            "required" if !catalog.tools.is_empty() || catalog.search => Ok(()),
+            "required" => Err(ProxyError::invalid(
+                "Required tool choice needs at least one tool",
+            )),
+            _ => Err(ProxyError::invalid("Unsupported tool choice")),
+        };
+    }
+    let choice = fields(choice, &["type", "name"])?;
+    let name = tool_name(choice)?;
+    let kind = match required_string(choice, "type")? {
+        "function" => Some(CallKind::Function),
+        "custom" => Some(CallKind::Custom),
+        _ => None,
+    };
+    if kind.is_some() && catalog.tools.get(&(DEFAULT_NAMESPACE, name)).copied() == kind {
+        return Ok(());
+    }
+    Err(ProxyError::invalid(
+        "Tool choice does not match a declaration",
+    ))
+}
+
+fn validate_client_execution(object: &Map<String, Value>) -> Result<(), ProxyError> {
+    if required_string(object, "execution")? != "client" {
+        return Err(ProxyError::invalid("Only client tool search is supported"));
+    }
+    Ok(())
+}
+
+fn object(value: &Value) -> Result<&Map<String, Value>, ProxyError> {
+    value
+        .as_object()
+        .ok_or_else(|| ProxyError::invalid("Expected a JSON object"))
 }
 
 fn fields<'a>(value: &'a Value, supported: &[&str]) -> Result<&'a Map<String, Value>, ProxyError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| ProxyError::invalid("Expected a JSON object"))?;
+    let object = object(value)?;
+    allowed_fields(object, supported)?;
+    Ok(object)
+}
+
+fn allowed_fields(object: &Map<String, Value>, supported: &[&str]) -> Result<(), ProxyError> {
     if object.keys().any(|key| !supported.contains(&key.as_str())) {
         return Err(ProxyError::invalid("Request contains an unsupported field")
             .with_code("unsupported_parameter"));
     }
-    Ok(object)
+    Ok(())
 }
 
 fn array(value: &Value) -> Result<&[Value], ProxyError> {
@@ -409,68 +677,323 @@ fn array(value: &Value) -> Result<&[Value], ProxyError> {
         .ok_or_else(|| ProxyError::invalid("Expected an array with at most 4096 entries"))
 }
 
-fn optional(value: &Value, field: &str) -> Result<Option<String>, ProxyError> {
-    value
-        .get(field)
-        .filter(|v| !v.is_null())
-        .map(|_| string(value, field))
+fn non_null<'a>(object: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
+    object.get(field).filter(|value| !value.is_null())
+}
+
+fn optional_string<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+) -> Result<Option<&'a str>, ProxyError> {
+    non_null(object, field)
+        .map(|_| string(object, field))
         .transpose()
 }
 
-fn boolean(value: &Value, field: &str, default: bool) -> Result<bool, ProxyError> {
-    value
-        .get(field)
-        .filter(|v| !v.is_null())
-        .map_or(Ok(default), |v| {
-            v.as_bool()
+fn boolean(object: &Map<String, Value>, field: &str) -> Result<Option<bool>, ProxyError> {
+    non_null(object, field)
+        .map(|value| {
+            value
+                .as_bool()
                 .ok_or_else(|| ProxyError::invalid(format!("{field} must be a boolean")))
         })
+        .transpose()
 }
 
-fn choice(value: &Value, field: &str, allowed: &[&str]) -> Result<Option<String>, ProxyError> {
-    let value = optional(value, field)?;
-    if value.as_deref().is_some_and(|v| !allowed.contains(&v)) {
+fn choice<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+    allowed: &[&str],
+) -> Result<Option<&'a str>, ProxyError> {
+    let value = optional_string(object, field)?;
+    if value.is_some_and(|value| !allowed.contains(&value)) {
         return Err(ProxyError::invalid(format!("Unsupported {field} value")));
     }
     Ok(value)
 }
 
-fn string(value: &Value, field: &str) -> Result<String, ProxyError> {
-    value
+fn string<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'a str, ProxyError> {
+    object
         .get(field)
         .and_then(Value::as_str)
-        .map(str::to_owned)
         .ok_or_else(|| ProxyError::invalid(format!("{field} must be a string")))
 }
 
-fn required_ref<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProxyError::invalid(format!("{field} must be a nonempty string")))
+fn required_string<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'a str, ProxyError> {
+    let value = string(object, field)?;
+    if value.is_empty() {
+        return Err(ProxyError::invalid(format!(
+            "{field} must be a nonempty string"
+        )));
+    }
+    Ok(value)
 }
 
-fn required(value: &Value, field: &str) -> Result<String, ProxyError> {
-    required_ref(value, field).map(str::to_owned)
-}
-
-fn checked_id<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
-    let id = required_ref(value, field)?;
+fn checked_id<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'a str, ProxyError> {
+    let id = required_string(object, field)?;
     if !super::valid_identifier(id) {
         return Err(ProxyError::invalid("Invalid item or call identifier"));
     }
     Ok(id)
 }
 
-fn tool_name(value: &Value) -> Result<String, ProxyError> {
-    let name = required_ref(value, "name")?;
+fn tool_name(object: &Map<String, Value>) -> Result<&str, ProxyError> {
+    let name = required_string(object, "name")?;
+    validate_tool_name(name)?;
+    Ok(name)
+}
+
+fn namespace(object: &Map<String, Value>) -> Result<Option<&str>, ProxyError> {
+    match optional_string(object, "namespace")? {
+        None => Ok(None),
+        Some("") => Ok(Some(DEFAULT_NAMESPACE)),
+        Some(namespace) => {
+            validate_tool_name(namespace)?;
+            Ok(Some(namespace))
+        }
+    }
+}
+
+fn validate_tool_name(name: &str) -> Result<(), ProxyError> {
     if name.len() > 64
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(ProxyError::invalid("Invalid tool name"));
+        return Err(ProxyError::invalid("Invalid tool name or namespace"));
     }
-    Ok(name.to_owned())
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn with_input(input: Value) -> Value {
+        json!({"model": "gpt-test", "input": input})
+    }
+
+    fn reason_envelope() -> String {
+        format!("llmp:codex:v1:e30.{}", "A".repeat(43))
+    }
+
+    #[test]
+    fn native_body_is_preserved_without_neutral_translation() {
+        let body = json!({
+            "model": "gpt-test", "input": "hello", "instructions": "be brief",
+            "stream": true, "store": false, "parallel_tool_calls": true,
+            "prompt_cache_key": "thread-test", "client_metadata": {"tag": "client-test"},
+            "reasoning": {"effort": "high", "summary": "detailed"},
+            "text": {"verbosity": "low", "format": {
+                "type": "json_schema", "name": "answer", "strict": true,
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+            }},
+            "tools": [{"type": "function", "name": "lookup", "strict": false,
+                "parameters": {"type": "object", "additionalProperties": true}}],
+            "tool_choice": {"type": "function", "name": "lookup"},
+            "max_output_tokens": 77, "service_tier": "priority"
+        });
+        let request = decode(body.clone()).unwrap();
+        let native = request.transcript.unwrap();
+        assert_eq!(Value::Object(native.body), body);
+        assert!(!native.encrypted_reasoning);
+        assert_eq!(request.model, "gpt-test");
+        assert!(request.stream);
+        assert_eq!(request.max_output_tokens, Some(77));
+        assert!(
+            request.messages.is_empty() && request.tools.is_empty() && request.system.is_empty()
+        );
+        assert_eq!(request.tool_choice, ToolChoice::Auto);
+        assert!(!request.parallel_tools && !request.thinking && !request.compact);
+        assert!(request.effort.is_none() && request.output_format.is_none());
+    }
+
+    #[test]
+    fn deferred_search_and_ordered_typed_history_are_preserved() {
+        let function = json!({"type": "function", "name": "lookup", "description": "Lookup",
+            "strict": false, "defer_loading": true, "parameters": {"type": "object"}});
+        let custom = json!({"type": "custom", "name": "apply_patch", "description": "Patch",
+            "defer_loading": true, "format": {"type": "grammar", "syntax": "lark", "definition": "start: TEXT"}});
+        let body = json!({
+            "model": "gpt-test",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {"type": "message", "role": "assistant", "phase": "partial_answer",
+                    "content": [{"type": "output_text", "text": "searching", "annotations": [], "logprobs": null}]},
+                {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "lookup", "limit": 2}},
+                {"type": "tool_search_output", "id": "tso_s", "call_id": "s", "execution": "client",
+                    "status": "completed", "tools": [{"type": "namespace", "name": "mcp__fixture", "description": "", "tools": [function, custom]}]},
+                {"type": "function_call", "call_id": "f", "namespace": "mcp__fixture", "name": "lookup", "arguments": "{ \"key\": 42 }"},
+                {"type": "custom_tool_call", "call_id": "c", "namespace": "mcp__fixture", "name": "apply_patch", "input": "patch\n"},
+                {"type": "custom_tool_call_output", "call_id": "c", "name": "apply_patch", "output": "applied\n"},
+                {"type": "function_call_output", "call_id": "f", "namespace": "mcp__fixture", "name": "lookup",
+                    "output": [{"type": "input_text", "text": " result\n"}]},
+                {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "thought"}],
+                    "content": null, "encrypted_content": reason_envelope()}
+            ],
+            "tools": [{"type": "tool_search", "execution": "client", "description": "Find tools", "parameters": {"type": "object"}},
+                {"type": "namespace", "name": "mcp__fixture", "description": "Fixture tools", "tools": [function, custom]}],
+            "include": ["reasoning.encrypted_content"], "service_tier": "ultrafast"
+        });
+        let native = decode(body.clone()).unwrap().transcript.unwrap();
+        assert!(native.encrypted_reasoning);
+        assert_eq!(Value::Object(native.body), body);
+    }
+
+    #[test]
+    fn routing_relevant_fields_are_bounded_and_typed() {
+        let mut body = with_input(json!("ping"));
+        for model in [
+            json!(""),
+            json!("bad\nmodel"),
+            json!("x".repeat(MAX_MODEL_ID + 1)),
+            json!(7),
+        ] {
+            body["model"] = model;
+            assert!(decode(body.clone()).is_err());
+        }
+        body["model"] = json!("x".repeat(MAX_MODEL_ID));
+        for tier in [
+            json!("auto"),
+            json!("default"),
+            json!("Priority"),
+            json!(null),
+            json!(true),
+        ] {
+            body["service_tier"] = tier;
+            assert!(decode(body.clone()).is_err());
+        }
+        body["service_tier"] = json!("priority");
+        for tokens in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("4"),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            body["max_output_tokens"] = tokens;
+            assert!(decode(body.clone()).is_err());
+        }
+        body["max_output_tokens"] = json!(null);
+        assert!(decode(body).unwrap().max_output_tokens.is_none());
+    }
+
+    #[test]
+    fn rejects_stored_continuation_unknown_parameters_and_ciphertext() {
+        for key in [
+            "previous_response_id",
+            "conversation",
+            "background",
+            "compaction_trigger",
+            "temperature",
+            "unknown_client_field",
+        ] {
+            let mut body = with_input(json!("ping"));
+            body[key] = json!(null);
+            let error = decode(body).unwrap_err();
+            assert_eq!(error.code, "unsupported_parameter");
+            assert!(!error.message.contains(key));
+        }
+        for store in [json!(true), json!("false"), json!(null)] {
+            let mut body = with_input(json!("ping"));
+            body["store"] = store;
+            assert!(decode(body).is_err());
+        }
+        for item in [
+            json!({"type": "item_reference", "id": "stored"}),
+            json!({"type": "compaction", "encrypted_content": "ciphertext"}),
+            json!({"type": "message", "role": "assistant", "content": "sample", "encrypted_content": "ciphertext"}),
+            json!({"type": "function_call", "name": "f", "call_id": "1", "arguments": "{}", "encrypted_function_args": ["ciphertext"]}),
+            json!({"type": "reasoning", "id": "r", "content": [], "summary": []}),
+            json!({"type": "reasoning", "id": "r", "encrypted_content": "upstream-ciphertext"}),
+            json!({"type": "reasoning", "encrypted_content": reason_envelope()}),
+            json!({"type": "reasoning", "id": "r", "encrypted_content": "llmp:codex:v1:e30.bad"}),
+        ] {
+            assert!(decode(with_input(json!([item]))).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_results_without_a_matching_prior_call() {
+        let function = json!({"type": "function_call", "id": "i", "call_id": "c", "namespace": "ns", "name": "f", "arguments": "{}"});
+        let result = json!({"type": "function_call_output", "call_id": "c", "output": "done"});
+        for items in [
+            json!([result, function]),
+            json!([function, result, result]),
+            json!([function, {"type": "message", "id": "i", "role": "assistant", "content": "done"}]),
+            json!([function, {"type": "custom_tool_call", "call_id": "c", "name": "g", "input": "raw"}]),
+            json!([function, {"type": "custom_tool_call_output", "call_id": "c", "output": "done"}]),
+            json!([function, {"type": "tool_search_output", "call_id": "c", "status": "completed", "execution": "client", "tools": []}]),
+            json!([function, {"type": "function_call_output", "call_id": "c", "name": "f", "namespace": "other", "output": "done"}]),
+        ] {
+            assert!(decode(with_input(items)).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_client_search_and_deferred_tool_shapes() {
+        let call = json!({"type": "tool_search_call", "call_id": "c", "execution": "client", "arguments": {"query": "lookup"}});
+        let result = json!({"type": "tool_search_output", "call_id": "c", "status": "completed", "execution": "client", "tools": []});
+        for args in [
+            json!("{\"query\":\"lookup\"}"),
+            json!({}),
+            json!({"query": "", "limit": 1}),
+            json!({"query": "lookup", "limit": "1"}),
+            json!({"query": "lookup", "paths": []}),
+        ] {
+            let mut altered = call.clone();
+            altered["arguments"] = args;
+            assert!(decode(with_input(json!([altered, result]))).is_err());
+        }
+        for (field, value) in [
+            ("execution", json!("server")),
+            ("call_id", json!(null)),
+            ("status", json!(null)),
+            (
+                "tools",
+                json!([{"type": "function", "name": "find", "defer_loading": false}]),
+            ),
+            ("tools", json!([{"type": "web_search"}])),
+            (
+                "tools",
+                json!([{"type": "function", "name": "find", "defer_loading": true, "output_schema": {}}]),
+            ),
+        ] {
+            let mut altered = result.clone();
+            altered[field] = value;
+            assert!(decode(with_input(json!([call, altered]))).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_namespaces_without_colliding_distinct_tool_namespaces() {
+        let mut body = with_input(json!("hello"));
+        body["tools"] = json!([
+            {"type": "namespace", "name": "first", "description": "", "tools": [{"type": "function", "name": "lookup"}]},
+            {"type": "namespace", "name": "second", "description": "", "tools": [{"type": "custom", "name": "lookup"}]}
+        ]);
+        assert!(decode(body.clone()).is_ok());
+        body["tools"][1]["name"] = json!("first");
+        assert!(decode(body).is_err());
+    }
+
+    #[test]
+    fn rejects_excess_input_and_unsupported_structured_output_parts() {
+        let item = json!({"role": "user", "content": "hi"});
+        assert!(decode(with_input(Value::Array(vec![item; MAX_ITEMS + 1]))).is_err());
+        let function =
+            json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+        for part in [
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="}),
+            json!({"type": "input_audio", "file_id": "stored"}),
+            json!({"type": "encrypted_content", "encrypted_content": "ciphertext"}),
+            json!({"type": "input_text", "text": "text", "file_id": "stored"}),
+        ] {
+            let result = json!({"type": "function_call_output", "call_id": "c", "output": [part]});
+            assert!(decode(with_input(json!([function, result]))).is_err());
+        }
+        let oversize = json!({"type": "custom_tool_call", "call_id": "c", "name": "f", "input": "x".repeat(MAX_TOOL_INPUT + 1)});
+        assert!(decode(with_input(json!([oversize]))).is_err());
+    }
 }

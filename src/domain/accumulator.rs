@@ -10,6 +10,7 @@ pub struct Accumulator {
     open: BTreeSet<usize>,
     arguments: HashMap<usize, String>,
     terminal: Option<(Usage, StopReason)>,
+    native_end_turn: Option<bool>,
     bytes: usize,
 }
 
@@ -113,6 +114,28 @@ impl Accumulator {
                     _ => return Err(ProxyError::protocol("Delta has no open item")),
                 }
             }
+            GenerationEvent::ItemPhase { index, phase } => {
+                self.reserve(phase.capacity())?;
+                let Some(Content::Item(item)) = self
+                    .content
+                    .get_mut(&index)
+                    .filter(|_| self.open.contains(&index))
+                else {
+                    return Err(ProxyError::protocol("Phase has no open message item"));
+                };
+                let TranscriptItem::Message { phase: current, .. } = item.as_mut() else {
+                    return Err(ProxyError::protocol("Phase has no message item"));
+                };
+                if current.as_ref().is_some_and(|value| value != &phase) {
+                    return Err(ProxyError::protocol("Message phase changed"));
+                }
+                *current = Some(phase);
+            }
+            GenerationEvent::NativeMetadata { end_turn } => {
+                if self.native_end_turn.replace(end_turn).is_some() {
+                    return Err(ProxyError::protocol("Duplicate native terminal metadata"));
+                }
+            }
             GenerationEvent::BlockEnd { index } => {
                 if !self.open.remove(&index) {
                     return Err(ProxyError::protocol("Block end has no open content block"));
@@ -166,6 +189,7 @@ impl Accumulator {
             model: self.model,
             content: self.content.into_values().collect(),
             unfinished,
+            native_end_turn: self.native_end_turn,
             usage,
             reason,
         })

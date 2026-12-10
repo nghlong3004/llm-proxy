@@ -5,8 +5,8 @@ JSON by default or HTTP server-sent events (SSE) with `stream: true`. This is a
 subset of OpenAI Responses, not the Chat Completions API. It does not expose a
 WebSocket, a Responses compaction endpoint, or stored continuation.
 
-The tested client is **Codex CLI 0.175.0** with a restricted model catalog and
-WebSocket disabled. Its local tools execute in the CLI, not in the proxy. The
+The tested client is **Codex CLI 0.175.0** with its bundled model catalog and
+WebSocket disabled, against a synthetic upstream. Its local tools execute in the CLI, not in the proxy. The
 listener is unauthenticated and loopback-only by default; there is no client
 key to generate. The proxy owns the upstream Codex OAuth credentials.
 
@@ -32,36 +32,19 @@ in the client URL. Explicit `model: "gpt-5.5"` remains an explicit request model
 Use the client's `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` when
 `CODEX_HOME` is set). The client base URL **includes `/v1`**, but not
 `/responses`. A separate `CODEX_HOME` keeps this setup from replacing your
-regular Codex settings. This example creates the catalog under that directory;
-it requires `curl` and Python 3. Change the directory or port to match your setup.
+regular Codex settings:
 
 ```sh
 export CODEX_HOME="$HOME/.codex-llm-proxy"
 install -d -m 700 "$CODEX_HOME"
-curl -fsSL 'https://raw.githubusercontent.com/openai/codex/rust-v0.175.0/codex-rs/models-manager/models.json' \
-  -o "$CODEX_HOME/pinned-models.json"
-python3 -I - "$CODEX_HOME/pinned-models.json" "$CODEX_HOME/llm-proxy-models.json" <<'PYTHON'
-import json
-from pathlib import Path
-import sys
-
-catalog = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-models = [model for model in catalog["models"] if model["slug"] == "gpt-5.5"]
-if len(models) != 1 or models[0].get("apply_patch_tool_type") != "freeform":
-    raise SystemExit("Expected one gpt-5.5 model with native apply_patch")
-models[0]["supports_search_tool"] = False
-Path(sys.argv[2]).write_text(json.dumps({"models": models}) + "\n", encoding="utf-8")
-PYTHON
 ```
 
-Add the following to `$CODEX_HOME/config.toml`. Replace the catalog path with
-its **absolute** path (for example, `printf '%s\n' "$CODEX_HOME/llm-proxy-models.json"`).
-Do not duplicate existing TOML tables when merging settings.
+Add this profile to `$CODEX_HOME/config.toml`. Do not duplicate tables when
+merging settings. Adjust the port to match your proxy.
 
 ```toml
 model = "gpt-5.5"
 model_provider = "llm_proxy"
-model_catalog_json = "/absolute/path/to/.codex-llm-proxy/llm-proxy-models.json"
 web_search = "disabled"
 
 [model_providers.llm_proxy]
@@ -73,13 +56,12 @@ requires_openai_auth = false
 request_max_retries = 0
 stream_max_retries = 0
 
-[features]
-multi_agent = false
 ```
 
-The catalog suppresses stock `tool_search`; disabling multi-agent suppresses
-namespace tools. The pinned catalog's `apply_patch_tool_type = "freeform"`
-selects native custom patches. The tested profile does not need `env_key`.
+The bundled `gpt-5.5` catalog keeps native freeform `apply_patch` and advertises
+client-side Tool Search. No custom catalog or multi-agent override is required
+for this profile. `web_search = "disabled"` disables a different, hosted tool
+that this route does not support. The tested profile does not need `env_key`.
 `/v1/models` lists recognized IDs in OpenAI format; it is **not** the Codex
 capabilities catalog and should not be used as `model_catalog_url`. No discovery
 GET was observed for this profile. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
@@ -131,16 +113,28 @@ unshare -Urn sh -c 'ip link set lo up && exec python3 -I scripts/check-codex-res
 This mock smoke uses disposable Codex home, workspace, proxy state, synthetic
 credentials, and random loopback ports in a Linux network namespace. It verifies
 a local fixture read, freeform patch, post-patch command and final turn; reasoning
-replay and tool results passed through the release proxy. It does not contact a
-live provider. `--stub-only` checks the CLI against a synthetic wire stub without
+replay, direct namespaced calls, and client tool search with deferred declarations.
+It does not contact a live provider. Add `--code-mode` for the experimental custom `exec` round trip.
+`--stub-only` checks the CLI against a synthetic wire stub without
 the proxy. The checked-in smoke also exercises an ignored synthetic client bearer.
+
+### Verified protocol cases
+
+| Case | Evidence |
+| --- | --- |
+| Text, standard function calls, raw `apply_patch`, reasoning replay | Pinned CLI with bundled catalog through release proxy and synthetic SSE backend. Exact raw call/result content asserted; four generation requests with the default profile and four with multi-agent disabled. |
+| Direct namespaces and client-side discovery | Pinned CLI's actual local stdio fixture returned structured text. Two requests for direct namespace and three for search → deferred declaration → namespaced call. Namespaced local-name collisions independently covered by Rust tests. |
+| Code Mode | Opt-in pinned CLI executed a fixed local marker and returned a normal custom tool result; two mock requests. No Code Mode execution surface in the proxy. |
+| Structured schema, phase, `end_turn`, interleaving, and usage | Structural request fixtures and Rust streaming/buffered parity tests. |
+| Failure, bounds, and ownership | Mock pre-commit rejection and dropped SSE with one request each; Rust tests for malformed events, unfinished arguments, size limits, cancellation, credential ownership, recovery, and Anthropic regressions. |
+| Native compaction or native agent messages | Not implemented or live-tested. The ordinary mock workflows did not request compaction or native agent messages. |
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | Connection refused or wrong route | Check `/health` on the actual port. Use `http://127.0.0.1:PORT/v1` for Codex CLI, not the Anthropic root or a complete endpoint URL. |
-| Unsupported field/tool or WebSocket error | Check the pinned catalog, `multi_agent = false`, `web_search = "disabled"`, and `supports_websockets = false`. Submit full transcripts over HTTP. |
+| Unsupported field/tool or WebSocket error | Use the bundled catalog, `web_search = "disabled"`, and `supports_websockets = false`. Submit full transcripts over HTTP. Check the unsupported features below. |
 | Unknown model or capability error | Check both the client catalog and `/v1/models`. Native Responses requires a full (non-Lite) route; it rejects sampling parameters and `max_output_tokens`. |
 | No usable account or auth failure | Use `llm-proxy accounts status codex` with the serving process's state directory (or via Compose). Sign in or renew the proxy account, not the client. |
 | `429` | A confirmed quota error may select another account before output; a generic rate limit does not mark accounts exhausted. Check the error code, optional `Retry-After` and cached status. |
@@ -148,26 +142,34 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 
 ## Field and capability matrix
 
-| Field / feature | Initial contract |
+| Classification | Accepted fields and policy |
 | --- | --- |
-| `model` | Configured canonical route; the response returns the requested model name. Native Responses requires non-Lite Codex. |
-| `input`, `instructions` | String input becomes one user message. Ordered items preserve message roles (system/developer/user/assistant), text/refusals, call/result IDs, summaries and eligible signed reasoning state. Instructions are separate. |
-| `tools`, `tool_choice` | Flat function declarations with JSON schema and optional strictness; custom tools with text or Lark/regex grammar. `auto`, `none`, `required`, or a matching named function/custom tool. Namespaces, hosted tools and other choice modes are not supported. |
-| Tool calls and results | JSON object arguments remain strings on the wire; custom input is raw text. Results are strings and must match a prior call's ID and type. No server execution. |
-| `parallel_tool_calls` | Preserved; output indexes identify interleaved items. |
-| `text` | Plain text, verbosity and JSON-schema format; schema and strictness are forwarded without legacy rewriting. |
-| `reasoning`, `include` | Validated effort and summary setting. Only `reasoning.encrypted_content` is supported in `include`; clients receive a proxy-signed envelope in that field, not upstream ciphertext. |
-| `max_output_tokens`, sampling | Explicitly rejected for this backend. |
-| `stream`, `store`, continuation | Either delivery mode; only `store: false` or omitted. Full transcript only; `previous_response_id`, conversation IDs and stored items unsupported. |
-| `prompt_cache_key`, `client_metadata` | Bounded cache key is a cache hint, not affinity or authentication. Advisory client metadata is accepted but ignored and not forwarded. |
-| Unknown fields and encodings | Unsupported semantic fields are rejected. Only identity `application/json` is accepted; no compressed input, remote images, files or other multimodal parts. |
+| Proxy-owned | `model` is routed once; the client-facing model is the requested model. The backend request uses `stream: true` and `store: false`; the client may request buffered JSON. A client `service_tier` must match the route's configured tier (`priority` / `ultrafast`); it cannot enable a new tier. Non-Lite Codex route required. |
+| Preserved | `instructions`, recognized `input` item fields, flat and namespaced `tools`, `tool_choice` (`auto`, `none`, `required`, or a matching flat named tool), `parallel_tool_calls`, supported `reasoning`, `text` including JSON schema, and bounded `prompt_cache_key`. String input/content is converted to native message parts. Text and raw custom inputs are not rewritten. |
+| Validated extensions | Namespaces containing function/custom definitions; distinct `(namespace, name)` identities; deferred definitions; client `tool_search` declarations, calls and matching outputs; structured text-only tool results; assistant message phase and terminal `end_turn` when provided. Function arguments remain JSON-encoded strings. |
+| Ownership-bound | Only `reasoning.encrypted_content` is supported in `include`. Its signed proxy envelope is verified against the selected account, generation, canonical model and reasoning item ID before the upstream ciphertext is restored. |
+| Advisory | A bounded `client_metadata` object is accepted and stripped. Validated session/thread hints can derive upstream identity fields and fill a missing cache key, but do not authenticate the caller. |
+| Unsupported | Hosted search, additional unrecognized fields/items, private reasoning text, media, sampling, `max_output_tokens`, arbitrary encrypted tool/agent content, compaction items/triggers, `store:true`, and stored continuation. No Responses WebSocket or `/v1/responses/compact` endpoint. |
 
-The mock CLI smoke verifies selected tools, encrypted reasoning replay and plain
-text. Matrix entries describe the implemented interface; they do not certify live
-backend capabilities or account/model availability. Limits: 32 MiB upload and re-encoded native request, 30 s
-upload timeout, 8 MiB upstream SSE framing, 16 MiB retained output, 4,096 output
-indexes/items, 1 MiB per tool input, 12 MiB per signed reasoning envelope.
-Native transcripts bypass tool-result compaction, including with that filter enabled.
+The proxy validates stream item lifecycle, indexes, IDs, deltas and terminal
+snapshots; it sends canonical Responses SSE rather than relaying raw bytes. Known
+handshake/quota/transport control events are not forwarded as semantic data.
+Unsupported semantic output produces a protocol error instead of being dropped.
+Limits remain 32 MiB upload and re-encoded body, 30 s upload, 8 MiB upstream SSE
+frame, 16 MiB retained output, 4,096 output indexes/items, 1 MiB tool input, and
+12 MiB signed reasoning envelope. Native requests bypass tool-result compaction.
+
+### Agent features and compaction
+
+The proxy does not execute tools or manage agents. The 0.175.0 client uses
+standard function/custom tool shapes for the tested discovery and Code Mode
+flows. This does not imply support for every multi-agent transcript item;
+`agent_message` delivery and opaque agent state remain unsupported. The pinned
+client's remote compaction sends a `compaction_trigger` on ordinary
+`POST /v1/responses` and expects a backend-owned encrypted compaction item.
+The ordinary mock workflows did not need it. Forwarding is deferred until the
+configured upstream contract and separate compaction-state ownership are verified.
+Use a fresh conversation if a long session needs unsupported compaction.
 
 ## Recovery, ownership and telemetry
 

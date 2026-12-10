@@ -411,32 +411,47 @@ impl Provider for PendingBackend {
     }
 }
 #[tokio::test]
-async fn dropping_client_body_cancels_backend_stream() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
-    store.login("a", credential("a")).unwrap();
-    let dropped = Arc::new(AtomicBool::new(false));
-    let mut registry = ProviderRegistry::default();
-    registry.register(Arc::new(PendingBackend {
-        dropped: dropped.clone(),
-    }));
-    let app = router(llm_proxy::bootstrap::http_state(
-        store,
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
-        registry,
-    ));
-    let response = app.oneshot(req(true)).await.unwrap();
-    let mut body = response.into_body().into_data_stream();
-    while let Some(bytes) = body.next().await {
-        if String::from_utf8_lossy(&bytes.unwrap()).contains("message_start") {
-            break;
-        }
+async fn dropping_client_body_cancels_backend_stream_for_both_protocols() {
+    for (request, marker) in [
+        (req(true), "message_start"),
+        (
+            responses_req(json!({"model":"gpt-5.5","input":"fixture","stream":true})),
+            "response.created",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.login("a", credential("a")).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut registry = ProviderRegistry::default();
+        registry.register(Arc::new(PendingBackend {
+            dropped: dropped.clone(),
+        }));
+        let app = router(llm_proxy::bootstrap::http_state(
+            store,
+            Config {
+                default_model: Some("gpt-5.5".into()),
+                ..Default::default()
+            },
+            registry,
+        ));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(bytes) = body.next().await {
+                if String::from_utf8_lossy(&bytes.unwrap()).contains(marker) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(found);
+        drop(body);
+        assert!(dropped.load(Ordering::SeqCst));
     }
-    drop(body);
-    assert!(dropped.load(Ordering::SeqCst));
 }
 
 struct ReloginBackend {
@@ -550,6 +565,7 @@ async fn responses_interleaves_exact_tool_arguments_and_matches_buffered_output(
                 item_id: Some(format!("item_{id}")),
                 call_id: id.into(),
                 name: name.into(),
+                namespace: None,
                 input,
             })),
         })
@@ -634,6 +650,70 @@ async fn responses_interleaves_exact_tool_arguments_and_matches_buffered_output(
     let buffered = response_json(buffered).await;
     for field in ["id", "model", "usage", "output", "status"] {
         assert_eq!(terminal[field], buffered[field]);
+    }
+}
+
+#[tokio::test]
+async fn responses_preserves_search_phase_and_end_turn_in_both_delivery_modes() {
+    let search = json!({"type":"tool_search_call","execution":"client",
+        "call_id":"call_discover","arguments":{"query":"lookup","limit":1}});
+    let (_dir, app) = responses_app(vec![
+        Ok(start_responses()),
+        Ok(GenerationEvent::BlockStart {
+            index: 0,
+            block: Content::Item(Box::new(TranscriptItem::Message {
+                id: Some("msg_progress".into()),
+                parts: Vec::new(),
+                phase: None,
+            })),
+        }),
+        Ok(GenerationEvent::ItemDelta {
+            index: 0,
+            part: 0,
+            kind: ItemDeltaKind::Text,
+            text: "Working".into(),
+        }),
+        Ok(GenerationEvent::ItemPhase {
+            index: 0,
+            phase: "commentary".into(),
+        }),
+        Ok(GenerationEvent::BlockEnd { index: 0 }),
+        Ok(GenerationEvent::BlockStart {
+            index: 1,
+            block: Content::Item(Box::new(TranscriptItem::Extension {
+                id: Some("ts_discover".into()),
+                payload: search.clone(),
+            })),
+        }),
+        Ok(GenerationEvent::BlockEnd { index: 1 }),
+        Ok(GenerationEvent::NativeMetadata { end_turn: false }),
+        Ok(GenerationEvent::Finish {
+            usage: Usage::default(),
+            reason: StopReason::ToolUse,
+        }),
+    ]);
+    let request =
+        |stream| responses_req(json!({"model":"gpt-5.5","input":"fixture","stream":stream}));
+    let events = sse_json(app.clone().oneshot(request(true)).await.unwrap()).await;
+    let terminal = &events.last().unwrap()["response"];
+    assert_eq!(terminal["end_turn"], false);
+    assert_eq!(terminal["output"][0]["phase"], "commentary");
+    let mut search = search;
+    search["id"] = json!("ts_discover");
+    search["status"] = json!("completed");
+    assert_eq!(terminal["output"][1], search);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done"
+                && event["output_index"] == 1
+                && event["item"] == search)
+            .count(),
+        1
+    );
+    let buffered = response_json(app.oneshot(request(false)).await.unwrap()).await;
+    for key in ["end_turn", "output", "status", "usage"] {
+        assert_eq!(terminal[key], buffered[key]);
     }
 }
 
