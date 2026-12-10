@@ -27,31 +27,17 @@ a security control, and is not forwarded to Codex.
    directory** for sign-in and serving. With Compose, sign in inside the `proxy`
    container and use its persistent state, not your native state directory.
 
-2. Create or merge the following into `<state-dir>/config.toml`. Do not replace
-   unrelated settings. Use a `default_model` your account can access; repository
-   examples are not entitlement checks.
+2. Merge the [proxy example](../config/.local/state/llm-proxy/config.toml.example)
+   into `<state-dir>/config.toml`. Do not replace unrelated settings. Use a
+   `default_model` your account can access; examples are not entitlement checks.
+   Run `llm-proxy serve` and restart after TOML changes. To use the example's
+   Claude family mappings, run `llm-proxy use codex` on the running server.
+   Systemd and Compose launch flags can override the model and port; see the
+   [installation guide](../installation.md).
 
-   ```toml
-   default_model = "gpt-5.5"
-   ```
-
-   Run `llm-proxy serve` in a terminal for a native run. Restart after TOML
-   changes. If you use the supplied systemd unit or Compose, its launch flags can
-   override the model and port; see the [installation guide](../installation.md).
-
-3. Merge these keys into the Claude Code user settings file,
-   `~/.claude/settings.json`. The variables belong to the **Claude Code process**,
-   not to the proxy or its container.
-
-   ```json
-   {
-     "model": "sonnet",
-     "env": {
-       "ANTHROPIC_BASE_URL": "http://127.0.0.1:18765",
-       "ANTHROPIC_AUTH_TOKEN": "local"
-     }
-   }
-   ```
+3. Merge the [Claude Code example](../config/.claude/settings.json.example) into
+   `~/.claude/settings.json`. It selects `sonnet`. The `env` settings belong to
+   the **Claude Code process**, not the proxy or its container.
 
    Use the **root URL** with your host port, **no `/v1`**. Claude Code appends
    `/v1/messages` itself. Use the placeholder rather than an Anthropic or Codex

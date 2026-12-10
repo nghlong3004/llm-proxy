@@ -1,10 +1,9 @@
 //! Agent- and provider-neutral messages/events exchanged by protocol and provider strategies.
 use crate::domain::error::ProxyError;
-use serde_json::Value;
+use serde_json::{Map, Value};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     System,
-    Developer,
     User,
     Assistant,
 }
@@ -47,30 +46,59 @@ pub enum TranscriptItem {
     Message {
         id: Option<String>,
         parts: Vec<MessagePart>,
+        phase: Option<String>,
     },
     Call {
         item_id: Option<String>,
         call_id: String,
         name: String,
         input: ToolInput,
+        namespace: Option<String>,
     },
     Result {
         item_id: Option<String>,
         call_id: String,
         custom: bool,
-        output: String,
+        output: Value,
+        name: Option<String>,
+        namespace: Option<String>,
     },
     Reasoning {
         id: Option<String>,
         summary: Vec<String>,
         signature: Option<String>,
     },
+    HostedWebSearch {
+        id: String,
+        action: Option<Value>,
+    },
+    Extension {
+        id: Option<String>,
+        payload: Value,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum MessagePart {
-    Text(String),
+    Text {
+        text: String,
+        citations: Vec<UrlCitation>,
+    },
     Refusal(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlCitation {
+    pub url: String,
+    pub title: String,
+    pub start_index: usize,
+    pub end_index: usize,
+}
+
+impl UrlCitation {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.url.capacity() + self.title.capacity()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +164,7 @@ impl Content {
                     .saturating_add(summary.capacity())
                     .saturating_add(signature.as_ref().map_or(0, String::capacity));
             }
-            Self::Item(item) => bytes = bytes.saturating_add(item.retained_bytes()),
+            Self::Item(item) => bytes = bytes.saturating_add(item.retained_bytes()?),
             Self::HostedResult { id, results } => {
                 bytes = bytes
                     .saturating_add(id.capacity())
@@ -148,35 +176,51 @@ impl Content {
 }
 
 impl TranscriptItem {
-    fn retained_bytes(&self) -> usize {
+    fn retained_bytes(&self) -> Result<usize, ProxyError> {
         let optional = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
-        std::mem::size_of::<Self>().saturating_add(match self {
-            Self::Message { id, parts } => parts.iter().fold(optional(id), |bytes, part| {
-                let (MessagePart::Text(text) | MessagePart::Refusal(text)) = part;
-                bytes
-                    .saturating_add(std::mem::size_of::<MessagePart>())
-                    .saturating_add(text.capacity())
-            }),
+        let payload = match self {
+            Self::Message { id, parts, phase } => parts.iter().fold(
+                optional(id).saturating_add(optional(phase)),
+                |bytes, part| {
+                    let payload = match part {
+                        MessagePart::Text { text, citations } => {
+                            citations.iter().fold(text.capacity(), |bytes, citation| {
+                                bytes.saturating_add(citation.retained_bytes())
+                            })
+                        }
+                        MessagePart::Refusal(text) => text.capacity(),
+                    };
+                    bytes
+                        .saturating_add(std::mem::size_of::<MessagePart>())
+                        .saturating_add(payload)
+                },
+            ),
             Self::Call {
                 item_id,
                 call_id,
                 name,
                 input,
+                namespace,
             } => {
                 let (ToolInput::Function(text) | ToolInput::Custom(text)) = input;
                 optional(item_id)
                     .saturating_add(call_id.capacity())
                     .saturating_add(name.capacity())
                     .saturating_add(text.capacity())
+                    .saturating_add(optional(namespace))
             }
             Self::Result {
                 item_id,
                 call_id,
                 output,
+                name,
+                namespace,
                 ..
             } => optional(item_id)
                 .saturating_add(call_id.capacity())
-                .saturating_add(output.capacity()),
+                .saturating_add(optional(name))
+                .saturating_add(optional(namespace))
+                .saturating_add(json_retained_bytes(output)?),
             Self::Reasoning {
                 id,
                 summary,
@@ -189,7 +233,14 @@ impl TranscriptItem {
                         .saturating_add(text.capacity())
                 },
             ),
-        })
+            Self::HostedWebSearch { id, action } => id
+                .capacity()
+                .saturating_add(action.as_ref().map_or(Ok(0), json_retained_bytes)?),
+            Self::Extension { id, payload } => {
+                optional(id).saturating_add(json_retained_bytes(payload)?)
+            }
+        };
+        Ok(std::mem::size_of::<Self>().saturating_add(payload))
     }
 
     pub(crate) fn append_delta(
@@ -203,13 +254,16 @@ impl TranscriptItem {
             (Self::Message { parts, .. }, ItemDeltaKind::Text | ItemDeltaKind::Refusal) => {
                 if part == parts.len() && part < 4096 {
                     parts.push(if kind == ItemDeltaKind::Text {
-                        MessagePart::Text(String::new())
+                        MessagePart::Text {
+                            text: String::new(),
+                            citations: Vec::new(),
+                        }
                     } else {
                         MessagePart::Refusal(String::new())
                     });
                 }
                 match (parts.get_mut(part), kind) {
-                    (Some(MessagePart::Text(value)), ItemDeltaKind::Text)
+                    (Some(MessagePart::Text { text: value, .. }), ItemDeltaKind::Text)
                     | (Some(MessagePart::Refusal(value)), ItemDeltaKind::Refusal) => value,
                     _ => return Err(invalid()),
                 }
@@ -345,17 +399,6 @@ pub enum Tool {
         description: String,
         parameters: Value,
     },
-    FunctionSpec {
-        name: String,
-        description: Option<String>,
-        parameters: Option<Value>,
-        strict: Option<bool>,
-    },
-    Custom {
-        name: String,
-        description: Option<String>,
-        grammar: Option<Grammar>,
-    },
     WebSearch {
         name: String,
         allowed_domains: Vec<String>,
@@ -421,23 +464,23 @@ impl std::str::FromStr for ReasoningEffort {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct Grammar {
-    pub syntax: String,
-    pub definition: String,
+/// Validated native input, kept separate from normalized cross-protocol fields.
+#[derive(Clone, Default)]
+pub struct NativeRequest {
+    pub body: Map<String, Value>,
+    pub encrypted_reasoning: bool,
+    pub uses_hosted_web_search: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct TranscriptOptions {
-    pub encrypted_reasoning: bool,
-    pub reasoning_summary: Option<String>,
-    pub verbosity: Option<String>,
-    pub cache_key: Option<String>,
+impl std::fmt::Debug for NativeRequest {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("NativeRequest").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct GenerationRequest {
-    pub transcript: Option<TranscriptOptions>,
+    pub transcript: Option<NativeRequest>,
     pub purpose: RequestPurpose,
     pub model: String,
     pub system: String,
@@ -515,6 +558,22 @@ pub enum GenerationEvent {
         kind: ItemDeltaKind,
         text: String,
     },
+    ItemCitation {
+        index: usize,
+        part: usize,
+        citation: UrlCitation,
+    },
+    HostedWebSearchAction {
+        index: usize,
+        action: Value,
+    },
+    ItemPhase {
+        index: usize,
+        phase: String,
+    },
+    NativeMetadata {
+        end_turn: bool,
+    },
     BlockEnd {
         index: usize,
     },
@@ -543,6 +602,7 @@ pub struct GenerationOutput {
     pub model: String,
     pub content: Vec<Content>,
     pub unfinished: std::collections::BTreeSet<usize>,
+    pub native_end_turn: Option<bool>,
     pub usage: Usage,
     pub reason: StopReason,
 }

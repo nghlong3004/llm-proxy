@@ -1,15 +1,17 @@
 //! Translate Codex Responses events without flattening native output items.
 use super::reasoning::ReasoningSigner;
+use crate::adapters::responses_search::{valid_action, valid_citation};
 use crate::domain::{
     error::{FailureKind, ProxyError},
     *,
 };
 use axum::http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_INDEX: usize = 4096;
 const MAX_TOOL_INPUT: usize = 1024 * 1024;
+const MAX_CITATIONS_PER_PART: usize = 128;
 
 #[derive(Default)]
 struct Budget {
@@ -26,11 +28,11 @@ impl Budget {
         Ok(())
     }
 
-    fn part(&mut self) -> Result<(), ProxyError> {
-        if self.parts >= MAX_INDEX {
+    fn parts(&mut self, count: usize) -> Result<(), ProxyError> {
+        if count > MAX_INDEX - self.parts {
             return Err(ProxyError::protocol("Too many native response parts"));
         }
-        self.parts += 1;
+        self.parts += count;
         Ok(())
     }
 }
@@ -51,8 +53,13 @@ enum Source {
 }
 
 impl Source {
-    fn phase(self, item: &Value) -> Result<Phase, ProxyError> {
+    fn phase(self, item: &Value, shape: Shape<'_>) -> Result<Phase, ProxyError> {
         let status = optional_string(item, "status")?;
+        let status = if matches!(shape, Shape::HostedSearch) && status == Some("searching") {
+            Some("in_progress")
+        } else {
+            status
+        };
         match (self, status) {
             (Self::Added, None | Some("in_progress" | "completed" | "incomplete")) => {
                 Ok(Phase::Open)
@@ -74,6 +81,7 @@ enum Patch<'a> {
     Delta(&'a str),
     Snapshot(&'a str),
     Done(&'a str),
+    Metadata,
 }
 
 impl<'a> Patch<'a> {
@@ -89,6 +97,8 @@ impl<'a> Patch<'a> {
 struct Part {
     kind: ItemDeltaKind,
     text: String,
+    citations: Vec<UrlCitation>,
+    emitted_citations: usize,
     announced: bool,
     done: bool,
 }
@@ -98,6 +108,8 @@ impl Part {
         Self {
             kind,
             text: String::new(),
+            citations: Vec::new(),
+            emitted_citations: 0,
             announced: false,
             done: false,
         }
@@ -105,6 +117,7 @@ impl Part {
 
     fn apply<'a>(&mut self, patch: Patch<'a>, budget: &mut Budget) -> Result<&'a str, ProxyError> {
         let suffix = match patch {
+            Patch::Metadata => return Ok(""),
             Patch::Delta(delta) if !self.done => delta,
             Patch::Delta(_) | Patch::Added(_) if self.done => {
                 return Err(ProxyError::protocol(
@@ -140,6 +153,12 @@ struct Fragment<'a> {
     part: usize,
     kind: ItemDeltaKind,
     patch: Patch<'a>,
+    citations: Option<Citations<'a>>,
+}
+
+enum Citations<'a> {
+    Snapshot(&'a [Value]),
+    Added { index: usize, value: &'a Value },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,7 +184,10 @@ impl InputKind {
 }
 
 enum Body {
-    Message(Vec<Part>),
+    Message {
+        parts: Vec<Part>,
+        phase: Option<String>,
+    },
     Reasoning {
         summary: Vec<Part>,
         encrypted: Option<String>,
@@ -174,13 +196,31 @@ enum Body {
         kind: InputKind,
         call_id: String,
         name: String,
+        namespace: Option<String>,
         input: Part,
     },
     Result {
         kind: InputKind,
         call_id: String,
-        output: Option<String>,
+        name: Option<String>,
+        namespace: Option<String>,
+        output: Option<Value>,
     },
+    Search {
+        call_id: String,
+        arguments: Option<Value>,
+    },
+    HostedSearch {
+        action: Option<Value>,
+        progress: WebSearchProgress,
+    },
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WebSearchProgress {
+    InProgress,
+    Searching,
+    Completed,
 }
 
 struct Item {
@@ -192,31 +232,59 @@ struct Item {
 
 #[derive(Clone, Copy)]
 enum Shape<'a> {
-    Message,
+    Message {
+        phase: Option<&'a str>,
+    },
     Reasoning,
     Call {
         kind: InputKind,
         call_id: &'a str,
         name: &'a str,
+        namespace: Option<&'a str>,
     },
     Result {
         kind: InputKind,
         call_id: &'a str,
+        name: Option<&'a str>,
+        namespace: Option<&'a str>,
     },
+    Search {
+        call_id: &'a str,
+    },
+    HostedSearch,
 }
 
 impl<'a> Shape<'a> {
-    fn parse(item: &'a Value) -> Result<Self, ProxyError> {
-        let shape = match string(item, "type")? {
+    fn parse(item: &'a Value, allow_hosted_web_search: bool) -> Result<Self, ProxyError> {
+        let kind = string(item, "type")?;
+        if (kind != "reasoning" && present(item, "encrypted_content"))
+            || present(item, "encrypted_function_args")
+            || present(item, "internal_chat_message_metadata_passthrough")
+        {
+            return Err(ProxyError::protocol("Unsupported native item state"));
+        }
+        let shape = match kind {
             "message" => {
                 if optional_string(item, "role")?.is_some_and(|role| role != "assistant") {
                     return Err(ProxyError::protocol(
                         "Native output message is not from the assistant",
                     ));
                 }
-                Self::Message
+                let phase = optional_string(item, "phase")?;
+                if !matches!(
+                    phase,
+                    None | Some("commentary" | "partial_answer" | "final_answer")
+                ) {
+                    return Err(ProxyError::protocol("Unsupported native message phase"));
+                }
+                Self::Message { phase }
             }
-            "reasoning" => Self::Reasoning,
+            "reasoning" => {
+                if optional_array(item, "content")?.is_some_and(|content| !content.is_empty()) {
+                    return Err(ProxyError::protocol("Unsupported native reasoning content"));
+                }
+                Self::Reasoning
+            }
             value @ ("function_call" | "custom_tool_call") => Self::Call {
                 kind: if value == "function_call" {
                     InputKind::Function
@@ -224,16 +292,39 @@ impl<'a> Shape<'a> {
                     InputKind::Custom
                 },
                 call_id: identifier(item, "call_id")?,
-                name: identifier(item, "name")?,
+                name: tool_identifier(item, "name", false)?
+                    .ok_or_else(|| ProxyError::protocol("Missing native tool name"))?,
+                namespace: tool_identifier(item, "namespace", true)?,
             },
-            value @ ("function_call_output" | "custom_tool_call_output") => Self::Result {
-                kind: if value == "function_call_output" {
+            value @ ("function_call_output" | "custom_tool_call_output") => {
+                let namespace = tool_identifier(item, "namespace", true)?;
+                let kind = if value == "function_call_output" {
                     InputKind::Function
                 } else {
+                    if namespace.is_some() {
+                        return Err(ProxyError::protocol("Custom tool result has a namespace"));
+                    }
                     InputKind::Custom
-                },
-                call_id: identifier(item, "call_id")?,
-            },
+                };
+                Self::Result {
+                    kind,
+                    call_id: identifier(item, "call_id")?,
+                    name: tool_identifier(item, "name", false)?,
+                    namespace,
+                }
+            }
+            "web_search_call" if allow_hosted_web_search => {
+                identifier(item, "id")?;
+                Self::HostedSearch
+            }
+            "tool_search_call" => {
+                if string(item, "execution")? != "client" {
+                    return Err(ProxyError::protocol("Only client tool search is supported"));
+                }
+                Self::Search {
+                    call_id: identifier(item, "call_id")?,
+                }
+            }
             _ => {
                 return Err(ProxyError::protocol(
                     "Unsupported native response item type",
@@ -248,7 +339,13 @@ impl Item {
     fn new(id: Option<&str>, shape: Shape<'_>, budget: &mut Budget) -> Result<Self, ProxyError> {
         budget.bytes(id.map_or(0, str::len))?;
         let body = match shape {
-            Shape::Message => Body::Message(Vec::new()),
+            Shape::Message { phase } => {
+                budget.bytes(phase.map_or(0, str::len))?;
+                Body::Message {
+                    parts: Vec::new(),
+                    phase: phase.map(str::to_owned),
+                }
+            }
             Shape::Reasoning => Body::Reasoning {
                 summary: Vec::new(),
                 encrypted: None,
@@ -257,21 +354,43 @@ impl Item {
                 kind,
                 call_id,
                 name,
+                namespace,
             } => {
-                budget.bytes(call_id.len().saturating_add(name.len()))?;
+                budget.bytes(call_id.len() + name.len() + namespace.map_or(0, str::len))?;
                 Body::Call {
                     kind,
                     call_id: call_id.into(),
                     name: name.into(),
+                    namespace: namespace.map(str::to_owned),
                     input: Part::new(kind.delta()),
                 }
             }
-            Shape::Result { kind, call_id } => {
-                budget.bytes(call_id.len())?;
+            Shape::Result {
+                kind,
+                call_id,
+                name,
+                namespace,
+            } => {
+                budget.bytes(
+                    call_id.len() + name.map_or(0, str::len) + namespace.map_or(0, str::len),
+                )?;
                 Body::Result {
                     kind,
                     call_id: call_id.into(),
+                    name: name.map(str::to_owned),
+                    namespace: namespace.map(str::to_owned),
                     output: None,
+                }
+            }
+            Shape::HostedSearch => Body::HostedSearch {
+                action: None,
+                progress: WebSearchProgress::InProgress,
+            },
+            Shape::Search { call_id } => {
+                budget.bytes(call_id.len())?;
+                Body::Search {
+                    call_id: call_id.into(),
+                    arguments: None,
                 }
             }
         };
@@ -285,27 +404,38 @@ impl Item {
 
     fn check_identity(&self, id: Option<&str>, shape: Shape<'_>) -> Result<(), ProxyError> {
         let same = match (&self.body, shape) {
-            (Body::Message(_), Shape::Message) | (Body::Reasoning { .. }, Shape::Reasoning) => true,
+            (Body::Message { .. }, Shape::Message { .. })
+            | (Body::Reasoning { .. }, Shape::Reasoning)
+            | (Body::HostedSearch { .. }, Shape::HostedSearch) => true,
             (
                 Body::Call {
                     kind,
                     call_id,
                     name,
+                    namespace,
                     ..
                 },
                 Shape::Call {
                     kind: other,
                     call_id: id,
                     name: next,
+                    namespace: next_namespace,
                 },
-            ) => *kind == other && call_id == id && name == next,
+            ) => {
+                *kind == other
+                    && call_id == id
+                    && name == next
+                    && namespace.as_deref() == next_namespace
+            }
             (
                 Body::Result { kind, call_id, .. },
                 Shape::Result {
                     kind: other,
                     call_id: id,
+                    ..
                 },
             ) => *kind == other && call_id == id,
+            (Body::Search { call_id, .. }, Shape::Search { call_id: id }) => call_id == id,
             _ => false,
         };
         if !same || id != self.id.as_deref() {
@@ -316,11 +446,50 @@ impl Item {
         Ok(())
     }
 
+    fn observe_metadata(
+        &mut self,
+        index: usize,
+        shape: Shape<'_>,
+        budget: &mut Budget,
+        out: &mut Vec<GenerationEvent>,
+    ) -> Result<(), ProxyError> {
+        let mutable = self.phase != Phase::Done;
+        match (&mut self.body, shape) {
+            (Body::Message { phase, .. }, Shape::Message { phase: next }) => {
+                if append_metadata(phase, next, mutable, budget)?
+                    && self.started
+                    && let Some(phase) = phase
+                {
+                    out.push(GenerationEvent::ItemPhase {
+                        index,
+                        phase: phase.clone(),
+                    });
+                }
+            }
+            (
+                Body::Result {
+                    name, namespace, ..
+                },
+                Shape::Result {
+                    name: next,
+                    namespace: next_namespace,
+                    ..
+                },
+            ) => {
+                append_metadata(name, next, mutable, budget)?;
+                append_metadata(namespace, next_namespace, mutable, budget)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn block(&self) -> Option<TranscriptItem> {
         let id = self.id.clone();
         Some(match &self.body {
-            Body::Message(_) => TranscriptItem::Message {
+            Body::Message { phase, .. } => TranscriptItem::Message {
                 id,
+                phase: phase.clone(),
                 parts: Vec::new(),
             },
             Body::Reasoning { .. } => TranscriptItem::Reasoning {
@@ -332,28 +501,63 @@ impl Item {
                 kind,
                 call_id,
                 name,
+                namespace,
                 ..
             } => TranscriptItem::Call {
                 item_id: id,
                 call_id: call_id.clone(),
                 name: name.clone(),
+                namespace: namespace.clone(),
                 input: match kind {
                     InputKind::Function => ToolInput::Function(String::new()),
                     InputKind::Custom => ToolInput::Custom(String::new()),
                 },
             },
-            // Result payloads have no delta representation; publish only the final payload.
+            // Results and search calls are snapshots, not delta streams.
             Body::Result {
                 kind,
                 call_id,
+                name,
+                namespace,
                 output,
-            } if self.phase == Phase::Done => TranscriptItem::Result {
+            } => TranscriptItem::Result {
                 item_id: id,
                 call_id: call_id.clone(),
                 custom: *kind == InputKind::Custom,
+                name: name.clone(),
+                namespace: namespace.clone(),
                 output: output.clone()?,
             },
-            Body::Result { .. } => return None,
+            Body::HostedSearch { action, .. } => TranscriptItem::HostedWebSearch {
+                id: id?,
+                action: action.clone(),
+            },
+            Body::Search { call_id, arguments } => TranscriptItem::Extension {
+                id,
+                payload: json!({
+                    "type": "tool_search_call", "call_id": call_id,
+                    "execution": "client", "arguments": arguments.as_ref()?,
+                }),
+            },
+        })
+    }
+
+    fn deferred(&self) -> bool {
+        matches!(
+            self.body,
+            Body::Result { .. } | Body::Search { .. } | Body::HostedSearch { .. }
+        )
+    }
+
+    fn take_start(&mut self, index: usize) -> Option<GenerationEvent> {
+        if self.started {
+            return None;
+        }
+        let block = self.block()?;
+        self.started = true;
+        Some(GenerationEvent::BlockStart {
+            index,
+            block: Content::Item(Box::new(block)),
         })
     }
 
@@ -364,9 +568,9 @@ impl Item {
         budget: &mut Budget,
         out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
-        let Fragment { part, kind, patch } = fragment;
+        let Fragment { part, kind, .. } = fragment;
         let state = match &mut self.body {
-            Body::Message(parts)
+            Body::Message { parts, .. }
                 if matches!(kind, ItemDeltaKind::Text | ItemDeltaKind::Refusal) =>
             {
                 part_state(parts, part, kind, budget)?
@@ -381,7 +585,7 @@ impl Item {
                 ));
             }
         };
-        emit_part(index, part, kind, state, patch, budget, out)
+        emit_part(index, state, fragment, budget, out)
     }
 }
 
@@ -392,7 +596,7 @@ fn part_state<'a>(
     budget: &mut Budget,
 ) -> Result<&'a mut Part, ProxyError> {
     if part == parts.len() {
-        budget.part()?;
+        budget.parts(1)?;
         parts.push(Part::new(kind));
     }
     parts
@@ -402,13 +606,17 @@ fn part_state<'a>(
 
 fn emit_part(
     index: usize,
-    part: usize,
-    kind: ItemDeltaKind,
     state: &mut Part,
-    patch: Patch<'_>,
+    fragment: Fragment<'_>,
     budget: &mut Budget,
     out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
+    let Fragment {
+        part,
+        kind,
+        patch,
+        citations,
+    } = fragment;
     if state.kind != kind {
         return Err(ProxyError::protocol("Native response part type changed"));
     }
@@ -423,13 +631,89 @@ fn emit_part(
             text: suffix.into(),
         });
     }
+    if let Some(citations) = citations {
+        let invalid = || ProxyError::protocol("Invalid native URL citation sequence");
+        let (earlier, appended) = match citations {
+            Citations::Snapshot(all) => all
+                .split_at_checked(state.citations.len())
+                .ok_or_else(invalid)?,
+            Citations::Added {
+                index: annotation_index,
+                value,
+            } if annotation_index == state.citations.len() => {
+                (&[][..], std::slice::from_ref(value))
+            }
+            Citations::Added { .. } => return Err(invalid()),
+        };
+        if state.citations.len() + appended.len() > MAX_CITATIONS_PER_PART {
+            return Err(invalid());
+        }
+        for (value, previous) in earlier.iter().zip(&state.citations) {
+            if parse_citation(value)? != *previous {
+                return Err(ProxyError::protocol("Native URL citation changed"));
+            }
+        }
+        budget.parts(appended.len())?;
+        for value in appended {
+            let citation = parse_citation(value)?;
+            budget.bytes(citation.retained_bytes())?;
+            state.citations.push(citation);
+        }
+    }
+    // An annotation can refer to text that arrives in a later delta. Do not emit it yet.
+    for citation in &state.citations[state.emitted_citations..] {
+        if citation.end_index > state.text.len() {
+            if state.done {
+                return Err(ProxyError::protocol(
+                    "Native URL citation exceeds its text part",
+                ));
+            }
+            break;
+        }
+        state.emitted_citations += 1;
+        out.push(GenerationEvent::ItemCitation {
+            index,
+            part,
+            citation: citation.clone(),
+        });
+    }
     Ok(())
+}
+
+fn parse_citation(value: &Value) -> Result<UrlCitation, ProxyError> {
+    let invalid = || ProxyError::protocol("Invalid native URL citation");
+    if !valid_citation(value) {
+        return Err(invalid());
+    }
+    let offset = |field| {
+        value[field]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)
+    };
+    let start_index = offset("start_index")?;
+    let end_index = offset("end_index")?;
+    if end_index > MAX_GENERATED_BYTES {
+        return Err(invalid());
+    }
+    Ok(UrlCitation {
+        url: string(value, "url")?.into(),
+        title: string(value, "title")?.into(),
+        start_index,
+        end_index,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Tool(InputKind),
+    Search,
 }
 
 #[derive(Default)]
 struct CallIdentity {
-    call: Option<InputKind>,
-    result: Option<InputKind>,
+    call: Option<CallKind>,
+    result: Option<CallKind>,
 }
 
 pub(super) struct NativeTranslator {
@@ -440,6 +724,7 @@ pub(super) struct NativeTranslator {
     signer: ReasoningSigner,
     estimated_input: u64,
     include_encrypted: bool,
+    allow_hosted_web_search: bool,
     id: Option<String>,
     started: bool,
     finished: bool,
@@ -467,6 +752,7 @@ impl NativeTranslator {
             signer,
             estimated_input,
             include_encrypted,
+            allow_hosted_web_search: false,
             id: None,
             started: false,
             finished: false,
@@ -475,6 +761,11 @@ impl NativeTranslator {
             ids: HashSet::new(),
             calls: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_hosted_web_search(mut self, allowed: bool) -> Self {
+        self.allow_hosted_web_search = allowed;
+        self
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -512,15 +803,9 @@ impl NativeTranslator {
     }
 
     fn begin_item(&mut self, index: usize, item: &mut Item, out: &mut Vec<GenerationEvent>) {
-        if !item.started
-            && let Some(block) = item.block()
-        {
+        if let Some(start) = item.take_start(index) {
             self.start(out);
-            item.started = true;
-            out.push(GenerationEvent::BlockStart {
-                index,
-                block: Content::Item(Box::new(block)),
-            });
+            out.push(start);
         }
     }
 
@@ -533,8 +818,9 @@ impl NativeTranslator {
             self.ids.insert(id.into());
         }
         let (call_id, kind, is_call) = match shape {
-            Shape::Call { call_id, kind, .. } => (call_id, kind, true),
-            Shape::Result { call_id, kind } => (call_id, kind, false),
+            Shape::Call { call_id, kind, .. } => (call_id, CallKind::Tool(kind), true),
+            Shape::Result { call_id, kind, .. } => (call_id, CallKind::Tool(kind), false),
+            Shape::Search { call_id } => (call_id, CallKind::Search, true),
             _ => return Ok(()),
         };
         if !self.calls.contains_key(call_id) {
@@ -561,8 +847,8 @@ impl NativeTranslator {
         out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         let id = optional_id(wire, "id")?;
-        let shape = Shape::parse(wire)?;
-        let mut phase = source.phase(wire)?;
+        let shape = Shape::parse(wire, self.allow_hosted_web_search)?;
+        let mut phase = source.phase(wire, shape)?;
         let mut item = if let Some(item) = self.items.remove(&index) {
             if source == Source::Added {
                 return Err(ProxyError::protocol("Duplicate native response item start"));
@@ -593,10 +879,16 @@ impl NativeTranslator {
             }
             _ => {}
         }
-        // Start before any deltas. Results are started separately once the payload is known.
-        self.begin_item(index, &mut item, out);
+        item.observe_metadata(index, shape, &mut self.budget, out)?;
+        if !item.deferred() {
+            self.begin_item(index, &mut item, out);
+        }
         self.apply_item(index, &mut item, wire, source, phase, out)?;
         item.phase = phase;
+        if matches!(shape, Shape::HostedSearch) {
+            // A validated hosted search start is semantic output, even before an action arrives.
+            self.begin_item(index, &mut item, out);
+        }
         if phase == Phase::Done && old_phase != Phase::Done {
             self.begin_item(index, &mut item, out);
             if let Body::Reasoning {
@@ -628,12 +920,17 @@ impl NativeTranslator {
     ) -> Result<(), ProxyError> {
         let budget = &mut self.budget;
         match &mut item.body {
-            Body::Message(parts) => apply_parts(
+            Body::Message { parts, .. } => apply_parts(
                 index,
                 parts,
                 wire,
-                (source, item.phase, phase),
-                "content",
+                PartSnapshot {
+                    source,
+                    old_phase: item.phase,
+                    phase,
+                    field: "content",
+                    allow_citations: self.allow_hosted_web_search,
+                },
                 budget,
                 out,
             )?,
@@ -642,8 +939,13 @@ impl NativeTranslator {
                     index,
                     summary,
                     wire,
-                    (source, item.phase, phase),
-                    "summary",
+                    PartSnapshot {
+                        source,
+                        old_phase: item.phase,
+                        phase,
+                        field: "summary",
+                        allow_citations: false,
+                    },
                     budget,
                     out,
                 )?;
@@ -679,10 +981,13 @@ impl NativeTranslator {
                 if let Some(full) = full {
                     emit_part(
                         index,
-                        0,
-                        kind.delta(),
                         input,
-                        Patch::snapshot(full, source, phase),
+                        Fragment {
+                            part: 0,
+                            kind: kind.delta(),
+                            patch: Patch::snapshot(full, source, phase),
+                            citations: None,
+                        },
                         budget,
                         out,
                     )?;
@@ -699,20 +1004,27 @@ impl NativeTranslator {
                 }
             }
             Body::Result { output, .. } => {
-                let full = if phase == Phase::Done {
-                    Some(string(wire, "output")?)
-                } else {
-                    optional_string(wire, "output")?
-                };
-                if let Some(full) = full {
-                    let current = output.as_deref().unwrap_or_default();
-                    if !full.starts_with(current) || (item.phase == Phase::Done && full != current)
-                    {
-                        return Err(ProxyError::protocol("Native tool result changed"));
+                update_result(output, wire, item.phase, phase, budget)?;
+            }
+            Body::Search { arguments, .. } => {
+                update_search(arguments, wire, item.phase, phase, budget)?;
+            }
+            Body::HostedSearch { action, .. } => {
+                if let Some(next) = wire.get("action").filter(|value| !value.is_null())
+                    && action.as_ref() != Some(next)
+                {
+                    if action.is_some() || item.phase == Phase::Done || !valid_action(next) {
+                        return Err(ProxyError::protocol(
+                            "Invalid or changed hosted web search action",
+                        ));
                     }
-                    budget.bytes(full.len() - current.len())?;
-                    if output.is_none() || full != current {
-                        *output = Some(full.into());
+                    budget.bytes(json_retained_bytes(next)?)?;
+                    *action = Some(next.clone());
+                    if item.started {
+                        out.push(GenerationEvent::HostedWebSearchAction {
+                            index,
+                            action: next.clone(),
+                        });
                     }
                 }
             }
@@ -749,7 +1061,37 @@ impl NativeTranslator {
         {
             return Err(ProxyError::protocol("Native delta call name changed"));
         }
+        if let Some(namespace) = tool_identifier(event, "namespace", true)?
+            && !matches!(&item.body, Body::Call { namespace: actual, .. } if actual.as_deref() == Some(namespace))
+        {
+            return Err(ProxyError::protocol("Native delta call namespace changed"));
+        }
         item.part_update(index, fragment, &mut self.budget, out)
+    }
+
+    fn web_search_progress(
+        &mut self,
+        event: &Value,
+        next: WebSearchProgress,
+    ) -> Result<(), ProxyError> {
+        let index = event_index(event, "output_index")?;
+        let id = identifier(event, "item_id")?;
+        let Some(Item {
+            id: actual,
+            phase: Phase::Open,
+            body: Body::HostedSearch { progress, .. },
+            ..
+        }) = self.items.get_mut(&index)
+        else {
+            return Err(ProxyError::protocol(
+                "Progress has no open hosted web search",
+            ));
+        };
+        if actual.as_deref() != Some(id) || next < *progress {
+            return Err(ProxyError::protocol("Invalid hosted web search progress"));
+        }
+        *progress = next;
+        Ok(())
     }
 
     fn terminal(
@@ -832,6 +1174,9 @@ impl NativeTranslator {
         };
         self.start(out);
         self.finished = true;
+        if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
+            out.push(GenerationEvent::NativeMetadata { end_turn });
+        }
         out.push(GenerationEvent::Finish { usage, reason });
         Ok(())
     }
@@ -869,7 +1214,20 @@ impl NativeTranslator {
                 self.observe_id(event.get("response").unwrap_or(&Value::Null))?;
                 out.push(GenerationEvent::Ping);
             }
-            "keepalive" => out.push(GenerationEvent::Ping),
+            // The pinned client distinguishes these control notifications from semantic items.
+            "keepalive"
+            | "response.metadata"
+            | "codex.response.metadata"
+            | "responsesapi.websocket_timing" => out.push(GenerationEvent::Ping),
+            "response.web_search_call.in_progress" => {
+                self.web_search_progress(event, WebSearchProgress::InProgress)?;
+            }
+            "response.web_search_call.searching" => {
+                self.web_search_progress(event, WebSearchProgress::Searching)?;
+            }
+            "response.web_search_call.completed" => {
+                self.web_search_progress(event, WebSearchProgress::Completed)?;
+            }
             "response.output_item.added" | "response.output_item.done" => {
                 let source = if ty == "response.output_item.added" {
                     Source::Added
@@ -905,24 +1263,164 @@ impl NativeTranslator {
                 ));
             }
             _ => {
-                if let Some(fragment) = event_fragment(ty, event)? {
-                    self.update(event, fragment, &mut out)?;
-                }
+                let fragment = event_fragment(ty, event, self.allow_hosted_web_search)?
+                    .ok_or_else(|| ProxyError::protocol("Unsupported native response event"))?;
+                self.update(event, fragment, &mut out)?;
             }
         }
         Ok(out)
     }
 }
 
+fn append_metadata(
+    current: &mut Option<String>,
+    next: Option<&str>,
+    open: bool,
+    budget: &mut Budget,
+) -> Result<bool, ProxyError> {
+    match (current.as_deref(), next) {
+        (_, None) => Ok(false),
+        (Some(current), Some(next)) if current == next => Ok(false),
+        (None, Some(next)) if open => {
+            budget.bytes(next.len())?;
+            *current = Some(next.into());
+            Ok(true)
+        }
+        _ => Err(ProxyError::protocol(
+            "Native response item metadata changed",
+        )),
+    }
+}
+
+fn update_result(
+    current: &mut Option<Value>,
+    wire: &Value,
+    old_phase: Phase,
+    phase: Phase,
+    budget: &mut Budget,
+) -> Result<(), ProxyError> {
+    let Some(next) = wire.get("output").filter(|value| !value.is_null()) else {
+        return if phase == Phase::Done {
+            Err(ProxyError::protocol(
+                "Completed native tool result has no output",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    if current.as_ref() == Some(next) {
+        return Ok(());
+    }
+    let changed = || ProxyError::protocol("Native tool result changed");
+    if old_phase == Phase::Done {
+        return Err(changed());
+    }
+    match next {
+        Value::String(next) => {
+            let prefix = match current.as_ref() {
+                None => "",
+                Some(Value::String(prefix)) => prefix,
+                _ => return Err(changed()),
+            };
+            let suffix = next.strip_prefix(prefix).ok_or_else(changed)?;
+            budget.bytes(suffix.len())?;
+        }
+        Value::Array(parts) => {
+            let prefix = match current.as_ref() {
+                None => &[],
+                Some(Value::Array(prefix)) => prefix.as_slice(),
+                _ => return Err(changed()),
+            };
+            let suffix = parts.strip_prefix(prefix).ok_or_else(changed)?;
+            budget.parts(suffix.len())?;
+            for part in suffix {
+                if !part.as_object().is_some_and(|object| object.len() == 2)
+                    || string(part, "type")? != "input_text"
+                    || part.get("text").and_then(Value::as_str).is_none()
+                {
+                    return Err(ProxyError::protocol("Unsupported native tool result part"));
+                }
+                budget.bytes(json_retained_bytes(part)?)?;
+            }
+        }
+        _ => return Err(ProxyError::protocol("Invalid native tool result output")),
+    }
+    *current = Some(next.clone());
+    Ok(())
+}
+
+fn update_search(
+    current: &mut Option<Value>,
+    wire: &Value,
+    old_phase: Phase,
+    phase: Phase,
+    budget: &mut Budget,
+) -> Result<(), ProxyError> {
+    let arguments = wire.get("arguments").filter(|value| !value.is_null());
+    if phase != Phase::Done
+        && current.is_none()
+        && arguments.is_none_or(|args| args.as_object().is_some_and(|object| object.is_empty()))
+    {
+        // Codex can announce the item with an empty argument stub.
+        return Ok(());
+    }
+    let invalid = || ProxyError::protocol("Invalid client tool search arguments");
+    let arguments = arguments.ok_or_else(invalid)?;
+    let fields = arguments.as_object().ok_or_else(invalid)?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "query" | "limit"))
+    {
+        return Err(invalid());
+    }
+    let query = string(arguments, "query")?;
+    if query.len() > MAX_TOOL_INPUT
+        || query.trim().is_empty()
+        || fields
+            .get("limit")
+            .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+    {
+        return Err(invalid());
+    }
+    if let Some(previous) = current {
+        if previous == arguments {
+            return Ok(());
+        }
+        return Err(ProxyError::protocol("Native tool search arguments changed"));
+    }
+    if old_phase == Phase::Done {
+        return Err(ProxyError::protocol(
+            "Native tool search arguments arrived after completion",
+        ));
+    }
+    budget.bytes(json_retained_bytes(arguments)?)?;
+    *current = Some(arguments.clone());
+    Ok(())
+}
+
+struct PartSnapshot {
+    source: Source,
+    old_phase: Phase,
+    phase: Phase,
+    field: &'static str,
+    allow_citations: bool,
+}
+
 fn apply_parts(
     index: usize,
     parts: &mut Vec<Part>,
     wire: &Value,
-    (source, old_phase, phase): (Source, Phase, Phase),
-    field: &str,
+    snapshot: PartSnapshot,
     budget: &mut Budget,
     out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
+    let PartSnapshot {
+        source,
+        old_phase,
+        phase,
+        field,
+        allow_citations,
+    } = snapshot;
     let full = optional_array(wire, field)?;
     if phase == Phase::Done && full.is_none() {
         return Err(ProxyError::protocol(
@@ -938,20 +1436,50 @@ fn apply_parts(
     {
         return Err(ProxyError::protocol("Invalid native response part count"));
     }
-    for (part_index, part) in full.iter().enumerate() {
-        let (kind, text) = parse_part(field == "summary", part)?;
+    for (part_index, wire) in full.iter().enumerate() {
+        let (kind, text) = parse_part(field == "summary", wire)?;
         let part = part_state(parts, part_index, kind, budget)?;
+        let citations = if kind == ItemDeltaKind::Text {
+            text_citations(wire, allow_citations)?
+        } else {
+            None
+        };
+        if old_phase == Phase::Done
+            && matches!(&citations, Some(Citations::Snapshot(values)) if values.len() != part.citations.len())
+        {
+            return Err(ProxyError::protocol(
+                "Native citations changed after item completion",
+            ));
+        }
         emit_part(
             index,
-            part_index,
-            kind,
             part,
-            Patch::snapshot(text, source, phase),
+            Fragment {
+                part: part_index,
+                kind,
+                patch: Patch::snapshot(text, source, phase),
+                citations,
+            },
             budget,
             out,
         )?;
     }
     Ok(())
+}
+
+fn text_citations(
+    value: &Value,
+    allow_citations: bool,
+) -> Result<Option<Citations<'_>>, ProxyError> {
+    let annotations = optional_array(value, "annotations")?;
+    if optional_array(value, "logprobs")?.is_some_and(|values| !values.is_empty())
+        || (!allow_citations && annotations.is_some_and(|values| !values.is_empty()))
+    {
+        return Err(ProxyError::protocol(
+            "Unsupported native output text metadata",
+        ));
+    }
+    Ok(annotations.map(Citations::Snapshot))
 }
 
 fn parse_part(summary: bool, part: &Value) -> Result<(ItemDeltaKind, &str), ProxyError> {
@@ -965,8 +1493,23 @@ fn parse_part(summary: bool, part: &Value) -> Result<(ItemDeltaKind, &str), Prox
     }
 }
 
-fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>, ProxyError> {
-    let (kind, part, patch) = match ty {
+fn event_fragment<'a>(
+    ty: &str,
+    event: &'a Value,
+    allow_citations: bool,
+) -> Result<Option<Fragment<'a>>, ProxyError> {
+    if allow_citations && ty == "response.output_text.annotation.added" {
+        return Ok(Some(Fragment {
+            kind: ItemDeltaKind::Text,
+            part: event_index(event, "content_index")?,
+            patch: Patch::Metadata,
+            citations: Some(Citations::Added {
+                index: event_index(event, "annotation_index")?,
+                value: event.get("annotation").unwrap_or(&Value::Null),
+            }),
+        }));
+    }
+    let (kind, part, patch, metadata) = match ty {
         "response.content_part.added"
         | "response.content_part.done"
         | "response.reasoning_summary_part.added"
@@ -977,13 +1520,14 @@ fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>
             } else {
                 "content_index"
             };
-            let (kind, text) = parse_part(summary, event.get("part").unwrap_or(&Value::Null))?;
+            let wire = event.get("part").unwrap_or(&Value::Null);
+            let (kind, text) = parse_part(summary, wire)?;
             let patch = if ty.ends_with(".added") {
                 Patch::Added(text)
             } else {
                 Patch::Done(text)
             };
-            (kind, event_index(event, index)?, patch)
+            (kind, event_index(event, index)?, patch, wire)
         }
         _ => {
             let Some((base, ending)) = ty.rsplit_once('.') else {
@@ -1008,10 +1552,21 @@ fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>
                 kind,
                 index.map_or(Ok(0), |index| event_index(event, index))?,
                 patch,
+                event,
             )
         }
     };
-    Ok(Some(Fragment { part, kind, patch }))
+    let citations = if kind == ItemDeltaKind::Text {
+        text_citations(metadata, allow_citations)?
+    } else {
+        None
+    };
+    Ok(Some(Fragment {
+        part,
+        kind,
+        patch,
+        citations,
+    }))
 }
 
 fn event_index(event: &Value, field: &str) -> Result<usize, ProxyError> {
@@ -1038,8 +1593,14 @@ fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
 
 fn optional_id<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, ProxyError> {
     let id = optional_string(value, field)?;
-    if id == Some("") {
-        return Err(ProxyError::protocol("Empty native response identifier"));
+    if id.is_some_and(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    }) {
+        return Err(ProxyError::protocol("Invalid native response identifier"));
     }
     Ok(id)
 }
@@ -1047,6 +1608,30 @@ fn optional_id<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, Pro
 fn identifier<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
     optional_id(value, field)?
         .ok_or_else(|| ProxyError::protocol("Missing native response identifier"))
+}
+
+fn tool_identifier<'a>(
+    value: &'a Value,
+    field: &str,
+    allow_empty: bool,
+) -> Result<Option<&'a str>, ProxyError> {
+    let id = optional_string(value, field)?;
+    if id.is_some_and(|id| {
+        (!allow_empty && id.is_empty())
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }) {
+        return Err(ProxyError::protocol(
+            "Invalid native tool name or namespace",
+        ));
+    }
+    Ok(id)
+}
+
+fn present(value: &Value, field: &str) -> bool {
+    value.get(field).is_some_and(|value| !value.is_null())
 }
 
 fn optional_array<'a>(value: &'a Value, field: &str) -> Result<Option<&'a [Value]>, ProxyError> {
@@ -1298,6 +1883,182 @@ mod tests {
             part.apply(Patch::Delta(&chunk), &mut budget).unwrap();
             assert!(part.apply(Patch::Delta("x"), &mut budget).is_err());
         }
+    }
+
+    #[test]
+    fn namespaces_preserve_equal_local_names_but_not_conflicting_call_identity() {
+        let call = |index, namespace| {
+            json!({
+                "type":"response.output_item.added", "output_index":index,
+                "item":{"type":"function_call","id":format!("fc_{index}"),
+                    "call_id":format!("call_{index}"),"namespace":namespace,"name":"lookup","arguments":""}
+            })
+        };
+        let mut t = translator(false);
+        for (index, expected) in [(0, "left"), (1, "right")] {
+            assert!(t.accept(&call(index, expected)).unwrap().iter().any(|event| matches!(event,
+                GenerationEvent::BlockStart { block: Content::Item(item), .. }
+                    if matches!(item.as_ref(), TranscriptItem::Call { namespace: Some(ns), name, .. }
+                        if ns == expected && name == "lookup"))));
+        }
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done", "output_index":0,
+                "item":{"type":"function_call","id":"fc_0","call_id":"call_0",
+                    "namespace":"right","name":"lookup","arguments":"{}"}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_opaque_items_and_unknown_semantic_events_before_output() {
+        let mut t = translator(false);
+        assert!(
+            t.accept(&json!({"type":"codex.response.metadata"}))
+                .unwrap()
+                .iter()
+                .all(|event| !event.commits_generation())
+        );
+        assert!(
+            t.accept(&json!({"type":"response.unverified_tool.delta"}))
+                .is_err()
+        );
+        let mut t = translator(false);
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","name":"lookup","call_id":"call_0",
+                    "arguments":"{}","encrypted_function_args":["opaque"]}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hosted_web_search_commits_on_start_and_ends_without_a_client_tool_turn() {
+        for action in [
+            json!({"type":"search", "query":"example", "queries":["sample"]}),
+            json!({"type":"open_page", "url":"https://example.invalid"}),
+            json!({"type":"find_in_page", "url":"https://example.invalid", "pattern":"sample"}),
+        ] {
+            let mut t = translator(false).with_hosted_web_search(true);
+            let started = t
+                .accept(&json!({
+                    "type":"response.output_item.added", "output_index":0,
+                    "item":{"type":"web_search_call", "id":"ws_fixture", "status":"in_progress"},
+                }))
+                .unwrap();
+            assert!(matches!(started.as_slice(), [
+                GenerationEvent::Start { .. },
+                GenerationEvent::BlockStart { index: 0, block: Content::Item(item) },
+            ] if matches!(item.as_ref(), TranscriptItem::HostedWebSearch { id, action: None } if id == "ws_fixture")));
+            for kind in [
+                "response.web_search_call.searching",
+                "response.web_search_call.completed",
+            ] {
+                assert!(
+                    t.accept(&json!({
+                        "type":kind, "output_index":0, "item_id":"ws_fixture",
+                    }))
+                    .unwrap()
+                    .is_empty()
+                );
+            }
+            let item = json!({
+                "type":"web_search_call", "id":"ws_fixture", "status":"completed", "action":action,
+            });
+            let done = t
+                .accept(&json!({
+                    "type":"response.output_item.done", "output_index":0, "item":item,
+                }))
+                .unwrap();
+            assert!(matches!(done.as_slice(), [
+                GenerationEvent::HostedWebSearchAction { index: 0, action: received },
+                GenerationEvent::BlockEnd { index: 0 },
+            ] if received == &action));
+            let finish = t
+                .accept(&json!({"type":"response.completed", "response":{"output":[item]}}))
+                .unwrap();
+            assert!(matches!(
+                finish.as_slice(),
+                [GenerationEvent::Finish {
+                    reason: StopReason::EndTurn,
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn hosted_web_search_rejects_unconsented_or_opaque_output_before_start() {
+        let item = json!({"type":"web_search_call", "id":"ws_fixture", "status":"completed"});
+        let event =
+            |item| json!({"type":"response.output_item.done", "output_index":0, "item":item});
+        assert!(translator(false).accept(&event(item.clone())).is_err());
+        for (field, value) in [
+            ("encrypted_content", json!("opaque")),
+            ("action", json!({"type":"other"})),
+            (
+                "action",
+                json!({"type":"search", "authorization":"private"}),
+            ),
+            (
+                "action",
+                json!({"type":"open_page", "url":"https://user:pass@example.invalid"}),
+            ),
+        ] {
+            let mut invalid = item.clone();
+            invalid[field] = value;
+            let mut t = translator(false).with_hosted_web_search(true);
+            assert!(t.accept(&event(invalid)).is_err());
+            assert!(!t.started);
+        }
+    }
+
+    #[test]
+    fn url_citation_waits_for_its_text_and_cannot_change_at_item_completion() {
+        let mut t = translator(false).with_hosted_web_search(true);
+        t.accept(&json!({
+            "type":"response.output_item.added", "output_index":0,
+            "item":{"type":"message", "id":"msg", "content":[]},
+        }))
+        .unwrap();
+        let citation = json!({
+            "type":"url_citation", "url":"https://example.invalid", "title":"Source",
+            "start_index":0, "end_index":6,
+        });
+        let added = t
+            .accept(&json!({
+                "type":"response.output_text.annotation.added", "output_index":0,
+                "item_id":"msg", "content_index":0, "annotation_index":0, "annotation":citation,
+            }))
+            .unwrap();
+        assert!(
+            added
+                .iter()
+                .all(|event| !matches!(event, GenerationEvent::ItemCitation { .. }))
+        );
+        let delta = t
+            .accept(&json!({
+                "type":"response.output_text.delta", "output_index":0,
+                "item_id":"msg", "content_index":0, "delta":"Source",
+            }))
+            .unwrap();
+        assert!(
+            matches!(delta.as_slice(), [GenerationEvent::ItemDelta { .. }, GenerationEvent::ItemCitation { citation, .. }] if citation.title == "Source")
+        );
+        let mut changed = citation;
+        changed["title"] = json!("Changed");
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done", "output_index":0,
+                "item":{"type":"message", "id":"msg", "content":[
+                    {"type":"output_text", "text":"Source", "annotations":[changed]},
+                ]},
+            }))
+            .is_err()
+        );
     }
 
     #[test]

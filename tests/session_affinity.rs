@@ -5,8 +5,8 @@ use llm_proxy::{
     application::Application,
     config::{Config, ModelPolicy},
     domain::{
-        EventStream, GenerationEvent, GenerationRequest, RequestContext, RequestPurpose,
-        StopReason, ToolChoice, TranscriptOptions, Usage,
+        EventStream, GenerationEvent, GenerationRequest, NativeRequest, RequestContext,
+        RequestPurpose, StopReason, ToolChoice, Usage,
         account::{AccountIdentity, AccountSelector, AccountSnapshot},
         error::{FailureKind, ProxyError},
         time::now,
@@ -167,10 +167,7 @@ fn credential(workspace: &str) -> Credential {
 
 fn request(model: &str, responses: bool) -> GenerationRequest {
     GenerationRequest {
-        transcript: responses.then(|| TranscriptOptions {
-            cache_key: Some("thread".into()),
-            ..TranscriptOptions::default()
-        }),
+        transcript: responses.then(NativeRequest::default),
         purpose: RequestPurpose::Conversation,
         model: model.into(),
         system: String::new(),

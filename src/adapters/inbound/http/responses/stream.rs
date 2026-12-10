@@ -76,11 +76,13 @@ impl StreamEncoder for Encoder {
                 let index = *index;
                 self.output.accept(event)?;
                 let item = self.item(index)?;
-                let value = item_json(&self.item_id(index, item), item, "in_progress");
-                frames.push(self.frame(
-                    "response.output_item.added",
-                    json!({"output_index":index,"item":value}),
-                ));
+                if !matches!(item, TranscriptItem::Extension { .. }) {
+                    let value = item_json(&self.item_id(index, item), item, "in_progress");
+                    frames.push(self.frame(
+                        "response.output_item.added",
+                        json!({"output_index":index,"item":value}),
+                    ));
+                }
             }
             GenerationEvent::ItemDelta {
                 index,
@@ -101,7 +103,7 @@ impl StreamEncoder for Encoder {
                         value["content_index"] = json!(part);
                         if added {
                             let initial = if *kind == ItemDeltaKind::Text {
-                                part_json(&MessagePart::Text(String::new()))
+                                json!({"type":"output_text","text":"","annotations":[]})
                             } else {
                                 part_json(&MessagePart::Refusal(String::new()))
                             };
@@ -130,7 +132,32 @@ impl StreamEncoder for Encoder {
                 self.output.accept(event)?;
                 frames.push(self.frame(name, value));
             }
-            GenerationEvent::Signature { .. } => self.output.accept(event)?,
+            GenerationEvent::ItemCitation {
+                index,
+                part,
+                citation,
+            } => {
+                let item = self.item(*index)?;
+                let TranscriptItem::Message { parts, .. } = item else {
+                    return Err(ProxyError::protocol("Expected a message for URL citation"));
+                };
+                let Some(MessagePart::Text { citations, .. }) = parts.get(*part) else {
+                    return Err(ProxyError::protocol(
+                        "Expected an output text part for URL citation",
+                    ));
+                };
+                let frame = json!({
+                    "item_id":self.item_id(*index, item),"output_index":index,
+                    "content_index":part,"annotation_index":citations.len(),
+                    "annotation":citation_json(citation),
+                });
+                self.output.accept(event)?;
+                frames.push(self.frame("response.output_text.annotation.added", frame));
+            }
+            GenerationEvent::Signature { .. }
+            | GenerationEvent::HostedWebSearchAction { .. }
+            | GenerationEvent::ItemPhase { .. }
+            | GenerationEvent::NativeMetadata { .. } => self.output.accept(event)?,
             GenerationEvent::BlockEnd { index } => {
                 let index = *index;
                 self.output.accept(event)?;
@@ -143,7 +170,7 @@ impl StreamEncoder for Encoder {
                             let mut value =
                                 json!({"item_id":id,"output_index":index,"content_index":part});
                             let name = match content {
-                                MessagePart::Text(text) => {
+                                MessagePart::Text { text, .. } => {
                                     value["text"] = json!(text);
                                     "response.output_text.done"
                                 }
@@ -182,7 +209,9 @@ impl StreamEncoder for Encoder {
                             }),
                         )),
                     },
-                    TranscriptItem::Result { .. } => {}
+                    TranscriptItem::Result { .. }
+                    | TranscriptItem::HostedWebSearch { .. }
+                    | TranscriptItem::Extension { .. } => {}
                 }
                 done.push((
                     "response.output_item.done",
@@ -265,6 +294,9 @@ pub(super) fn buffered(output: GenerationOutput, created: u64) -> Value {
         .collect();
     let mut response = envelope(&output.id, &output.model, created, status, items);
     response["usage"] = usage(&output.usage);
+    if let Some(end_turn) = output.native_end_turn {
+        response["end_turn"] = json!(end_turn);
+    }
     if output.reason.incomplete() {
         response["incomplete_details"] = match output.reason {
             StopReason::MaxTokens => json!({"reason":"max_output_tokens"}),
@@ -297,6 +329,8 @@ fn item_id(response: &str, index: usize, item: &TranscriptItem) -> String {
             },
         ),
         TranscriptItem::Result { item_id, .. } => (item_id, "out"),
+        TranscriptItem::HostedWebSearch { id, .. } => return id.clone(),
+        TranscriptItem::Extension { id, .. } => (id, "ts"),
     };
     id.clone()
         .unwrap_or_else(|| format!("{prefix}_{response}_{index}"))
@@ -304,9 +338,14 @@ fn item_id(response: &str, index: usize, item: &TranscriptItem) -> String {
 
 fn item_json(id: &str, item: &TranscriptItem, status: &str) -> Value {
     let mut result = match item {
-        TranscriptItem::Message { parts, .. } => json!({
-            "type":"message","id":id,"role":"assistant","content":parts.iter().map(part_json).collect::<Vec<_>>(),
-        }),
+        TranscriptItem::Message { parts, phase, .. } => {
+            let mut item = json!({
+                "type": "message", "id": id, "role": "assistant",
+                "content": parts.iter().map(part_json).collect::<Vec<_>>(),
+            });
+            set_optional(&mut item, "phase", phase.as_deref());
+            item
+        }
         TranscriptItem::Reasoning {
             summary, signature, ..
         } => {
@@ -320,34 +359,76 @@ fn item_json(id: &str, item: &TranscriptItem, status: &str) -> Value {
             call_id,
             name,
             input,
+            namespace,
             ..
-        } => match input {
-            ToolInput::Function(args) => {
-                json!({"type":"function_call","id":id,"call_id":call_id,"name":name,"arguments":args})
-            }
-            ToolInput::Custom(input) => {
-                json!({"type":"custom_tool_call","id":id,"call_id":call_id,"name":name,"input":input})
-            }
-        },
+        } => {
+            let mut item = match input {
+                ToolInput::Function(args) => json!({
+                    "type": "function_call", "id": id, "call_id": call_id,
+                    "name": name, "arguments": args,
+                }),
+                ToolInput::Custom(input) => json!({
+                    "type": "custom_tool_call", "id": id, "call_id": call_id,
+                    "name": name, "input": input,
+                }),
+            };
+            set_optional(&mut item, "namespace", namespace.as_deref());
+            item
+        }
         TranscriptItem::Result {
             call_id,
             custom,
             output,
+            name,
+            namespace,
             ..
-        } => json!({
-            "type":if *custom { "custom_tool_call_output" } else { "function_call_output" },
-            "id":id,"call_id":call_id,"output":output,
-        }),
+        } => {
+            let mut item = json!({
+                "type": if *custom { "custom_tool_call_output" } else { "function_call_output" },
+                "id": id, "call_id": call_id, "output": output,
+            });
+            set_optional(&mut item, "name", name.as_deref());
+            set_optional(&mut item, "namespace", namespace.as_deref());
+            item
+        }
+        TranscriptItem::HostedWebSearch { action, .. } => {
+            let mut item = json!({"type":"web_search_call","id":id});
+            if let Some(action) = action {
+                item["action"] = action.clone();
+            }
+            item
+        }
+        TranscriptItem::Extension { id, payload } => {
+            let mut item = payload.clone();
+            set_optional(&mut item, "id", id.as_deref());
+            item
+        }
     };
     result["status"] = json!(status);
     result
 }
 
+fn set_optional(item: &mut Value, field: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        item[field] = json!(value);
+    }
+}
+
 fn part_json(part: &MessagePart) -> Value {
     match part {
-        MessagePart::Text(text) => json!({"type":"output_text","text":text,"annotations":[]}),
+        MessagePart::Text { text, citations } => json!({
+            "type":"output_text","text":text,
+            "annotations":citations.iter().map(citation_json).collect::<Vec<_>>(),
+        }),
         MessagePart::Refusal(text) => json!({"type":"refusal","refusal":text}),
     }
+}
+
+fn citation_json(citation: &UrlCitation) -> Value {
+    json!({
+        "type":"url_citation","url":citation.url,"title":citation.title,
+        "start_index":citation.start_index,"end_index":citation.end_index,
+    })
 }
 
 fn summary_part(text: &str) -> Value {
@@ -359,4 +440,91 @@ fn usage(usage: &Usage) -> Value {
         "input_tokens":usage.input,"output_tokens":usage.output,"total_tokens":usage.input.saturating_add(usage.output),
         "input_tokens_details":{"cached_tokens":usage.cached},"output_tokens_details":{"reasoning_tokens":usage.reasoning},
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_search_and_url_citation_match_sse_and_buffered_terminal_output() {
+        let mut encoder = Encoder::new("model".into());
+        let mut accumulator = Accumulator::default();
+        let mut frames = Vec::new();
+        let action = json!({"type":"search", "query":"example"});
+        let citation = UrlCitation {
+            url: "https://example.invalid".into(),
+            title: "Source".into(),
+            start_index: 0,
+            end_index: 6,
+        };
+        for event in [
+            GenerationEvent::Start {
+                id: "resp_fixture".into(),
+                model: "model".into(),
+                input_tokens: 0,
+            },
+            GenerationEvent::BlockStart {
+                index: 0,
+                block: Content::Item(Box::new(TranscriptItem::HostedWebSearch {
+                    id: "ws_fixture".into(),
+                    action: None,
+                })),
+            },
+            GenerationEvent::HostedWebSearchAction {
+                index: 0,
+                action: action.clone(),
+            },
+            GenerationEvent::BlockEnd { index: 0 },
+            GenerationEvent::BlockStart {
+                index: 1,
+                block: Content::Item(Box::new(TranscriptItem::Message {
+                    id: Some("msg_fixture".into()),
+                    phase: None,
+                    parts: Vec::new(),
+                })),
+            },
+            GenerationEvent::ItemDelta {
+                index: 1,
+                part: 0,
+                kind: ItemDeltaKind::Text,
+                text: "Source".into(),
+            },
+            GenerationEvent::ItemCitation {
+                index: 1,
+                part: 0,
+                citation: citation.clone(),
+            },
+            GenerationEvent::BlockEnd { index: 1 },
+            GenerationEvent::Finish {
+                usage: Usage::default(),
+                reason: StopReason::EndTurn,
+            },
+        ] {
+            accumulator.accept(event.clone()).unwrap();
+            frames.extend(encoder.event(event).unwrap());
+        }
+        let last = &frames.last().unwrap().1["response"];
+        assert_eq!(
+            *last,
+            buffered(accumulator.finish().unwrap(), encoder.created_at)
+        );
+        assert_eq!(last["output"][0]["action"], action);
+        assert_eq!(
+            last["output"][1]["content"][0]["annotations"],
+            json!([citation_json(&citation)])
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|(name, value)| name == "response.output_item.added"
+                    && value["item"]["id"] == "ws_fixture"
+                    && value["item"]["action"].is_null())
+        );
+        assert!(frames.iter().any(
+            |(name, value)| name == "response.output_text.annotation.added"
+                && value["annotation_index"] == 0
+                && value["annotation"] == citation_json(&citation)
+        ));
+    }
 }

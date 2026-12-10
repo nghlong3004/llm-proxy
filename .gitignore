@@ -6,6 +6,12 @@
 .env.*
 !.env.example
 /config.toml
+/docs/config/.codex/*
+!/docs/config/.codex/config.toml.example
+/docs/config/.claude/*
+!/docs/config/.claude/settings.json.example
+/docs/config/.local/state/llm-proxy/*
+!/docs/config/.local/state/llm-proxy/config.toml.example
 
 # Proxy state may be placed inside the checkout with --state-dir.
 accounts.json

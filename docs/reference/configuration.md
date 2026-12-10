@@ -18,11 +18,11 @@ proxy resolves it in this order:
 
 The file is `<state-dir>/config.toml`. Keep the state directory private (`0700`)
 and the configuration file `0600` on Unix. Review and merge
-[`config.example.toml`](../../config.example.toml) into existing settings rather
-than overwriting them. A missing file uses built-in defaults; unreadable or
-invalid files are errors. Omitted keys use their built-in defaults, **not** the
-example's values. Unknown keys in the fixed schema are errors, except for the
-[legacy keys](#legacy-configuration) listed below.
+the [proxy example](../config/.local/state/llm-proxy/config.toml.example) into
+existing settings rather than overwriting them. A missing file uses built-in
+defaults; unreadable or invalid files are errors. Omitted keys use their built-in
+defaults, **not** the example's values. Unknown keys in the fixed schema are
+errors, except for the [legacy keys](#legacy-configuration) listed below.
 
 On startup, `serve` loads the file and then applies `--default-model`,
 `--listen-address`, and `--listen-port` over the corresponding TOML values for
@@ -80,6 +80,7 @@ only a name suffix; it does not grant a larger context window.
 | `[models."MODEL_ID"]` | Map from model ID to policy; empty | Adding a table registers an additional model, even if the table has no options. Policy lookup uses the exact target ID or, if no exact policy exists, its base ID with `-fast` / `-ultrafast` removed. Exact and base tables are not merged. |
 | `models."MODEL_ID".provider` | String; unset | Inherits `default_provider` unless a route overrides it. Use `"codex"` if set. |
 | `models."MODEL_ID".responses_lite` | Boolean; unset | Auto-selects Lite for canonical IDs starting with `gpt-5.6-` or `gpt-6`, and full otherwise. Set `false` for the full lane. Native `/v1/responses` needs a non-Lite route and rejects Lite routes. For Anthropic Messages, Lite disables parallel tool calls; full still honors client restrictions. Hosted web search on Messages uses the full search lane. |
+| `models."MODEL_ID".native_web_search` | Boolean; `false` | Permits native Responses `web_search` on this non-Lite target. Forward the client's search options unchanged to Codex; the proxy does not search or fetch URLs. This flag does not grant upstream entitlement and does not affect Anthropic Messages. |
 | `models."MODEL_ID".search_model` | String; unset | Model used for hosted search through Anthropic Messages. When omitted, replaces `-luna` with `-sol` in the canonical ID, or keeps the ID when there is no match. Not a native Responses option. |
 
 `-fast` and `-ultrafast` are model-ID suffixes that request `priority` and
@@ -88,6 +89,11 @@ upstream model ID. They are not TOML keys. The client-facing model remains the
 one requested. Use an account-supported model and tier: `GET /v1/models` is a
 local catalog (built-ins and configured names/targets), not a capability or
 entitlement check. No account switch changes the already-resolved route.
+
+For native Responses, an explicit `service_tier` must exactly match the tier
+selected by this routing policy. It cannot override a route or turn on a tier
+by itself. Omit it to use just the route policy. Proxy acceptance does not
+establish account entitlement for the tier.
 
 ```toml
 default_model = "gpt-6.1-sol"
@@ -107,6 +113,9 @@ be nonblank; `codex` is the sole supported target provider. Conflicting targets
 for the same input/provider across groups are errors; identical entries are
 allowed. Exact matches are found across groups, not restricted to a particular
 HTTP protocol. `claude_code` is special only for its Claude-family fallback.
+The [proxy example](../config/.local/state/llm-proxy/config.toml.example) also
+shows explicit 1:1 Codex mappings. Recognized Codex IDs already route directly,
+so those entries are optional.
 
 ```toml
 [model_mappings.claude_code]

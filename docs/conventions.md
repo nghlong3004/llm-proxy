@@ -6,7 +6,8 @@
   main help. Use `kebab-case` flags, `snake_case` TOML keys and enums for finite
   choices. Preserve provider wire spelling. [CLI and configuration](reference/configuration.md)
 - Render account status JSON from the public DTO. Keep unknown, unsupported and
-  zero distinct. Keep defaults in `config.rs` and `config.example.toml`.
+  zero distinct. Keep built-in defaults in `config.rs`; keep the three
+  [configuration examples](installation.md#configuration-examples) in sync.
 - Use the repository ports and `spawn_blocking` for synchronous persistence.
   Retain admission and reset guards until blocking work completes. The application
   owns routing and captures the route before account selection. [Architecture](architecture.md)
@@ -37,3 +38,9 @@ record protocol pins and compatibility choices. Keep the fixture regeneration
 instructions and MIT notices with the source. [Codex](providers/codex.md#provenance-and-checks) ·
 [Antigravity](antigravity.md#provenance) · [Claude Web](claude-web.md#provenance-and-checks) ·
 [MIT attribution](../LICENSE)
+
+The Docker packaging is local to this repository. The loopback defaults were
+compared with [raine/claude-code-proxy at `436851f`](https://github.com/raine/claude-code-proxy/blob/436851f940ceb9cfa47972b95e3b7b0115a94d39/src/config.rs)
+and the runtime boundaries with [ZeroSub at `b676f54`](https://github.com/kapybara-org/zerosub/tree/b676f545a1aa78b1c92750d45e07611a2fd07c61).
+See [installation](installation.md#docker-compose) for usage and
+[architecture](architecture.md#resource-ownership) for deployment invariants.

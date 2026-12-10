@@ -189,6 +189,8 @@ pub struct ModelPolicy {
     /// Outbound provider for this canonical model; otherwise inherits default_provider.
     pub provider: Option<String>,
     pub responses_lite: Option<bool>,
+    /// Permit upstream-hosted web search on the native Responses lane.
+    pub native_web_search: bool,
     pub search_model: Option<String>,
 }
 impl Config {
@@ -404,6 +406,7 @@ impl Config {
             responses_lite: policy
                 .and_then(|policy| policy.responses_lite)
                 .unwrap_or_else(|| id.starts_with("gpt-5.6-") || id.starts_with("gpt-6")),
+            native_web_search: policy.is_some_and(|policy| policy.native_web_search),
             service_tier,
             search_model: policy
                 .and_then(|policy| policy.search_model.clone())

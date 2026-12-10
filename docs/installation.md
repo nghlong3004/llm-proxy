@@ -4,6 +4,23 @@ Choose **native Ubuntu/WSL** or **Docker Compose**. Commands below are for you t
 run deliberately; login contacts the provider and stores private OAuth credentials.
 No provider login or inference is needed merely to build the proxy.
 
+## Configuration examples
+
+Review and merge these files into your existing settings rather than overwriting
+unrelated configuration. The examples use loopback port `18765` and contain no
+account credentials.
+
+| Component | Example | Where it goes |
+| --- | --- | --- |
+| Proxy | [config.toml.example](config/.local/state/llm-proxy/config.toml.example) | `<state-dir>/config.toml`, normally `~/.local/state/llm-proxy/config.toml` |
+| Codex CLI | [config.toml.example](config/.codex/config.toml.example) | `$CODEX_HOME/config.toml` or `~/.codex/config.toml` |
+| Claude Code | [settings.json.example](config/.claude/settings.json.example) | `~/.claude/settings.json` |
+
+The Codex CLI example selects `gpt-6.2-sol` and requests live hosted web search.
+Merge its matching model policy into the proxy if your upstream supports it;
+set `web_search = "disabled"` in the client to start without hosted search. Use
+`/v1` in the Codex CLI base URL, but not in the Claude Code base URL.
+
 ## Get the source
 
 Install Git first (`sudo apt-get install -y git` on Ubuntu), then:
@@ -39,18 +56,17 @@ must use the same state directory. State path precedence is `--state-dir PATH`,
 `LLM_PROXY_STATE_DIR`, `$XDG_STATE_HOME/llm-proxy` when nonempty, then
 `$HOME/.local/state/llm-proxy`. [State and option precedence](reference/configuration.md)
 
-Either save `default_model = "gpt-5.5"` in `<state-dir>/config.toml` and run
-`llm-proxy serve`, or run:
+Merge the [proxy example](#configuration-examples) into `<state-dir>/config.toml`
+and choose a `default_model` your account can access. Then run:
 
 ```sh
-llm-proxy serve --default-model gpt-5.5
+llm-proxy serve
 ```
 
-Use a model your account can access; this example is not an entitlement guarantee.
 Keep the terminal open; Ctrl+C stops the process. The default listener is
 `127.0.0.1:18765` and has no client authentication. CLI flags override TOML;
 restart to reload TOML. Account changes do not require restart. See the
-[CLI flags](reference/cli.md#server-and-live-routing) and [example TOML](../config.example.toml).
+[CLI flags](reference/cli.md#server-and-live-routing) and [configuration examples](#configuration-examples).
 
 ### Optional systemd user service
 

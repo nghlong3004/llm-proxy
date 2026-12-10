@@ -150,7 +150,6 @@ impl ProtocolAdapter for Anthropic {
         if let ToolChoice::Named(name) = &tool_choice
             && !tools.iter().any(|tool| match tool {
                 Tool::Function { name: n, .. } | Tool::WebSearch { name: n, .. } => n == name,
-                _ => false,
             })
         {
             return Err(ProxyError::invalid(
@@ -271,7 +270,12 @@ impl ProtocolAdapter for Anthropic {
                 ];
             }
             GenerationEvent::Ping => ("ping", json!({"type":"ping"})),
-            GenerationEvent::QuotaSnapshot(_) | GenerationEvent::ItemDelta { .. } => return vec![],
+            GenerationEvent::QuotaSnapshot(_)
+            | GenerationEvent::ItemDelta { .. }
+            | GenerationEvent::ItemCitation { .. }
+            | GenerationEvent::HostedWebSearchAction { .. }
+            | GenerationEvent::ItemPhase { .. }
+            | GenerationEvent::NativeMetadata { .. } => return vec![],
         };
         vec![(name.into(), value)]
     }

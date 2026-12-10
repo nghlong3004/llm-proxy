@@ -10,6 +10,7 @@ pub struct Accumulator {
     open: BTreeSet<usize>,
     arguments: HashMap<usize, String>,
     terminal: Option<(Usage, StopReason)>,
+    native_end_turn: Option<bool>,
     bytes: usize,
 }
 
@@ -31,6 +32,13 @@ impl Accumulator {
         self.content
             .iter()
             .map(|(&index, content)| (index, content, !self.open.contains(&index)))
+    }
+
+    fn open_item(&mut self, index: usize) -> Option<&mut TranscriptItem> {
+        match self.content.get_mut(&index) {
+            Some(Content::Item(item)) if self.open.contains(&index) => Some(item.as_mut()),
+            _ => None,
+        }
     }
 
     pub fn accept(&mut self, event: GenerationEvent) -> Result<(), ProxyError> {
@@ -113,6 +121,54 @@ impl Accumulator {
                     _ => return Err(ProxyError::protocol("Delta has no open item")),
                 }
             }
+            GenerationEvent::ItemCitation {
+                index,
+                part,
+                citation,
+            } => {
+                self.reserve(citation.retained_bytes())?;
+                let Some(TranscriptItem::Message { parts, .. }) = self.open_item(index) else {
+                    return Err(ProxyError::protocol("Citation has no open message item"));
+                };
+                let Some(MessagePart::Text { citations, .. }) = parts.get_mut(part) else {
+                    return Err(ProxyError::protocol("Citation has no output text part"));
+                };
+                citations.push(citation);
+            }
+            GenerationEvent::HostedWebSearchAction { index, action } => {
+                self.reserve(json_retained_bytes(&action)?)?;
+                let Some(TranscriptItem::HostedWebSearch {
+                    action: current, ..
+                }) = self.open_item(index)
+                else {
+                    return Err(ProxyError::protocol("Action has no open hosted web search"));
+                };
+                if current.replace(action).is_some() {
+                    return Err(ProxyError::protocol("Hosted web search action changed"));
+                }
+            }
+            GenerationEvent::ItemPhase { index, phase } => {
+                self.reserve(phase.capacity())?;
+                let Some(Content::Item(item)) = self
+                    .content
+                    .get_mut(&index)
+                    .filter(|_| self.open.contains(&index))
+                else {
+                    return Err(ProxyError::protocol("Phase has no open message item"));
+                };
+                let TranscriptItem::Message { phase: current, .. } = item.as_mut() else {
+                    return Err(ProxyError::protocol("Phase has no message item"));
+                };
+                if current.as_ref().is_some_and(|value| value != &phase) {
+                    return Err(ProxyError::protocol("Message phase changed"));
+                }
+                *current = Some(phase);
+            }
+            GenerationEvent::NativeMetadata { end_turn } => {
+                if self.native_end_turn.replace(end_turn).is_some() {
+                    return Err(ProxyError::protocol("Duplicate native terminal metadata"));
+                }
+            }
             GenerationEvent::BlockEnd { index } => {
                 if !self.open.remove(&index) {
                     return Err(ProxyError::protocol("Block end has no open content block"));
@@ -166,6 +222,7 @@ impl Accumulator {
             model: self.model,
             content: self.content.into_values().collect(),
             unfinished,
+            native_end_turn: self.native_end_turn,
             usage,
             reason,
         })

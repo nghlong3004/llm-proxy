@@ -1,0 +1,25 @@
+default_model = "gpt-6.1-sol"
+
+[auto_review]
+provider = "codex"
+model = "gpt-6-luna"
+
+[model_mappings.claude_code]
+sonnet = { codex = "gpt-6.2-sol" }
+opus = { codex = "gpt-6.2-astra" }
+haiku = { codex = "gpt-6-luna" }
+
+[model_mappings.codex]
+"gpt-6.1-sol" = { codex = "gpt-6.1-sol" }
+"gpt-6.2-sol" = { codex = "gpt-6.2-sol" }
+"gpt-6.2-astra" = { codex = "gpt-6.2-astra" }
+
+[models."gpt-6.1-sol"]
+responses_lite = false
+
+[models."gpt-6.2-sol"]
+responses_lite = false
+native_web_search = true
+
+[models."gpt-6.2-astra"]
+responses_lite = false

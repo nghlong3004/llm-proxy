@@ -2,52 +2,48 @@
 
 ## State
 
-- Documentation starts with separate [Claude Code](inbounds/claude-code.md) and
-  [Codex CLI](inbounds/codex-cli.md) guides. The [Codex upstream guide](providers/codex.md)
-  owns sign-in and quota; the [CLI](reference/cli.md) and
-  [configuration](reference/configuration.md) references cover flags, TOML and
-  environment ownership. This reorganization did not change runtime behavior.
-- `POST /v1/responses` serves buffered JSON and HTTP SSE through the same
-  application and admission pool as Anthropic Messages. Native Codex translation
-  preserves ordered function and raw custom-tool calls/results, including local
-  `apply_patch`; the proxy executes no client tools. Native transcripts bypass
-  the existing tool-result compactor. [Fields and client profile](inbounds/codex-cli.md)
-- Codex is the sole outbound inference backend. Retired Antigravity and Claude
-  Web inference adapters are removed; legacy account administration, credential
-  records, and sign-in/import remain available. No installed binary, state
-  directory or running service was changed.
-- The shared recovery policy counts selections separately from inference sends,
-  including the definite-401 resend, and applies an independent pre-output
-  deadline. Only the established quota/auth/account-change classifications permit
-  reselection. Native Responses primes SSE without exposing handshake events;
-  incomplete and failed outcomes remain distinct. [Recovery](inbounds/codex-cli.md#recovery-ownership-and-telemetry)
-- Explicit Responses session/thread identity supports bounded local affinity with
-  eligibility, generation and manual-selection checks. Signed reasoning replay
-  independently verifies login generation, item and model. Logs are metadata-only.
-- Starting checkout `fbfba2ccbfa7d6c7c7113c04e84564d5f1f1495e`; reference
-  `vayungodara/cliproxy-rs@5c64274a6fb47544316c5e43bd4a70ff49296e06` inspected
-  read-only. Codex CLI `0.175.0` tested over HTTP with WebSocket and retry disabled.
+- Controlled native Codex input preserves supported JSON instead of rebuilding
+  it from an Anthropic-style transcript. The gateway still owns the selected
+  model/tier, stateless streaming upstream, metadata stripping, bounded encoding,
+  credential headers, and signed reasoning verification. The Anthropic adapter
+  and existing recovery/admission/affinity policies remain separate and intact.
+- Native tools now preserve namespace identity, deferred declarations, client
+  tool-search history, raw custom input and structured text results. The stream
+  tracker validates item/event life cycles and retains assistant phase and
+  `end_turn`; it rejects unknown semantic events rather than silently losing them.
+  The client executes local tools. [Fields and client profile](inbounds/codex-cli.md)
+- Native input now accepts the pinned GPT-6 Code Mode profile's single leading
+  developer `additional_tools` catalog. Ingress lifts its declarations intact
+  into full Responses `tools` and preserves `reasoning.context`. Mixed or
+  incremental catalogs, private state and configured Lite upstream routes remain
+  rejected. No model-specific routing override or tool execution was added.
+- Native hosted search is off by default and opt-in on the resolved non-Lite
+  model. The proxy forwards cached/live controls, bounded public search history,
+  and citations; only Codex upstream fetches URLs. Model targets come from
+  configuration; the routing test uses a synthetic target.
+- [Three configuration examples](installation.md#configuration-examples) under
+  `docs/config/` share the same loopback port. The proxy example keeps Claude
+  family mappings and 1:1 Codex routes; the client examples use `sonnet` and
+  `gpt-6.2-sol`. The live search setting is paired with the proxy route opt-in.
+  Legacy redirects and overlapping Docker notes were removed; deployment
+  provenance remains in the conventions and architecture guides.
+- [Protocol source references and implementation decisions](architecture.md#responses-implementation-provenance).
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| Codex CLI local wire stub | PASS: four requests for fixture read, raw patch, local command and final continuation; one request each in HTTP error and interrupted SSE cases. |
-| Codex CLI through proxy + synthetic upstream | PASS: same workflow with proxy-owned bearer, signed reasoning replay, and byte-identical raw tool result with compaction enabled. Disposable loopback-only network namespace. |
-| Native outbound stream tests | PASS: 11 focused tests, including interleaving, interrupted/incomplete arguments, identities, signed reasoning and size limits. |
-| HTTP Responses and recovery | PASS: shared admission, SSE/buffered parity, protocol errors and limits; isolated 401 refresh/resend counts one or two inference sends as configured. |
-| Outbound retirement | PASS: 63 focused routing, CLI/auth and action-review tests (synthetic). |
-| Session affinity | PASS: expiry, eviction, thread isolation, credential replacement, manual override and stale publication. |
-| Full locked Rust gates | PASS on Rust 1.100.0: fmt, strict Clippy, 364 tests including ignored synthetic loopback contracts, and release build. Rust checks used cached dependencies offline. |
-| Final release CLI smoke | PASS: Codex CLI 0.175.0 against the release proxy and synthetic upstream in a private network namespace. |
-| Documentation | PASS: release binary help and offline CLI checks; Markdown local links/anchors; shell, JSON and TOML examples; default and overridden Compose rendering. |
-| Documented HTTP and client examples | PASS: Messages health, catalog, count, buffered JSON and SSE; Codex CLI 0.175.0 with the documented catalog/profile and no client key, against synthetic upstreams. |
-| Claude Code 2.1.340 classifier smoke | BLOCKED: the mock routed the failure correctly and the synthetic command did not run, but the client exited nonzero and the full harness criteria were not met. |
-| Authenticated live compatibility | Not run; requires separate authorization. Docker files were not modified. |
+| Pinned Codex CLI `0.175.0` | PASS through the release proxy with synthetic upstream: bundled `gpt-6.2-sol` Code Mode declaration prefix and custom-result replay (two requests), plus the existing `gpt-5.5` tool, namespace, discovery, hosted-search, opt-in Code Mode and error cases. Reasoning context and full-lane header isolation are asserted. |
+| Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 388 locked/offline tests including ignored loopback contracts, and locked/offline release build. New cases cover exact catalog/grammar preservation, bounds, ambiguous/private prefix rejection and hosted-search admission after normalization. |
+| Documentation examples | PASS: all three templates parse and agree on the loopback routes, live search and model policies; all local Markdown links and anchors resolve. The Rust suite validates the relocated proxy template. |
+| Live upstream | Not run for this build. Native Responses and hosted search remain unverified on a real account. |
 
 ## Next
 
-- Validate live Responses only when authorized. Native compaction, WebSocket,
-  stored continuation, namespaces/tool search, and generic Chat Completions
-  remain separate compatibility milestones. Start with native compaction only if
-  a supported CLI workflow demonstrates a need.
+- Run the same native smoke against an authorized deployment of this build.
+  Ordinary pinned tool workflows did not need context compaction. The pinned
+  manual path sends `compaction_trigger` on `/v1/responses`, not `/responses/compact`;
+  defer forwarding until upstream support and opaque-state ownership are verified.
+- Media, native agent messages, WebSocket, stored continuation and Chat
+  Completions remain out of scope. The inbound guides distinguish client
+  settings from [gateway configuration](reference/configuration.md).

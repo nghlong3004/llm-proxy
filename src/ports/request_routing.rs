@@ -18,6 +18,7 @@ pub enum RouteOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexOptions {
     pub responses_lite: bool,
+    pub native_web_search: bool,
     pub service_tier: Option<ServiceTier>,
     pub search_model: String,
 }
