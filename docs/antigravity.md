@@ -19,7 +19,7 @@ The proxy obtains OAuth client configuration on demand. [Client source and overr
 
 Accounts retain their authenticated user and managed project identity. Account status
 is available offline; live usage refresh and banked resets are unsupported.
-[Model routing migration](configuration.md#migrate-from-retired-inference-providers)
+[Model routing migration](reference/configuration.md#legacy-configuration)
 
 ## Provenance
 

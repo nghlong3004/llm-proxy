@@ -1,64 +1,46 @@
 # llm-proxy
 
-A local gateway for coding agents. Send requests to Codex and use multiple accounts.
-Your coding agent still runs the tools, shell commands and agent loop.
+A local gateway that lets coding agents use Codex subscription accounts through
+either Anthropic Messages or OpenAI Responses. The proxy routes and translates
+requests; the client runs tools and owns the agent loop.
 
-English · [Tiếng Việt](docs/README.vi.md)
+[Tiếng Việt](docs/README.vi.md)
+
+## Supported inbounds
+
+| Client / protocol | HTTP interface | Client base URL |
+| --- | --- | --- |
+| [Claude Code / Anthropic Messages](docs/inbounds/claude-code.md) | `POST /v1/messages` (JSON or SSE), `POST /v1/messages/count_tokens` (local estimate) | `http://127.0.0.1:18765` |
+| [Codex CLI / OpenAI Responses](docs/inbounds/codex-cli.md) | `POST /v1/responses` (JSON or SSE, full transcript); pinned CLI profile supports function and raw custom tools | `http://127.0.0.1:18765/v1` |
+
+Shared endpoints: `GET /health` and `GET /v1/models` (OpenAI-style list).
+There is no Chat Completions, Responses WebSocket, native Responses compaction,
+or stored continuation. The loopback listener has **no client authentication**;
+do not expose it publicly. [Codex](docs/providers/codex.md) is the sole upstream.
+Antigravity and Claude Web accounts remain manageable, not routable.
 
 ## Quick start
 
-Install the proxy for native Ubuntu/WSL or Docker Compose. The native build uses
-Rust **1.100.0**. [Installation guide](docs/installation.md)
+1. [Install natively or with Docker Compose](docs/installation.md).
+2. For a native run, authorize a Codex sign-in, then start the server with a
+   model your account can access. Use the same state directory for both commands:
 
-For a native run, sign in to Codex and start the server with a model your account
-can access. Complete device-code sign-in before starting the server.
+   ```sh
+   llm-proxy accounts add codex --name personal --login-method device-code
+   llm-proxy serve --default-model gpt-5.5
+   ```
 
-```sh
-llm-proxy accounts add codex --name personal --login-method device-code
-llm-proxy serve --default-model gpt-6.1-sol
-```
+3. Check `curl --fail http://127.0.0.1:18765/health` from another terminal.
+   `status: "ok"` means the HTTP process is reachable; `ready` reflects local
+   account eligibility, not live model access.
+4. Configure [Claude Code](docs/inbounds/claude-code.md) or
+   [Codex CLI](docs/inbounds/codex-cli.md). For Docker, use the host port shown
+   in the [Compose setup](docs/installation.md#docker-compose).
 
-Open another terminal to check your accounts. The default endpoint for Claude
-Code and compatible clients is `http://127.0.0.1:18765`.
-[Client configuration](docs/configuration.md#client-configuration-example)
+## Documentation
 
-```sh
-llm-proxy status
-```
-
-## Everyday commands
-
-| Command | Use |
-| --- | --- |
-| `llm-proxy status` | Read cached account status, quota and reset times. |
-| `llm-proxy accounts use personal` | Prefer an account within its own provider. |
-
-See the account guide for adding, renaming and removing accounts, refreshing
-usage and using quota resets. [Account commands](docs/configuration.md#accounts-and-offline-status)
-
-## Compatibility
-
-Clients need a configurable base URL and support for Anthropic Messages or
-[OpenAI Responses](docs/responses.md). The proxy
-exposes `/v1/messages` (streaming and buffered), `/v1/messages/count_tokens` (local
-estimate), `/v1/models` (configured models) and `/health` (local readiness).
-
-| Provider | Sign-in | Main limits |
-| --- | --- | --- |
-| Codex (`codex`) | Browser OAuth or device code | Model access and quotas depend on the account. [Codex setup](docs/codex.md) |
-
-Keep the API listener and Docker host port on loopback because the API has no
-client authentication. Protect the state directory and backups, which contain
-unencrypted credentials.
-
-## Guides
-
-- Model routing, legacy account compatibility and Claude Code setup. [Configuration](docs/configuration.md)
-- Upgrade, back up state and roll back. [Updating](docs/updating.md)
-- Request lifecycle, account handling and resource limits. [Architecture](docs/architecture.md)
-- Run `./scripts/check-local.sh` before contributing. [Development conventions](docs/conventions.md)
-
-Report problems with the version or revision, deployment method and a redacted
-error. [Open an issue](https://github.com/nghlong3004/llm-proxy/issues)
-
-[MIT license and third-party notices](LICENSE)
+- [Installation and state](docs/installation.md) · [Updating and rollback](docs/updating.md)
+- [CLI, account commands and the optional local wrapper](docs/reference/cli.md)
+- [TOML, environment variables and routing](docs/reference/configuration.md) · [Example configuration](config.example.toml)
+- [Codex sign-in, models and quota](docs/providers/codex.md) · Legacy account administration: [Antigravity](docs/antigravity.md), [Claude Web](docs/claude-web.md)
+- [Architecture](docs/architecture.md) · [Development and checks](docs/conventions.md) · [Current checkpoint](docs/implementation-progress.md)

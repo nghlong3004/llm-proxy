@@ -4,7 +4,7 @@
   manually when rustfmt leaves dense statements. Name modules by responsibility.
 - CLI commands use `resource action`. Keep legacy aliases working and hidden from
   main help. Use `kebab-case` flags, `snake_case` TOML keys and enums for finite
-  choices. Preserve provider wire spelling. [CLI and configuration](configuration.md)
+  choices. Preserve provider wire spelling. [CLI and configuration](reference/configuration.md)
 - Render account status JSON from the public DTO. Keep unknown, unsupported and
   zero distinct. Keep defaults in `config.rs` and `config.example.toml`.
 - Use the repository ports and `spawn_blocking` for synchronous persistence.
@@ -27,13 +27,13 @@ python3 -I scripts/check-resources.py --seconds 180 --workers 8
 Smoke scripts use disposable state and synthetic upstreams. The classifier check
 verifies fail-closed behavior. Resource measurements cover the sampled interval.
 Exit 2 means blocked or inconclusive. Use real accounts only with authorization.
-The [Codex Responses smoke](responses.md#isolated-reproduction) additionally
+The [Codex Responses smoke](inbounds/codex-cli.md#isolated-reproduction) additionally
 requires the pinned Codex CLI and a loopback-only network namespace.
 
 ## Provenance
 
 Account lifecycle constraints reference `kapybara-org/zerosub`. Provider guides
 record protocol pins and compatibility choices. Keep the fixture regeneration
-instructions and MIT notices with the source. [Codex](codex.md#provenance-and-checks) ·
+instructions and MIT notices with the source. [Codex](providers/codex.md#provenance-and-checks) ·
 [Antigravity](antigravity.md#provenance) · [Claude Web](claude-web.md#provenance-and-checks) ·
 [MIT attribution](../LICENSE)
