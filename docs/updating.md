@@ -2,7 +2,7 @@
 
 Update from the existing checkout, keeping the same state directory or Docker volume;
 a binary/image update alone does **not** require logging in again. See
-[installation](installation.md) and [configuration](configuration.md) for setup/precedence.
+[installation](installation.md) and [configuration](reference/configuration.md) for setup/precedence.
 Do not run login or authenticated tests as an update check.
 
 ## Before updating

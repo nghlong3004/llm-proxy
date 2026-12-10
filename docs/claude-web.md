@@ -24,7 +24,7 @@ the same account and organization.
 Session import checks identity with `GET /api/bootstrap` and `GET /api/organizations`.
 It uses the organization UUID, not its numeric ID. Account status is available
 without contacting Claude.ai; live usage refresh and quota resets are unsupported.
-[Model routing migration](configuration.md#migrate-from-retired-inference-providers)
+[Model routing migration](reference/configuration.md#legacy-configuration)
 
 ## Provenance and checks
 

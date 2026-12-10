@@ -32,7 +32,7 @@ account commands, usage/reset); blocking implementations remain behind `spawn_bl
 Provider ports receive a narrow account identity, not the serialized registry record.
 `bootstrap::http_state` composes injectable components; architecture tests guard
 these dependencies. Both protocols and response modes share the admission pool and consume the same type
-of neutral EventStream. [Responses field and capability matrix](responses.md#field-and-capability-matrix)
+of neutral EventStream. [Responses field and capability matrix](inbounds/codex-cli.md#field-and-capability-matrix)
 
 ## Request lifecycle
 
@@ -65,7 +65,7 @@ Codex is the only outbound inference adapter. Explicitly selecting Codex via the
 private control socket activates the configured inbound model mappings. The
 application captures the selection once before account selection. The original request
 model remains the client-facing response identity. Token count uses model recognition
-without generation capability validation. [Codex execution options](codex.md#model-and-execution-options)
+without generation capability validation. [Codex execution options](providers/codex.md#model-and-execution-options)
 
 ## Account lifecycle
 
@@ -107,7 +107,7 @@ clears a captured quota-exhausted state via generation/status-revision checks, s
 resets performed outside the proxy can be recognized manually. It never clears
 NeedsLogin, changes active placement, or overwrites a newer status observation.
 Missing/false availability, read errors and cached observations do not recover quota.
-Percentages never mark exhaustion. Reads are explicit. [Codex account API](codex.md#usage-and-quota-resets)
+Percentages never mark exhaustion. Reads are explicit. [Codex account API](providers/codex.md#usage-and-quota-resets)
 
 A private atomic journal reserves the reset request UUID before dispatch. A separate
 cross-process lock serializes each account's resets. An uncertain dispatch remains
@@ -139,3 +139,23 @@ Systemd/Docker deliver SIGINT with a 45-second grace period for refresh persiste
 Docker runs UID/GID 10001 with a named volume at `/var/lib/llm-proxy`; the image seeds
 its private `state/` child through volume copy-up. Compose uses host networking
 with the API listener on IPv4 loopback.
+
+## Responses implementation provenance
+
+Reference: [`vayungodara/cliproxy-rs@5c64274a6fb47544316c5e43bd4a70ff49296e06`](https://github.com/vayungodara/cliproxy-rs/tree/5c64274a6fb47544316c5e43bd4a70ff49296e06) (read-only source review).
+
+| Work package | Reference symbols | Decision and target | Verification |
+| --- | --- | --- | --- |
+| A, D: protocol/priming | `cpa-server/openai.rs::{responses, ResponsesSse}`, `cpa-exec/codex_response.rs::Gate` | Adapt pre-header errors and request-local lifecycle in `adapters/inbound/http/responses`; no replay window merely because text is not visible. | PASS: shared admission, pre-/post-commit errors, silent upstream deadline and malformed same-chunk SSE. |
+| B: custom tools | `cpa-translate/openai_responses.rs::ToolIndex`, `codex_responses.rs::convert`, `apply_patch_responses.rs::Bridge` | Use native tool items and exact deltas in new Codex `native_request`/`native_stream` modules and neutral domain types. No JSON patch bridge. | PASS: interleaved parallel function/custom deltas and a real CLI executing a fixture tool loop against a mock backend. |
+| C, E: recovery/health | `cpa-server/{dispatch,scheduler}.rs::{run_routed, Policy, reserve_probe}` | Adapt independent iteration/dispatch bounds in `application/account_failover.rs`; reject permissive generic retry and model rotation. Keep existing confirmed account-wide quota; defer model cooldowns and probes absent provider evidence. | PASS: single dispatch budget across 401 refresh, generic 429 does not exhaust quota, and post-commit faults do not replay. |
+| F: sessions | `cpa-server/{session,affinity}.rs::{resolve, Key}` | Adapt bounded TTL and invalidation with local state and generation ownership. Defer aliases and derived prefix matching. | PASS: eligibility, expiry, thread separation, manual selection and stale publication tests. |
+| G: reasoning | `cpa-exec/codex_replay.rs::Cache`, `openai.rs::compact` | Reuse target signer, not a replay cache or fixed-key capsule. Native compaction is not the legacy low-effort hint or the tool-output text compactor. | PASS: synthetic signed reasoning replay through the pinned CLI. Live backend not exercised. |
+| H: bounds/discovery | `cpa-server/openai.rs::decode_body`, `codex_models.rs::response` | Identity HTTP with admission before decode, no permissive compressed fallback and no synthesized Codex catalog. No WebSocket or stored continuation. | PASS: identity body/tool bounds, compression rejection, configured CLI model and HTTP-only smoke. |
+| I: telemetry | `cpa-server/usage_record.rs::{Record, Timings, Tracker}` | Extend target metadata logs and attempt lifecycle; no raw fields or synthetic timing stages. | PASS: metadata and one terminal request/attempt record tests. |
+
+The reference provided implementation patterns; no source or fixtures were copied.
+Its MIT [LICENSE](https://github.com/vayungodara/cliproxy-rs/blob/5c64274a6fb47544316c5e43bd4a70ff49296e06/LICENSE)
+and [NOTICE](https://github.com/vayungodara/cliproxy-rs/blob/5c64274a6fb47544316c5e43bd4a70ff49296e06/NOTICE)
+credit Vayun Godara, cliproxy-rs contributors,
+and CLIProxyAPI's Luis Pater and Router-For.ME. Existing project notices remain.
