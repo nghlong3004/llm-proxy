@@ -1,7 +1,7 @@
 # Claude Code over Anthropic Messages
 
 [Installation](../installation.md) · [CLI reference](../reference/cli.md) ·
-[Proxy configuration](../reference/configuration.md) · [Codex provider](../providers/codex.md)
+[Proxy configuration](../reference/configuration.md) · [Codex accounts](../reference/cli.md#accounts)
 
 Claude Code sends Anthropic Messages requests to the proxy; inference runs on
 Codex, not on a Claude model. The proxy uses its own Codex account and translates
@@ -132,8 +132,8 @@ The proxy does not replay after model output or an uncertain dispatch.
 
 Tool-result compaction, if enabled, is a separate filter for recognized client
 results, not server-side conversation compaction or tool execution. See the
-[configuration reference](../reference/configuration.md) for its scope and the
-[Codex provider guide](../providers/codex.md) for execution options.
+[compaction guide](../reference/tool-output-compaction.md) for filtering and the
+[model policies](../reference/configuration.md#model-routing) for execution options.
 
 ## Action review and Auto mode
 

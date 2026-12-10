@@ -65,6 +65,20 @@ reports. Plain patches, machine-consumed JSON, and already-selected
 
 From the repository root:
 
+```text
+llm-proxy-wrap [--raw | --previews | --human-porcelain] -- PROGRAM [ARG ...]
+```
+
+| Mode | Behavior |
+| --- | --- |
+| No mode flag | Compact recognized human-readable stdout without optional previews. |
+| `--raw` | Forward original stdout/stderr without capture; command scope still applies. |
+| `--previews` | Also allow supported previews that explicitly mark omissions. |
+| `--human-porcelain` | Format only exact `git status --porcelain=v1` for human display. |
+
+Mode flags are mutually exclusive. `--` is required. Program and arguments must
+be UTF-8; use the literal supported program name (`cargo`, not an absolute path).
+
 ```sh
 cargo install --path . --locked --root "$HOME/.local" --bin llm-proxy-wrap
 llm-proxy-wrap -- cargo test --locked
@@ -78,7 +92,9 @@ once in the caller's working directory with inherited environment and stdin;
 it does not invoke a shell automatically. It buffers only eligible stdout and
 forwards stderr unchanged. A failed run, unrecognized output, or output over
 64 KiB is forwarded from the same run without replay. The wrapper returns the
-child's exit code (or `128 + signal` on Unix).
+child's exit code (or `128 + signal` on Unix). Unsupported commands or invalid
+syntax return `2`; program not found returns `127`, other launch errors `126`,
+and child I/O failures `1`.
 
 Capture can reorder stdout relative to stderr and is skipped if stdin or
 stdout is a terminal. Use `--raw` for a supported command when exact stream

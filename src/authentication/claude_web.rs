@@ -1,4 +1,7 @@
 //! Identity verification for explicit Claude.ai session import (not an inference client).
+//! Protocol reference: Xerxes-2/clewdr v0.13.8, AGPL-3.0,
+//! commit 14824f4eae60cedb76f06ee8a235e94d87712f04; bootstrap, organizations and headers.
+//! https://github.com/Xerxes-2/clewdr/tree/14824f4eae60cedb76f06ee8a235e94d87712f04
 
 use crate::{
     accounts::Credential,

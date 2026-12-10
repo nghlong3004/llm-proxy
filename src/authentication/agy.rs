@@ -1,5 +1,7 @@
-//! Native AGY Google OAuth. Project protocol: opencode-antigravity-auth
-//! 821f824440b2b7c9ffe96bbdfad9d5cdead2f1de; see docs/antigravity.md.
+//! Native AGY Google OAuth. Project protocol: NoeFabris/opencode-antigravity-auth
+//! at 821f824440b2b7c9ffe96bbdfad9d5cdead2f1de (MIT, copyright 2025 Jens).
+//! OAuth reference: badrisnarayanan/antigravity-claude-proxy at
+//! 7c672fdc6fa62fcd50e8f75df5644dad6a63c2dc (MIT, copyright 2024 Badri Narayanan S).
 //! Client configuration is acquired lazily from a verified public reference or explicit overrides.
 use super::{
     agy_client::ClientSource,

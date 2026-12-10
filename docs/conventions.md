@@ -33,11 +33,21 @@ requires the pinned Codex CLI and a loopback-only network namespace.
 
 ## Provenance
 
-Account lifecycle constraints reference `kapybara-org/zerosub`. Provider guides
-record protocol pins and compatibility choices. Keep the fixture regeneration
-instructions and MIT notices with the source. [Codex](providers/codex.md#provenance-and-checks) ·
-[Antigravity](antigravity.md#provenance) · [Claude Web](claude-web.md#provenance-and-checks) ·
-[MIT attribution](../LICENSE)
+Account lifecycle constraints reference `kapybara-org/zerosub`. Keep fixture
+regeneration instructions and license notices with the source.
+[Fixture contracts](../tests/fixtures/codex/README.md) · [License attribution](../LICENSE)
+
+Codex request/header fixtures and schema rules follow the MIT-licensed
+`raine/claude-code-proxy` revision `fe107180f7a69c6d63dd4421a6567cf641c1f103`.
+Usage and reset wire fields follow `openai/codex` revision
+`ee344ca9458351a6ea102795fa73110ad3ede5dc`, in `backend-client/src/types.rs` and
+`backend-client/src/client/rate_limit_resets.rs`.
+[Account usage adapter](../src/adapters/outbound/codex/account_usage.rs).
+Synthetic contracts can be run without provider access:
+
+```sh
+cargo test --locked --test codex_account_usage --test http_contract -- --include-ignored
+```
 
 The Docker packaging is local to this repository. The loopback defaults were
 compared with [raine/claude-code-proxy at `436851f`](https://github.com/raine/claude-code-proxy/blob/436851f940ceb9cfa47972b95e3b7b0115a94d39/src/config.rs)

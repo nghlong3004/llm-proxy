@@ -1,6 +1,10 @@
 # CLI reference
 
-[Installation](../installation.md) · [Configuration](configuration.md) · [Codex account guide](../providers/codex.md)
+[Installation and updates](../installation.md) · [Configuration](configuration.md)
+
+Codex is the only serving provider. Account commands use the proxy's OAuth
+credentials; clients are configured separately for
+[Claude Code](../inbounds/claude-code.md) and [Codex CLI](../inbounds/codex-cli.md).
 
 ## Global options
 
@@ -45,22 +49,36 @@ neither reloads TOML nor changes the preferred account.
 ### Add or renew
 
 ```text
-llm-proxy accounts add PROVIDER --name ACCOUNT_NAME [--login-method METHOD] [--organization UUID]
+llm-proxy accounts add codex --name ACCOUNT_NAME [--login-method METHOD]
 ```
 
 `--name` is required. Account names are case-sensitive, must contain a
 non-whitespace character, and are limited to 200 bytes. Names must be unique
 across providers within a state directory. Quote names containing spaces.
 
-| `PROVIDER` | Login and options |
-| --- | --- |
-| `codex` | `--login-method browser` (default) or `--login-method device-code`. Device code works without a browser callback, for example in Docker. |
-| `agy` | Browser only; omit `--login-method` or pass `browser`. |
-| `claude-web` | Read a `sessionKey` (bare value or `sessionKey=<value>`, up to 16 KiB for the value) from non-interactive stdin. Do not pass `--login-method`. Optional `--organization UUID` selects an eligible organization instead of the default chat organization. Never put the session key on the command line. |
+Use `--login-method browser` (default) or `--login-method device-code`.
+Device code works without a browser callback, for example in Docker. Sign-in
+contacts Codex and stores private credentials. For example:
 
-`--organization` is only accepted for `claude-web`. These commands contact the
-provider and store private credentials. `agy` and `claude-web` remain available
-for legacy account management only; they cannot serve inference.
+```sh
+llm-proxy accounts add codex --name work --login-method browser
+# Headless or Docker:
+llm-proxy accounts add codex --name work --login-method device-code
+```
+
+Use the same state directory as `serve`. Browser login expects the browser to
+reach `http://localhost:1455/auth/callback` on the machine running the command.
+For Docker, prefix device-code login with `docker compose exec proxy`. If the
+provider rejects device login, check ChatGPT's device-login security setting or
+use browser login.
+
+To renew an account that needs login, repeat `accounts add codex --name NAME`
+with its existing name and sign in to the **same user and workspace**. The
+proxy preserves the account ID and updates credentials in place; do not remove
+it first. Matching is by authenticated identity, not name alone: signing in to
+a different user/workspace with the occupied name is rejected. Successful
+renewal restores eligibility and takes effect without restarting the server.
+A failed or cancelled authentication leaves the existing account intact.
 
 ### Inspect status
 
@@ -68,9 +86,8 @@ for legacy account management only; they cannot serve inference.
 llm-proxy accounts status [PROVIDER] [--refresh] [--output-format FORMAT]
 ```
 
-- Omit `PROVIDER` to include all accounts, or filter by a case-sensitive provider
-  name (`codex`, `agy`, `claude-web`, or another provider present in legacy
-  state). An unknown filter is an error.
+- Omit `PROVIDER` to include all stored accounts, or pass `codex` to inspect
+  serving accounts only. An unknown provider filter is an error.
 - The default is an offline metadata/cache read; it does not need working
   credentials or model configuration. `--output-format table` (default) prints
   a Vietnamese table with quota windows and preferred accounts marked `*`.
@@ -80,7 +97,8 @@ llm-proxy accounts status [PROVIDER] [--refresh] [--output-format FORMAT]
   unsupported entries. Per-account failures can leave cached data in the report
   and give a nonzero exit status. A Codex refresh clears local quota exhaustion
   only if ordinary usage is confirmed available; it does not clear sign-in
-  requirements or change the preferred account.
+  requirements or change the preferred account. The report distinguishes quota
+  windows, prepaid credits and banked resets; each window has its own countdown.
 
 ### Rename, prefer, or remove
 
@@ -123,7 +141,9 @@ the recorded ID for the same account and credential generation; without `--yes`
 the command still only previews. There is no automatic mutation retry. Provider
 idempotency records can expire, and a nonzero exit can mean a successful
 redemption followed by a failed usage read. Check the reported outcome and ID
-before doing anything further. See the [Codex account guide](../providers/codex.md#usage-and-quota-resets).
+before doing anything further. After a reset outside the proxy, use
+`accounts status codex --refresh` to reconcile reported quota. The
+[account API endpoint](configuration.md#top-level-keys) is separate from inference.
 
 ### Hidden compatibility commands
 
@@ -140,49 +160,6 @@ These commands are omitted from normal help listings but still accept
 
 ## `llm-proxy-wrap`
 
-```text
-llm-proxy-wrap [--raw | --previews | --human-porcelain] -- PROGRAM [ARG ...]
-```
-
-This client executable does not use the server or its configuration and is not
-included in the server container. To install it from the checkout after setting
-up the [build prerequisites](../installation.md):
-
-```sh
-cargo install --path . --locked --root "$HOME/.local" --bin llm-proxy-wrap
-```
-
-| Option | Behavior |
-| --- | --- |
-| No mode flag | Compact recognized human-readable stdout without optional previews. |
-| `--raw` | Use the original stdout and stderr streams without capture. The command must still be supported. |
-| `--previews` | Also allow supported previews that explicitly mark omissions. |
-| `--human-porcelain` | Accept only the exact arguments `git status --porcelain=v1`; format recognized output for humans when eligible. The wrapper does not add `--porcelain=v1`. Without this mode, the porcelain output is passed through. |
-| `-h`, `--help` | Print wrapper help. |
-
-The mode flags are mutually exclusive. `--` is required before the program;
-all remaining tokens, including flags, become the program and its arguments.
-Use the literal supported program spelling (for example, `cargo`, not its
-absolute path). Program and arguments must be UTF-8. The wrapper starts the
-child once in the caller's working directory with inherited environment and
-stdin. It does not invoke a shell or interpret pipes, redirection, or metacharacters;
-your own shell still interprets any unquoted shell syntax. Unsupported commands,
-including Git `fetch`, `pull` and `push`, are rejected before launch even in raw
-mode; invoke them directly if appropriate.
-
-```sh
-llm-proxy-wrap -- cargo test --locked
-llm-proxy-wrap --raw -- cargo test --locked
-llm-proxy-wrap --human-porcelain -- git status --porcelain=v1
-```
-
-Only eligible stdout is buffered; stderr is inherited, so capture can change
-relative timing. Capture is skipped when stdin or stdout is a terminal, and
-common machine-output or watch flags also bypass it. Output over 64 KiB,
-unsuccessful runs, invalid UTF-8 and unrecognized output pass through from the
-same run. Results are only rewritten when the marked output is shorter. See
-[tool-output compaction guide](tool-output-compaction.md) for the shared output profiles.
-
-The wrapper returns the child's exit code (or `128 + signal` on Unix).
-Unsupported commands or invalid CLI syntax return `2`, a program not found
-returns `127`, another launch error `126`, and child I/O failure `1`.
+The separately installed local wrapper is documented with its
+[options, examples and output profiles](tool-output-compaction.md#explicit-local-output-wrapper).
+It is not run by the proxy and is not included in the server container.

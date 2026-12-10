@@ -1,9 +1,9 @@
 # Proxy configuration reference
 
 This page covers the **proxy's** `config.toml`. See the [CLI reference](cli.md)
-for commands, the [Codex provider guide](../providers/codex.md) for outbound
-accounts and quota resets, and the [Claude Code](../inbounds/claude-code.md) and
-[Codex CLI](../inbounds/codex-cli.md) guides for client settings.
+for commands, [accounts and quota resets](cli.md#accounts), and the
+[Claude Code](../inbounds/claude-code.md) and [Codex CLI](../inbounds/codex-cli.md)
+guides for client settings.
 
 ## State directory and precedence
 
@@ -22,7 +22,7 @@ the [proxy example](../config/.local/state/llm-proxy/config.toml.example) into
 existing settings rather than overwriting them. A missing file uses built-in
 defaults; unreadable or invalid files are errors. Omitted keys use their built-in
 defaults, **not** the example's values. Unknown keys in the fixed schema are
-errors, except for the [legacy keys](#legacy-configuration) listed below.
+errors, except for the [compatibility fields](#compatibility-aliases).
 
 On startup, `serve` loads the file and then applies `--default-model`,
 `--listen-address`, and `--listen-port` over the corresponding TOML values for
@@ -190,8 +190,7 @@ See [supported profiles, examples, and the independent local wrapper](tool-outpu
 | Owner | Variables or settings | Effect |
 | --- | --- | --- |
 | Proxy process | `LLM_PROXY_STATE_DIR`, `XDG_STATE_HOME`, `HOME` | State directory precedence described above. The binary does not load a `.env` file. |
-| Legacy Antigravity login | `LLM_PROXY_AGY_CLIENT_ID`, `LLM_PROXY_AGY_CLIENT_SECRET` | Set both or neither. Both must be UTF-8, nonblank, at most 1,024 bytes each, and contain no control characters. With neither set, login uses the pinned reference/cache. No effect on serving. |
-| Outbound HTTP library | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (also lowercase) | Standard reqwest transport environment; not proxy routing or listener settings. Legacy Claude Web session verification explicitly disables proxy discovery. |
+| Outbound HTTP library | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (also lowercase) | Standard reqwest transport environment; not proxy routing or listener settings. |
 | Docker Compose | `LLM_PROXY_PORT`, `LLM_PROXY_MODEL` | Compose interpolates its environment (including a Compose `.env`) into `serve --listen-port` and `serve --default-model`. Unset or empty values use `18765` and `gpt-6.1-sol`. The native binary does not read these variables. |
 | Claude Code client | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_AUTO_MODE_SERVER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK`, `ENABLE_TOOL_SEARCH` | Client URL, placeholder auth, classifier selection, traffic and tool discovery settings; not read by the proxy. |
 | Codex CLI client | `CODEX_HOME`, the client's `config.toml`, and any client-configured `env_key` | Client data directory, provider/model options and optional client auth token; not proxy TOML. Incoming client tokens are not used as upstream credentials. |
@@ -221,14 +220,9 @@ for resource ownership.
 | Confirmed Codex quota exhaustion without a reset timestamp | 60 s fallback cooldown |
 | Metadata logging | Lossy 1,024-record queue; active JSONL file plus two archives, approximately 10 MiB each |
 
-## Legacy configuration
+## Compatibility aliases
 
 `default_backend` and `port` are aliases for `default_provider` and
-`listen_port`, respectively; use only one spelling per key. The following
-obsolete tuning keys are accepted but ignored: `agy_endpoint`,
-`agy_max_output_tokens`, and `agy_thinking_budget`. `agy` and `claude-web`
-entries in `model_mappings` are dropped, including inputs left with no targets.
-They are not valid values of `default_provider`, `models."MODEL_ID".provider`,
-or `auto_review.provider`. Replace old model IDs and alias targets as needed;
-the proxy does not rewrite the file or migrate accounts. Legacy accounts remain
-administrable but cannot serve inference.
+`listen_port`, respectively; use only one spelling per key. Historical
+provider-specific fields may be accepted and ignored for compatibility; they
+do not enable another inference provider. Use `codex` for provider settings.
