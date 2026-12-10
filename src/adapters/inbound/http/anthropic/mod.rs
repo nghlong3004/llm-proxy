@@ -272,6 +272,8 @@ impl ProtocolAdapter for Anthropic {
             GenerationEvent::Ping => ("ping", json!({"type":"ping"})),
             GenerationEvent::QuotaSnapshot(_)
             | GenerationEvent::ItemDelta { .. }
+            | GenerationEvent::ItemCitation { .. }
+            | GenerationEvent::HostedWebSearchAction { .. }
             | GenerationEvent::ItemPhase { .. }
             | GenerationEvent::NativeMetadata { .. } => return vec![],
         };

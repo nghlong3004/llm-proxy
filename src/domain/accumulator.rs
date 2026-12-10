@@ -34,6 +34,13 @@ impl Accumulator {
             .map(|(&index, content)| (index, content, !self.open.contains(&index)))
     }
 
+    fn open_item(&mut self, index: usize) -> Option<&mut TranscriptItem> {
+        match self.content.get_mut(&index) {
+            Some(Content::Item(item)) if self.open.contains(&index) => Some(item.as_mut()),
+            _ => None,
+        }
+    }
+
     pub fn accept(&mut self, event: GenerationEvent) -> Result<(), ProxyError> {
         if self.terminal.is_some() && event.commits_generation() {
             return Err(ProxyError::protocol("Generation event after completion"));
@@ -112,6 +119,32 @@ impl Accumulator {
                         item.append_delta(part, kind, &text)?;
                     }
                     _ => return Err(ProxyError::protocol("Delta has no open item")),
+                }
+            }
+            GenerationEvent::ItemCitation {
+                index,
+                part,
+                citation,
+            } => {
+                self.reserve(citation.retained_bytes())?;
+                let Some(TranscriptItem::Message { parts, .. }) = self.open_item(index) else {
+                    return Err(ProxyError::protocol("Citation has no open message item"));
+                };
+                let Some(MessagePart::Text { citations, .. }) = parts.get_mut(part) else {
+                    return Err(ProxyError::protocol("Citation has no output text part"));
+                };
+                citations.push(citation);
+            }
+            GenerationEvent::HostedWebSearchAction { index, action } => {
+                self.reserve(json_retained_bytes(&action)?)?;
+                let Some(TranscriptItem::HostedWebSearch {
+                    action: current, ..
+                }) = self.open_item(index)
+                else {
+                    return Err(ProxyError::protocol("Action has no open hosted web search"));
+                };
+                if current.replace(action).is_some() {
+                    return Err(ProxyError::protocol("Hosted web search action changed"));
                 }
             }
             GenerationEvent::ItemPhase { index, phase } => {

@@ -1,3 +1,4 @@
+use crate::adapters::responses_search::{valid_action, valid_citation, valid_search_string};
 use crate::domain::{
     GenerationRequest, NativeRequest, ReasoningEffort, RequestPurpose, ToolChoice,
     error::ProxyError,
@@ -70,9 +71,11 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
     let input = body
         .get("input")
         .ok_or_else(|| ProxyError::invalid("input is required"))?;
-    if !input.is_string() {
-        validate_items(array(input)?)?;
-    }
+    let hosted_search_history = if input.is_string() {
+        false
+    } else {
+        validate_items(array(input)?)?
+    };
     let tools = non_null(&body, "tools")
         .map(array)
         .transpose()?
@@ -100,11 +103,13 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
         })
         .transpose()?;
     let encrypted_reasoning = !include.is_empty();
+    let uses_hosted_web_search = catalog.hosted_search || hosted_search_history;
     Ok(GenerationRequest {
         purpose: RequestPurpose::Conversation,
         transcript: Some(NativeRequest {
             body,
             encrypted_reasoning,
+            uses_hosted_web_search,
         }),
         model,
         system: String::new(),
@@ -170,9 +175,10 @@ struct Call<'a> {
     completed: bool,
 }
 
-fn validate_items(items: &[Value]) -> Result<(), ProxyError> {
+fn validate_items(items: &[Value]) -> Result<bool, ProxyError> {
     let mut item_ids = HashSet::new();
     let mut calls = HashMap::new();
+    let mut hosted_search = false;
     for item in items {
         let object = object(item)?;
         let id = optional_string(object, "id")?;
@@ -183,9 +189,16 @@ fn validate_items(items: &[Value]) -> Result<(), ProxyError> {
         }
         choice(object, "status", &["completed"])?;
         match object.get("type") {
-            None => validate_message(object)?,
+            None => hosted_search |= validate_message(object)?,
             Some(value) => match value.as_str() {
-                Some("message") => validate_message(object)?,
+                Some("message") => hosted_search |= validate_message(object)?,
+                Some("web_search_call") => {
+                    allowed_fields(object, &["type", "id", "status", "action"])?;
+                    if non_null(object, "action").is_some_and(|action| !valid_action(action)) {
+                        return Err(ProxyError::invalid("Invalid web search action"));
+                    }
+                    hosted_search = true;
+                }
                 Some("function_call") => register_call(object, CallKind::Function, &mut calls)?,
                 Some("custom_tool_call") => register_call(object, CallKind::Custom, &mut calls)?,
                 Some("tool_search_call") => register_call(object, CallKind::Search, &mut calls)?,
@@ -210,10 +223,10 @@ fn validate_items(items: &[Value]) -> Result<(), ProxyError> {
             },
         }
     }
-    Ok(())
+    Ok(hosted_search)
 }
 
-fn validate_message(item: &Map<String, Value>) -> Result<(), ProxyError> {
+fn validate_message(item: &Map<String, Value>) -> Result<bool, ProxyError> {
     allowed_fields(item, &["type", "id", "role", "content", "phase", "status"])?;
     let assistant = match required_string(item, "role")? {
         "assistant" => true,
@@ -235,6 +248,7 @@ fn validate_message(item: &Map<String, Value>) -> Result<(), ProxyError> {
     let content = item
         .get("content")
         .ok_or_else(|| ProxyError::invalid("Missing message content"))?;
+    let mut hosted_search = false;
     if !content.is_string() {
         for part in array(content)? {
             let part = object(part)?;
@@ -242,14 +256,17 @@ fn validate_message(item: &Map<String, Value>) -> Result<(), ProxyError> {
                 "input_text" if !assistant => validate_input_text(part)?,
                 "output_text" if assistant => {
                     allowed_fields(part, &["type", "text", "annotations", "logprobs"])?;
-                    for name in ["annotations", "logprobs"] {
-                        if let Some(value) = non_null(part, name)
-                            && !array(value)?.is_empty()
-                        {
-                            return Err(ProxyError::invalid(
-                                "Nonempty historical annotations or logprobs are unsupported",
-                            ));
+                    if let Some(value) = non_null(part, "logprobs")
+                        && !array(value)?.is_empty()
+                    {
+                        return Err(ProxyError::invalid("Historical logprobs are unsupported"));
+                    }
+                    if let Some(value) = non_null(part, "annotations") {
+                        let annotations = array(value)?;
+                        if !annotations.iter().all(valid_citation) {
+                            return Err(ProxyError::invalid("Invalid historical URL citation"));
                         }
+                        hosted_search |= !annotations.is_empty();
                     }
                     string(part, "text")?;
                 }
@@ -261,7 +278,7 @@ fn validate_message(item: &Map<String, Value>) -> Result<(), ProxyError> {
             }
         }
     }
-    Ok(())
+    Ok(hosted_search)
 }
 
 fn validate_input_text(part: &Map<String, Value>) -> Result<(), ProxyError> {
@@ -493,6 +510,7 @@ struct Catalog<'a> {
     tools: HashMap<(&'a str, &'a str), CallKind>,
     namespaces: HashSet<&'a str>,
     search: bool,
+    hosted_search: bool,
 }
 
 fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyError> {
@@ -526,6 +544,13 @@ fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyE
                 }
                 catalog.search = true;
             }
+            "web_search" if list == ToolList::Request => {
+                if catalog.hosted_search {
+                    return Err(ProxyError::invalid("Conflicting web search declarations"));
+                }
+                validate_hosted_search(tool)?;
+                catalog.hosted_search = true;
+            }
             "custom" if list == ToolList::SearchResult => {
                 return Err(ProxyError::invalid(
                     "Search result custom tool requires a namespace",
@@ -535,6 +560,53 @@ fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyE
         }
     }
     Ok(catalog)
+}
+
+fn validate_hosted_search(tool: &Map<String, Value>) -> Result<(), ProxyError> {
+    allowed_fields(
+        tool,
+        &[
+            "type",
+            "external_web_access",
+            "indexed_web_access",
+            "filters",
+            "user_location",
+            "search_context_size",
+            "search_content_types",
+        ],
+    )?;
+    boolean(tool, "external_web_access")?;
+    boolean(tool, "indexed_web_access")?;
+    choice(tool, "search_context_size", &["low", "medium", "high"])?;
+    if let Some(filters) = non_null(tool, "filters") {
+        let filters = fields(filters, &["allowed_domains"])?;
+        if let Some(domains) = non_null(filters, "allowed_domains") {
+            validate_search_strings(domains, 128)?;
+        }
+    }
+    if let Some(location) = non_null(tool, "user_location") {
+        let location = fields(location, &["type", "country", "region", "city", "timezone"])?;
+        if string(location, "type")? != "approximate" {
+            return Err(ProxyError::invalid("Unsupported web search location type"));
+        }
+        for key in ["country", "region", "city", "timezone"] {
+            if non_null(location, key).is_some_and(|value| !valid_search_string(value)) {
+                return Err(ProxyError::invalid("Invalid web search location"));
+            }
+        }
+    }
+    if let Some(types) = non_null(tool, "search_content_types") {
+        validate_search_strings(types, 16)?;
+    }
+    Ok(())
+}
+
+fn validate_search_strings(value: &Value, limit: usize) -> Result<(), ProxyError> {
+    let values = array(value)?;
+    if values.len() > limit || !values.iter().all(valid_search_string) {
+        return Err(ProxyError::invalid("Invalid web search string list"));
+    }
+    Ok(())
 }
 
 fn register_tool<'a>(
@@ -620,7 +692,9 @@ fn validate_tool_choice(
     if let Some(choice) = choice.as_str() {
         return match choice {
             "auto" | "none" => Ok(()),
-            "required" if !catalog.tools.is_empty() || catalog.search => Ok(()),
+            "required" if !catalog.tools.is_empty() || catalog.search || catalog.hosted_search => {
+                Ok(())
+            }
             "required" => Err(ProxyError::invalid(
                 "Required tool choice needs at least one tool",
             )),
@@ -839,6 +913,55 @@ mod tests {
         let native = decode(body.clone()).unwrap().transcript.unwrap();
         assert!(native.encrypted_reasoning);
         assert_eq!(Value::Object(native.body), body);
+    }
+
+    #[test]
+    fn preserves_hosted_search_declarations_and_public_history() {
+        let body = json!({
+            "model": "gpt-test", "tool_choice": "required",
+            "tools": [{"type": "web_search", "external_web_access": true, "indexed_web_access": true,
+                "filters": {"allowed_domains": ["example.invalid"]}, "search_context_size": "high",
+                "user_location": {"type": "approximate", "country": "US"}, "search_content_types": ["text"]}],
+            "input": [
+                {"type": "web_search_call", "id": "ws_123", "status": "completed",
+                    "action": {"type": "find_in_page", "url": "https://example.invalid", "pattern": "a"}},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text",
+                    "text": "A source", "annotations": [{"type": "url_citation", "start_index": 2,
+                        "end_index": 8, "url": "https://example.invalid", "title": "Fixture"}]}]}
+            ]
+        });
+        let native = decode(body.clone()).unwrap().transcript.unwrap();
+        assert!(native.uses_hosted_web_search);
+        assert_eq!(Value::Object(native.body), body);
+        for item in body["input"].as_array().unwrap() {
+            let history_only = decode(with_input(json!([item]))).unwrap();
+            assert!(history_only.transcript.unwrap().uses_hosted_web_search);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_private_hosted_search_fields() {
+        for tools in [
+            json!([{"type": "web_search"}, {"type": "web_search"}]),
+            json!([{"type": "web_search", "external_web_access": "false"}]),
+            json!([{"type": "web_search", "filters": {"allowed_domains": "example.invalid"}}]),
+            json!([{"type": "web_search", "user_location": {"type": "precise"}}]),
+        ] {
+            let mut body = with_input(json!("hello"));
+            body["tools"] = tools;
+            assert!(decode(body).is_err());
+        }
+        for item in [
+            json!({"type": "web_search_call", "encrypted_content": "opaque"}),
+            json!({"type": "web_search_call", "internal_chat_message_metadata_passthrough": null}),
+            json!({"type": "web_search_call", "action": {"type": "open_page", "url": "file:///tmp/file"}}),
+            json!({"type": "web_search_call", "action": {"type": "search", "private": "opaque"}}),
+            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text",
+                "text": "A source", "annotations": [{"type": "url_citation", "title": "Fixture",
+                "url": "https://user:password@example.invalid", "start_index": 2, "end_index": 8}]}]}),
+        ] {
+            assert!(decode(with_input(json!([item]))).is_err());
+        }
     }
 
     #[test]

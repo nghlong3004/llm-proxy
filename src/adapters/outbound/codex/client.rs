@@ -294,16 +294,19 @@ impl Codex {
             Legacy(Translator),
             Native(NativeTranslator),
         }
-        let mut translator = if let Some(options) = native {
-            Translation::Native(NativeTranslator::new(
-                request.model.clone(),
-                actual_model,
-                account.id,
-                credential.generation,
-                self.signer,
-                estimated,
-                options.encrypted_reasoning,
-            ))
+        let mut translator = if let Some(native) = native {
+            Translation::Native(
+                NativeTranslator::new(
+                    request.model.clone(),
+                    actual_model,
+                    account.id,
+                    credential.generation,
+                    self.signer,
+                    estimated,
+                    native.encrypted_reasoning,
+                )
+                .with_hosted_web_search(options.native_web_search),
+            )
         } else {
             Translation::Legacy(Translator::new(
                 request.model.clone(),

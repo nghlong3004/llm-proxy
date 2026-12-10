@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
@@ -129,9 +130,10 @@ default_tools_approval_mode = "approve"
 '''
         if scenario == "direct_namespace":
             mcp += 'omit_tools_from = ["deferred"]\n'
+    search_mode = {"hosted_cached": "cached", "hosted_live": "live"}.get(scenario, "disabled")
     private_write(codex_home / "config.toml", f'''model = "{MODEL}"
 model_provider = "mock"
-web_search = "disabled"
+web_search = "{search_mode}"
 approval_policy = "never"
 
 {features}
@@ -179,6 +181,35 @@ NAMESPACE_CALL = {"type": "function_call", "id": "fc_echo", "call_id": "call_ech
 CODE_MARKER = "SYNTHETIC_CODE_MODE_MARKER"
 CODE_CALL = {"type": "custom_tool_call", "id": "ctc_code", "call_id": "call_code", "status": "completed",
              "name": "exec", "input": f'text("{CODE_MARKER}");'}
+
+
+WEB_SEARCH_CALL = {"type": "web_search_call", "id": "ws_fixture", "status": "completed",
+                   "action": {"type": "search", "query": "synthetic fixture"}}
+WEB_CITATION = {"type": "url_citation", "url": "https://example.invalid/fixture", "title": "Fixture",
+                "start_index": 0, "end_index": 6}
+
+
+def hosted_search_events(index):
+    if index == 0:
+        # A local read makes the CLI send another request with the hosted search item in history.
+        events = fixture_events(0)
+        for event in events[1:-1]:
+            event["output_index"] += 1
+        events[1:1] = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "web_search_call", "id": WEB_SEARCH_CALL["id"], "status": "in_progress"}},
+            {"type": "response.output_item.done", "output_index": 0, "item": WEB_SEARCH_CALL},
+        ]
+        events[-1]["response"]["output"].insert(0, WEB_SEARCH_CALL)
+        return events
+    item = {"type": "message", "id": "msg_search", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": MARKER, "annotations": [WEB_CITATION]}]}
+    deltas = [
+        {"type": "response.output_text.delta", "content_index": 0, "delta": MARKER},
+        {"type": "response.output_text.annotation.added", "content_index": 0, "annotation_index": 0,
+         "annotation": WEB_CITATION},
+    ]
+    return response_events("hosted_search", item, {"content": []}, deltas, [])
 
 
 def namespace_events(index, search):
@@ -291,6 +322,17 @@ def run(binary, codex, timeout, code_mode):
                     output = [item for item in body["input"] if item["type"] == "function_call_output"]
                     require(len(output) == 1 and output[0].get("output") == COMPACTABLE, "native_tool_output_compacted")
                     events = fixture_events(3)
+                elif scenario in ("hosted_cached", "hosted_live"):
+                    search = [tool for tool in body["tools"] if tool["type"] == "web_search"]
+                    require(search == [{"type": "web_search", "external_web_access": scenario == "hosted_live",
+                                        "search_content_types": ["text", "image"]}],
+                            "hosted_search_mode_changed")
+                    require(index < 2, "unexpected_hosted_search_retry")
+                    if index == 1:
+                        history = [item for item in body["input"] if item["type"] == "web_search_call"]
+                        require(history == [WEB_SEARCH_CALL], "hosted_search_history_changed")
+                    sessions.append(session)
+                    events = hosted_search_events(index)
                 elif scenario in ("tool_search", "direct_namespace"):
                     search = scenario == "tool_search"
                     self.check_namespace(body, index, search)
@@ -442,6 +484,7 @@ enabled = true
 
 [models."{MODEL}"]
 responses_lite = false
+native_web_search = true
 ''')
                     with socket.socket() as probe:
                         probe.bind(("127.0.0.1", 0))
@@ -473,8 +516,11 @@ responses_lite = false
                     "direct_namespace": "Use the synthetic echo tool to read its marker.",
                     "tool_search": "Find and use the synthetic echo tool to read its marker.",
                     "code_mode": "Return the marker from the harmless Code Mode example.",
+                    "hosted_cached": "Search for the synthetic fixture.",
+                    "hosted_live": "Search for the synthetic fixture.",
                 }
-                workflows = {"tools": 4, "tools_agent_disabled": 4, "direct_namespace": 2, "tool_search": 3}
+                workflows = {"tools": 4, "tools_agent_disabled": 4, "direct_namespace": 2, "tool_search": 3,
+                             "hosted_cached": 2, "hosted_live": 2}
                 if code_mode:
                     workflows["code_mode"] = 2
                 for scenario in (*workflows, "http_error", "dropped_stream"):
@@ -506,11 +552,30 @@ responses_lite = false
                             require(len(actual) == 1 and actual[0].get("status") == "completed"
                                     and actual[0].get("server") == "fixture" and actual[0].get("tool") == "echo",
                                     "codex_did_not_complete_namespaced_mcp_call")
+                        elif scenario in ("hosted_cached", "hosted_live"):
+                            search = [item for item in completed if item.get("type") == "web_search"]
+                            require(len(search) == 1 and search[0].get("action") == WEB_SEARCH_CALL["action"],
+                                    "codex_did_not_complete_hosted_search")
                         require(observed["attempts"] == workflows[scenario], scenario + "_request_count_mismatch")
                         require(len(set(sessions)) == 1, scenario + "_session_not_stable")
                     else:
                         require(client.returncode != 0 and observed["attempts"] == 1, scenario + "_was_not_terminal")
                 if binary is not None:
+                    observed.update(scenario="hosted_search_disabled", attempts=0)
+                    request = Request(base + "/v1/responses", data=json.dumps({
+                        "model": "gpt-5.4", "input": "Synthetic disabled-route test.",
+                        "tools": [{"type": "web_search", "external_web_access": False}],
+                    }).encode(), headers={"content-type": "application/json"})
+                    try:
+                        with HTTP.open(request, timeout=timeout):
+                            require(False, "disabled_search_route_accepted")
+                    except HTTPError as error:
+                        with error:
+                            code = json.loads(error.read(MAX_BODY))["error"]["code"]
+                        require(error.code == 400 and code == "unsupported_model_capability",
+                                "wrong_disabled_search_route_error")
+                    require(not failures and observed["attempts"] == 0, "disabled_search_dispatched")
+                    attempts["hosted_search_disabled"] = observed["attempts"]
                     observed.update(scenario="raw_compaction_probe", attempts=0)
                     # This tool history is data only; neither the smoke nor the proxy runs Cargo.
                     request = Request(base + "/v1/responses", data=json.dumps({

@@ -157,6 +157,14 @@ Namespace, assistant phase, client search items, structured text results and
 known control events do not commit a generation. Both HTTP delivery modes use
 the same terminal/lifecycle information.
 
+Hosted `web_search` is a target-model opt-in on the native non-Lite lane.
+The route is checked before dispatch. The proxy forwards client search controls
+unchanged and validates public search items and citations; the upstream alone
+performs searches and page retrieval. Opaque search payloads do not cross the
+boundary. The pinned declaration and history are documented by
+`tools/src/tool_spec.rs`, `protocol/src/models.rs`, and the pinned
+`core/tests/suite/{web_search,items}.rs` fixtures.
+
 Upstream headers are built from the selected proxy credential. No incoming
 Authorization, Cookie, Host, connection/framing, capability or turn-metadata
 headers are relayed. Native thread/session headers derive from the validated

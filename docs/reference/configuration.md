@@ -80,6 +80,7 @@ only a name suffix; it does not grant a larger context window.
 | `[models."MODEL_ID"]` | Map from model ID to policy; empty | Adding a table registers an additional model, even if the table has no options. Policy lookup uses the exact target ID or, if no exact policy exists, its base ID with `-fast` / `-ultrafast` removed. Exact and base tables are not merged. |
 | `models."MODEL_ID".provider` | String; unset | Inherits `default_provider` unless a route overrides it. Use `"codex"` if set. |
 | `models."MODEL_ID".responses_lite` | Boolean; unset | Auto-selects Lite for canonical IDs starting with `gpt-5.6-` or `gpt-6`, and full otherwise. Set `false` for the full lane. Native `/v1/responses` needs a non-Lite route and rejects Lite routes. For Anthropic Messages, Lite disables parallel tool calls; full still honors client restrictions. Hosted web search on Messages uses the full search lane. |
+| `models."MODEL_ID".native_web_search` | Boolean; `false` | Permits native Responses `web_search` on this non-Lite target. Forward the client's search options unchanged to Codex; the proxy does not search or fetch URLs. This flag does not grant upstream entitlement and does not affect Anthropic Messages. |
 | `models."MODEL_ID".search_model` | String; unset | Model used for hosted search through Anthropic Messages. When omitted, replaces `-luna` with `-sol` in the canonical ID, or keeps the ID when there is no match. Not a native Responses option. |
 
 `-fast` and `-ultrafast` are model-ID suffixes that request `priority` and

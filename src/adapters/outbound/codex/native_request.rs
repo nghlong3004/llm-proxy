@@ -22,6 +22,12 @@ pub(super) fn validate(
                 .with_code("unsupported_model_capability"),
         );
     }
+    if native.uses_hosted_web_search && !options.native_web_search {
+        return Err(
+            ProxyError::invalid("Hosted web search is disabled for this model route")
+                .with_code("unsupported_model_capability"),
+        );
+    }
     if request.max_output_tokens.is_some() {
         return Err(
             ProxyError::invalid("The Codex backend does not support max_output_tokens")
@@ -218,6 +224,48 @@ mod tests {
         assert_eq!(body["service_tier"], "priority");
         assert_eq!(body["model"], "gpt-5.5");
         assert_eq!(body["input"][0]["content"][0]["text"], "prompt");
+    }
+
+    #[test]
+    fn hosted_search_requires_opt_in_on_the_resolved_target() {
+        let config: Config = toml::from_str(
+            r#"
+            [aliases]
+            "gpt-5.5" = "fixture-target"
+            [model_mappings.codex_cli]
+            "gpt-5.5" = { codex = "fixture-target" }
+            [models.fixture-target]
+            responses_lite = false
+            native_web_search = true
+            "#,
+        )
+        .unwrap();
+        let startup = config.resolve_route("gpt-5.5", None).unwrap();
+        let selected = config.resolve_selected_route("gpt-5.5", "codex").unwrap();
+        let disabled = Config::default().resolve_route("gpt-5.5", None).unwrap();
+        let signer = ReasoningSigner::new([0; 32]);
+        for access in [false, true] {
+            let tools = json!([{"type":"web_search", "external_web_access": access}]);
+            let request = request(json!({"model":"gpt-5.5", "input":"prompt", "tools":tools}));
+            assert_eq!(
+                validate(&request, &disabled).unwrap_err().code,
+                "unsupported_model_capability"
+            );
+            for route in [&startup, &selected] {
+                validate(&request, route).unwrap();
+                let body = prepare(&request, route, "a", "g", &signer, None).unwrap();
+                assert_eq!(body["model"], "fixture-target");
+                assert_eq!(body["tools"], tools);
+            }
+        }
+        let history = request(json!({"model":"gpt-5.5", "input":[
+            {"type":"web_search_call", "id":"ws_fixture", "action":{"type":"search","query":"test"}}
+        ]}));
+        assert_eq!(
+            validate(&history, &disabled).unwrap_err().code,
+            "unsupported_model_capability"
+        );
+        validate(&history, &selected).unwrap();
     }
 
     #[test]

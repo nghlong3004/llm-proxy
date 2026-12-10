@@ -11,9 +11,12 @@
   tool-search history, raw custom input and structured text results. The stream
   tracker validates item/event life cycles and retains assistant phase and
   `end_turn`; it rejects unknown semantic events rather than silently losing them.
-  The client still executes all tools. [Fields and client profile](inbounds/codex-cli.md)
-- Baseline `5662e51`; changes since `f7c8214` were documentation-only before this
-  work. References: official Codex `rust-v0.175.0` at
+  The client executes local tools. [Fields and client profile](inbounds/codex-cli.md)
+- Native hosted search is off by default and opt-in on the resolved non-Lite
+  model. The proxy forwards cached/live controls, bounded public search history,
+  and citations; only Codex upstream fetches URLs. Model targets come from
+  configuration; the routing test uses a synthetic target.
+- Baseline `ae3f28b`. References: official Codex `rust-v0.175.0` at
   `e238de1bcd1053af0d24da373a37391f5dd4df63` and cliproxy-rs at
   `5c64274a6fb47544316c5e43bd4a70ff49296e06`.
   [Source paths and decisions](architecture.md#responses-implementation-provenance)
@@ -22,9 +25,9 @@
 
 | Check | Result |
 | --- | --- |
-| Pinned Codex CLI `0.175.0` with bundled catalog | PASS against loopback wire stub and checkout debug proxy: tools/raw patch (four requests each with default and disabled multi-agent), direct namespaced MCP (two), client tool search/deferred tools (three), opt-in Code Mode (two), classified HTTP error and dropped SSE. The proxy mock also verified reasoning replay and native tool-result preservation. |
-| Rust gates and final release smoke | PASS: Rust 1.100.0, formatting, strict all-target Clippy, 378 tests including ignored loopback contracts, locked offline release build, and the full stock/opt-in Codex CLI smoke through the release proxy. A separate run without a client key also passed against a synthetic backend. |
-| Docs and script static checks | PASS: JSON/TOML snippets, local Markdown links/anchors, Python syntax and whitespace. |
+| Pinned Codex CLI `0.175.0` | PASS against a loopback wire stub and the release proxy with synthetic upstream. Cached and live declarations and public search replay passed (two requests each); disabled route returned a capability error with zero upstream requests. Existing tool, Code Mode, error, dropped SSE, reasoning replay and compaction-bypass cases passed. |
+| Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 385 locked/offline tests including ignored loopback contracts, and locked/offline release build. The tracker and citation tests cover buffered/SSE parity and rejection of opaque output. |
+| Docs and script static checks | PASS: Python syntax, TOML snippets, and default/opt-in example configuration. |
 | Authorized live check of the existing deployment | Legacy `/v1/messages` returned `200` and `OK`; `/v1/responses` returned `404` from the older running binary before reaching Codex. No restart or credential inspection. Live native compatibility of this build remains unverified. |
 
 ## Next
@@ -33,6 +36,6 @@
   Ordinary pinned tool workflows did not need context compaction. The pinned
   manual path sends `compaction_trigger` on `/v1/responses`, not `/responses/compact`;
   defer forwarding until upstream support and opaque-state ownership are verified.
-- Hosted search, media, native agent messages, WebSocket, stored continuation and
-  Chat Completions are out of scope. Existing Claude Code and Codex CLI guides
-  distinguish client settings from [gateway configuration](reference/configuration.md).
+- Media, native agent messages, WebSocket, stored continuation and Chat
+  Completions remain out of scope. The inbound guides distinguish client
+  settings from [gateway configuration](reference/configuration.md).

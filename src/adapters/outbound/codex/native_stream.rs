@@ -1,5 +1,6 @@
 //! Translate Codex Responses events without flattening native output items.
 use super::reasoning::ReasoningSigner;
+use crate::adapters::responses_search::{valid_action, valid_citation};
 use crate::domain::{
     error::{FailureKind, ProxyError},
     *,
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_INDEX: usize = 4096;
 const MAX_TOOL_INPUT: usize = 1024 * 1024;
+const MAX_CITATIONS_PER_PART: usize = 128;
 
 #[derive(Default)]
 struct Budget {
@@ -51,8 +53,13 @@ enum Source {
 }
 
 impl Source {
-    fn phase(self, item: &Value) -> Result<Phase, ProxyError> {
+    fn phase(self, item: &Value, shape: Shape<'_>) -> Result<Phase, ProxyError> {
         let status = optional_string(item, "status")?;
+        let status = if matches!(shape, Shape::HostedSearch) && status == Some("searching") {
+            Some("in_progress")
+        } else {
+            status
+        };
         match (self, status) {
             (Self::Added, None | Some("in_progress" | "completed" | "incomplete")) => {
                 Ok(Phase::Open)
@@ -74,6 +81,7 @@ enum Patch<'a> {
     Delta(&'a str),
     Snapshot(&'a str),
     Done(&'a str),
+    Metadata,
 }
 
 impl<'a> Patch<'a> {
@@ -89,6 +97,8 @@ impl<'a> Patch<'a> {
 struct Part {
     kind: ItemDeltaKind,
     text: String,
+    citations: Vec<UrlCitation>,
+    emitted_citations: usize,
     announced: bool,
     done: bool,
 }
@@ -98,6 +108,8 @@ impl Part {
         Self {
             kind,
             text: String::new(),
+            citations: Vec::new(),
+            emitted_citations: 0,
             announced: false,
             done: false,
         }
@@ -105,6 +117,7 @@ impl Part {
 
     fn apply<'a>(&mut self, patch: Patch<'a>, budget: &mut Budget) -> Result<&'a str, ProxyError> {
         let suffix = match patch {
+            Patch::Metadata => return Ok(""),
             Patch::Delta(delta) if !self.done => delta,
             Patch::Delta(_) | Patch::Added(_) if self.done => {
                 return Err(ProxyError::protocol(
@@ -140,6 +153,12 @@ struct Fragment<'a> {
     part: usize,
     kind: ItemDeltaKind,
     patch: Patch<'a>,
+    citations: Option<Citations<'a>>,
+}
+
+enum Citations<'a> {
+    Snapshot(&'a [Value]),
+    Added { index: usize, value: &'a Value },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +210,17 @@ enum Body {
         call_id: String,
         arguments: Option<Value>,
     },
+    HostedSearch {
+        action: Option<Value>,
+        progress: WebSearchProgress,
+    },
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WebSearchProgress {
+    InProgress,
+    Searching,
+    Completed,
 }
 
 struct Item {
@@ -221,10 +251,11 @@ enum Shape<'a> {
     Search {
         call_id: &'a str,
     },
+    HostedSearch,
 }
 
 impl<'a> Shape<'a> {
-    fn parse(item: &'a Value) -> Result<Self, ProxyError> {
+    fn parse(item: &'a Value, allow_hosted_web_search: bool) -> Result<Self, ProxyError> {
         let kind = string(item, "type")?;
         if (kind != "reasoning" && present(item, "encrypted_content"))
             || present(item, "encrypted_function_args")
@@ -281,6 +312,10 @@ impl<'a> Shape<'a> {
                     name: tool_identifier(item, "name", false)?,
                     namespace,
                 }
+            }
+            "web_search_call" if allow_hosted_web_search => {
+                identifier(item, "id")?;
+                Self::HostedSearch
             }
             "tool_search_call" => {
                 if string(item, "execution")? != "client" {
@@ -347,6 +382,10 @@ impl Item {
                     output: None,
                 }
             }
+            Shape::HostedSearch => Body::HostedSearch {
+                action: None,
+                progress: WebSearchProgress::InProgress,
+            },
             Shape::Search { call_id } => {
                 budget.bytes(call_id.len())?;
                 Body::Search {
@@ -366,7 +405,8 @@ impl Item {
     fn check_identity(&self, id: Option<&str>, shape: Shape<'_>) -> Result<(), ProxyError> {
         let same = match (&self.body, shape) {
             (Body::Message { .. }, Shape::Message { .. })
-            | (Body::Reasoning { .. }, Shape::Reasoning) => true,
+            | (Body::Reasoning { .. }, Shape::Reasoning)
+            | (Body::HostedSearch { .. }, Shape::HostedSearch) => true,
             (
                 Body::Call {
                     kind,
@@ -488,6 +528,10 @@ impl Item {
                 namespace: namespace.clone(),
                 output: output.clone()?,
             },
+            Body::HostedSearch { action, .. } => TranscriptItem::HostedWebSearch {
+                id: id?,
+                action: action.clone(),
+            },
             Body::Search { call_id, arguments } => TranscriptItem::Extension {
                 id,
                 payload: json!({
@@ -499,7 +543,10 @@ impl Item {
     }
 
     fn deferred(&self) -> bool {
-        matches!(self.body, Body::Result { .. } | Body::Search { .. })
+        matches!(
+            self.body,
+            Body::Result { .. } | Body::Search { .. } | Body::HostedSearch { .. }
+        )
     }
 
     fn take_start(&mut self, index: usize) -> Option<GenerationEvent> {
@@ -521,7 +568,7 @@ impl Item {
         budget: &mut Budget,
         out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
-        let Fragment { part, kind, patch } = fragment;
+        let Fragment { part, kind, .. } = fragment;
         let state = match &mut self.body {
             Body::Message { parts, .. }
                 if matches!(kind, ItemDeltaKind::Text | ItemDeltaKind::Refusal) =>
@@ -538,7 +585,7 @@ impl Item {
                 ));
             }
         };
-        emit_part(index, part, kind, state, patch, budget, out)
+        emit_part(index, state, fragment, budget, out)
     }
 }
 
@@ -559,13 +606,17 @@ fn part_state<'a>(
 
 fn emit_part(
     index: usize,
-    part: usize,
-    kind: ItemDeltaKind,
     state: &mut Part,
-    patch: Patch<'_>,
+    fragment: Fragment<'_>,
     budget: &mut Budget,
     out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
+    let Fragment {
+        part,
+        kind,
+        patch,
+        citations,
+    } = fragment;
     if state.kind != kind {
         return Err(ProxyError::protocol("Native response part type changed"));
     }
@@ -580,7 +631,77 @@ fn emit_part(
             text: suffix.into(),
         });
     }
+    if let Some(citations) = citations {
+        let invalid = || ProxyError::protocol("Invalid native URL citation sequence");
+        let (earlier, appended) = match citations {
+            Citations::Snapshot(all) => all
+                .split_at_checked(state.citations.len())
+                .ok_or_else(invalid)?,
+            Citations::Added {
+                index: annotation_index,
+                value,
+            } if annotation_index == state.citations.len() => {
+                (&[][..], std::slice::from_ref(value))
+            }
+            Citations::Added { .. } => return Err(invalid()),
+        };
+        if state.citations.len() + appended.len() > MAX_CITATIONS_PER_PART {
+            return Err(invalid());
+        }
+        for (value, previous) in earlier.iter().zip(&state.citations) {
+            if parse_citation(value)? != *previous {
+                return Err(ProxyError::protocol("Native URL citation changed"));
+            }
+        }
+        budget.parts(appended.len())?;
+        for value in appended {
+            let citation = parse_citation(value)?;
+            budget.bytes(citation.retained_bytes())?;
+            state.citations.push(citation);
+        }
+    }
+    // An annotation can refer to text that arrives in a later delta. Do not emit it yet.
+    for citation in &state.citations[state.emitted_citations..] {
+        if citation.end_index > state.text.len() {
+            if state.done {
+                return Err(ProxyError::protocol(
+                    "Native URL citation exceeds its text part",
+                ));
+            }
+            break;
+        }
+        state.emitted_citations += 1;
+        out.push(GenerationEvent::ItemCitation {
+            index,
+            part,
+            citation: citation.clone(),
+        });
+    }
     Ok(())
+}
+
+fn parse_citation(value: &Value) -> Result<UrlCitation, ProxyError> {
+    let invalid = || ProxyError::protocol("Invalid native URL citation");
+    if !valid_citation(value) {
+        return Err(invalid());
+    }
+    let offset = |field| {
+        value[field]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)
+    };
+    let start_index = offset("start_index")?;
+    let end_index = offset("end_index")?;
+    if end_index > MAX_GENERATED_BYTES {
+        return Err(invalid());
+    }
+    Ok(UrlCitation {
+        url: string(value, "url")?.into(),
+        title: string(value, "title")?.into(),
+        start_index,
+        end_index,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -603,6 +724,7 @@ pub(super) struct NativeTranslator {
     signer: ReasoningSigner,
     estimated_input: u64,
     include_encrypted: bool,
+    allow_hosted_web_search: bool,
     id: Option<String>,
     started: bool,
     finished: bool,
@@ -630,6 +752,7 @@ impl NativeTranslator {
             signer,
             estimated_input,
             include_encrypted,
+            allow_hosted_web_search: false,
             id: None,
             started: false,
             finished: false,
@@ -638,6 +761,11 @@ impl NativeTranslator {
             ids: HashSet::new(),
             calls: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_hosted_web_search(mut self, allowed: bool) -> Self {
+        self.allow_hosted_web_search = allowed;
+        self
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -719,8 +847,8 @@ impl NativeTranslator {
         out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         let id = optional_id(wire, "id")?;
-        let shape = Shape::parse(wire)?;
-        let mut phase = source.phase(wire)?;
+        let shape = Shape::parse(wire, self.allow_hosted_web_search)?;
+        let mut phase = source.phase(wire, shape)?;
         let mut item = if let Some(item) = self.items.remove(&index) {
             if source == Source::Added {
                 return Err(ProxyError::protocol("Duplicate native response item start"));
@@ -757,6 +885,10 @@ impl NativeTranslator {
         }
         self.apply_item(index, &mut item, wire, source, phase, out)?;
         item.phase = phase;
+        if matches!(shape, Shape::HostedSearch) {
+            // A validated hosted search start is semantic output, even before an action arrives.
+            self.begin_item(index, &mut item, out);
+        }
         if phase == Phase::Done && old_phase != Phase::Done {
             self.begin_item(index, &mut item, out);
             if let Body::Reasoning {
@@ -792,8 +924,13 @@ impl NativeTranslator {
                 index,
                 parts,
                 wire,
-                (source, item.phase, phase),
-                "content",
+                PartSnapshot {
+                    source,
+                    old_phase: item.phase,
+                    phase,
+                    field: "content",
+                    allow_citations: self.allow_hosted_web_search,
+                },
                 budget,
                 out,
             )?,
@@ -802,8 +939,13 @@ impl NativeTranslator {
                     index,
                     summary,
                     wire,
-                    (source, item.phase, phase),
-                    "summary",
+                    PartSnapshot {
+                        source,
+                        old_phase: item.phase,
+                        phase,
+                        field: "summary",
+                        allow_citations: false,
+                    },
                     budget,
                     out,
                 )?;
@@ -839,10 +981,13 @@ impl NativeTranslator {
                 if let Some(full) = full {
                     emit_part(
                         index,
-                        0,
-                        kind.delta(),
                         input,
-                        Patch::snapshot(full, source, phase),
+                        Fragment {
+                            part: 0,
+                            kind: kind.delta(),
+                            patch: Patch::snapshot(full, source, phase),
+                            citations: None,
+                        },
                         budget,
                         out,
                     )?;
@@ -863,6 +1008,25 @@ impl NativeTranslator {
             }
             Body::Search { arguments, .. } => {
                 update_search(arguments, wire, item.phase, phase, budget)?;
+            }
+            Body::HostedSearch { action, .. } => {
+                if let Some(next) = wire.get("action").filter(|value| !value.is_null())
+                    && action.as_ref() != Some(next)
+                {
+                    if action.is_some() || item.phase == Phase::Done || !valid_action(next) {
+                        return Err(ProxyError::protocol(
+                            "Invalid or changed hosted web search action",
+                        ));
+                    }
+                    budget.bytes(json_retained_bytes(next)?)?;
+                    *action = Some(next.clone());
+                    if item.started {
+                        out.push(GenerationEvent::HostedWebSearchAction {
+                            index,
+                            action: next.clone(),
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -903,6 +1067,31 @@ impl NativeTranslator {
             return Err(ProxyError::protocol("Native delta call namespace changed"));
         }
         item.part_update(index, fragment, &mut self.budget, out)
+    }
+
+    fn web_search_progress(
+        &mut self,
+        event: &Value,
+        next: WebSearchProgress,
+    ) -> Result<(), ProxyError> {
+        let index = event_index(event, "output_index")?;
+        let id = identifier(event, "item_id")?;
+        let Some(Item {
+            id: actual,
+            phase: Phase::Open,
+            body: Body::HostedSearch { progress, .. },
+            ..
+        }) = self.items.get_mut(&index)
+        else {
+            return Err(ProxyError::protocol(
+                "Progress has no open hosted web search",
+            ));
+        };
+        if actual.as_deref() != Some(id) || next < *progress {
+            return Err(ProxyError::protocol("Invalid hosted web search progress"));
+        }
+        *progress = next;
+        Ok(())
     }
 
     fn terminal(
@@ -1030,6 +1219,15 @@ impl NativeTranslator {
             | "response.metadata"
             | "codex.response.metadata"
             | "responsesapi.websocket_timing" => out.push(GenerationEvent::Ping),
+            "response.web_search_call.in_progress" => {
+                self.web_search_progress(event, WebSearchProgress::InProgress)?;
+            }
+            "response.web_search_call.searching" => {
+                self.web_search_progress(event, WebSearchProgress::Searching)?;
+            }
+            "response.web_search_call.completed" => {
+                self.web_search_progress(event, WebSearchProgress::Completed)?;
+            }
             "response.output_item.added" | "response.output_item.done" => {
                 let source = if ty == "response.output_item.added" {
                     Source::Added
@@ -1065,7 +1263,7 @@ impl NativeTranslator {
                 ));
             }
             _ => {
-                let fragment = event_fragment(ty, event)?
+                let fragment = event_fragment(ty, event, self.allow_hosted_web_search)?
                     .ok_or_else(|| ProxyError::protocol("Unsupported native response event"))?;
                 self.update(event, fragment, &mut out)?;
             }
@@ -1200,15 +1398,29 @@ fn update_search(
     Ok(())
 }
 
+struct PartSnapshot {
+    source: Source,
+    old_phase: Phase,
+    phase: Phase,
+    field: &'static str,
+    allow_citations: bool,
+}
+
 fn apply_parts(
     index: usize,
     parts: &mut Vec<Part>,
     wire: &Value,
-    (source, old_phase, phase): (Source, Phase, Phase),
-    field: &str,
+    snapshot: PartSnapshot,
     budget: &mut Budget,
     out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
+    let PartSnapshot {
+        source,
+        old_phase,
+        phase,
+        field,
+        allow_citations,
+    } = snapshot;
     let full = optional_array(wire, field)?;
     if phase == Phase::Done && full.is_none() {
         return Err(ProxyError::protocol(
@@ -1224,15 +1436,30 @@ fn apply_parts(
     {
         return Err(ProxyError::protocol("Invalid native response part count"));
     }
-    for (part_index, part) in full.iter().enumerate() {
-        let (kind, text) = parse_part(field == "summary", part)?;
+    for (part_index, wire) in full.iter().enumerate() {
+        let (kind, text) = parse_part(field == "summary", wire)?;
         let part = part_state(parts, part_index, kind, budget)?;
+        let citations = if kind == ItemDeltaKind::Text {
+            text_citations(wire, allow_citations)?
+        } else {
+            None
+        };
+        if old_phase == Phase::Done
+            && matches!(&citations, Some(Citations::Snapshot(values)) if values.len() != part.citations.len())
+        {
+            return Err(ProxyError::protocol(
+                "Native citations changed after item completion",
+            ));
+        }
         emit_part(
             index,
-            part_index,
-            kind,
             part,
-            Patch::snapshot(text, source, phase),
+            Fragment {
+                part: part_index,
+                kind,
+                patch: Patch::snapshot(text, source, phase),
+                citations,
+            },
             budget,
             out,
         )?;
@@ -1240,23 +1467,24 @@ fn apply_parts(
     Ok(())
 }
 
-fn reject_text_metadata(value: &Value) -> Result<(), ProxyError> {
-    for field in ["annotations", "logprobs"] {
-        if optional_array(value, field)?.is_some_and(|values| !values.is_empty()) {
-            return Err(ProxyError::protocol(
-                "Unsupported native output text metadata",
-            ));
-        }
+fn text_citations(
+    value: &Value,
+    allow_citations: bool,
+) -> Result<Option<Citations<'_>>, ProxyError> {
+    let annotations = optional_array(value, "annotations")?;
+    if optional_array(value, "logprobs")?.is_some_and(|values| !values.is_empty())
+        || (!allow_citations && annotations.is_some_and(|values| !values.is_empty()))
+    {
+        return Err(ProxyError::protocol(
+            "Unsupported native output text metadata",
+        ));
     }
-    Ok(())
+    Ok(annotations.map(Citations::Snapshot))
 }
 
 fn parse_part(summary: bool, part: &Value) -> Result<(ItemDeltaKind, &str), ProxyError> {
     match (summary, string(part, "type")?) {
-        (false, "output_text") => {
-            reject_text_metadata(part)?;
-            Ok((ItemDeltaKind::Text, string(part, "text")?))
-        }
+        (false, "output_text") => Ok((ItemDeltaKind::Text, string(part, "text")?)),
         (false, "refusal") => Ok((ItemDeltaKind::Refusal, string(part, "refusal")?)),
         (true, "summary_text") => Ok((ItemDeltaKind::Summary, string(part, "text")?)),
         _ => Err(ProxyError::protocol(
@@ -1265,8 +1493,23 @@ fn parse_part(summary: bool, part: &Value) -> Result<(ItemDeltaKind, &str), Prox
     }
 }
 
-fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>, ProxyError> {
-    let (kind, part, patch) = match ty {
+fn event_fragment<'a>(
+    ty: &str,
+    event: &'a Value,
+    allow_citations: bool,
+) -> Result<Option<Fragment<'a>>, ProxyError> {
+    if allow_citations && ty == "response.output_text.annotation.added" {
+        return Ok(Some(Fragment {
+            kind: ItemDeltaKind::Text,
+            part: event_index(event, "content_index")?,
+            patch: Patch::Metadata,
+            citations: Some(Citations::Added {
+                index: event_index(event, "annotation_index")?,
+                value: event.get("annotation").unwrap_or(&Value::Null),
+            }),
+        }));
+    }
+    let (kind, part, patch, metadata) = match ty {
         "response.content_part.added"
         | "response.content_part.done"
         | "response.reasoning_summary_part.added"
@@ -1277,23 +1520,21 @@ fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>
             } else {
                 "content_index"
             };
-            let (kind, text) = parse_part(summary, event.get("part").unwrap_or(&Value::Null))?;
+            let wire = event.get("part").unwrap_or(&Value::Null);
+            let (kind, text) = parse_part(summary, wire)?;
             let patch = if ty.ends_with(".added") {
                 Patch::Added(text)
             } else {
                 Patch::Done(text)
             };
-            (kind, event_index(event, index)?, patch)
+            (kind, event_index(event, index)?, patch, wire)
         }
         _ => {
             let Some((base, ending)) = ty.rsplit_once('.') else {
                 return Ok(None);
             };
             let (kind, index, field) = match base {
-                "response.output_text" => {
-                    reject_text_metadata(event)?;
-                    (ItemDeltaKind::Text, Some("content_index"), "text")
-                }
+                "response.output_text" => (ItemDeltaKind::Text, Some("content_index"), "text"),
                 "response.refusal" => (ItemDeltaKind::Refusal, Some("content_index"), "refusal"),
                 "response.reasoning_summary_text" => {
                     (ItemDeltaKind::Summary, Some("summary_index"), "text")
@@ -1311,10 +1552,21 @@ fn event_fragment<'a>(ty: &str, event: &'a Value) -> Result<Option<Fragment<'a>>
                 kind,
                 index.map_or(Ok(0), |index| event_index(event, index))?,
                 patch,
+                event,
             )
         }
     };
-    Ok(Some(Fragment { part, kind, patch }))
+    let citations = if kind == ItemDeltaKind::Text {
+        text_citations(metadata, allow_citations)?
+    } else {
+        None
+    };
+    Ok(Some(Fragment {
+        part,
+        kind,
+        patch,
+        citations,
+    }))
 }
 
 fn event_index(event: &Value, field: &str) -> Result<usize, ProxyError> {
@@ -1678,6 +1930,132 @@ mod tests {
                 "type":"response.output_item.done","output_index":0,
                 "item":{"type":"function_call","name":"lookup","call_id":"call_0",
                     "arguments":"{}","encrypted_function_args":["opaque"]}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hosted_web_search_commits_on_start_and_ends_without_a_client_tool_turn() {
+        for action in [
+            json!({"type":"search", "query":"example", "queries":["sample"]}),
+            json!({"type":"open_page", "url":"https://example.invalid"}),
+            json!({"type":"find_in_page", "url":"https://example.invalid", "pattern":"sample"}),
+        ] {
+            let mut t = translator(false).with_hosted_web_search(true);
+            let started = t
+                .accept(&json!({
+                    "type":"response.output_item.added", "output_index":0,
+                    "item":{"type":"web_search_call", "id":"ws_fixture", "status":"in_progress"},
+                }))
+                .unwrap();
+            assert!(matches!(started.as_slice(), [
+                GenerationEvent::Start { .. },
+                GenerationEvent::BlockStart { index: 0, block: Content::Item(item) },
+            ] if matches!(item.as_ref(), TranscriptItem::HostedWebSearch { id, action: None } if id == "ws_fixture")));
+            for kind in [
+                "response.web_search_call.searching",
+                "response.web_search_call.completed",
+            ] {
+                assert!(
+                    t.accept(&json!({
+                        "type":kind, "output_index":0, "item_id":"ws_fixture",
+                    }))
+                    .unwrap()
+                    .is_empty()
+                );
+            }
+            let item = json!({
+                "type":"web_search_call", "id":"ws_fixture", "status":"completed", "action":action,
+            });
+            let done = t
+                .accept(&json!({
+                    "type":"response.output_item.done", "output_index":0, "item":item,
+                }))
+                .unwrap();
+            assert!(matches!(done.as_slice(), [
+                GenerationEvent::HostedWebSearchAction { index: 0, action: received },
+                GenerationEvent::BlockEnd { index: 0 },
+            ] if received == &action));
+            let finish = t
+                .accept(&json!({"type":"response.completed", "response":{"output":[item]}}))
+                .unwrap();
+            assert!(matches!(
+                finish.as_slice(),
+                [GenerationEvent::Finish {
+                    reason: StopReason::EndTurn,
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn hosted_web_search_rejects_unconsented_or_opaque_output_before_start() {
+        let item = json!({"type":"web_search_call", "id":"ws_fixture", "status":"completed"});
+        let event =
+            |item| json!({"type":"response.output_item.done", "output_index":0, "item":item});
+        assert!(translator(false).accept(&event(item.clone())).is_err());
+        for (field, value) in [
+            ("encrypted_content", json!("opaque")),
+            ("action", json!({"type":"other"})),
+            (
+                "action",
+                json!({"type":"search", "authorization":"private"}),
+            ),
+            (
+                "action",
+                json!({"type":"open_page", "url":"https://user:pass@example.invalid"}),
+            ),
+        ] {
+            let mut invalid = item.clone();
+            invalid[field] = value;
+            let mut t = translator(false).with_hosted_web_search(true);
+            assert!(t.accept(&event(invalid)).is_err());
+            assert!(!t.started);
+        }
+    }
+
+    #[test]
+    fn url_citation_waits_for_its_text_and_cannot_change_at_item_completion() {
+        let mut t = translator(false).with_hosted_web_search(true);
+        t.accept(&json!({
+            "type":"response.output_item.added", "output_index":0,
+            "item":{"type":"message", "id":"msg", "content":[]},
+        }))
+        .unwrap();
+        let citation = json!({
+            "type":"url_citation", "url":"https://example.invalid", "title":"Source",
+            "start_index":0, "end_index":6,
+        });
+        let added = t
+            .accept(&json!({
+                "type":"response.output_text.annotation.added", "output_index":0,
+                "item_id":"msg", "content_index":0, "annotation_index":0, "annotation":citation,
+            }))
+            .unwrap();
+        assert!(
+            added
+                .iter()
+                .all(|event| !matches!(event, GenerationEvent::ItemCitation { .. }))
+        );
+        let delta = t
+            .accept(&json!({
+                "type":"response.output_text.delta", "output_index":0,
+                "item_id":"msg", "content_index":0, "delta":"Source",
+            }))
+            .unwrap();
+        assert!(
+            matches!(delta.as_slice(), [GenerationEvent::ItemDelta { .. }, GenerationEvent::ItemCitation { citation, .. }] if citation.title == "Source")
+        );
+        let mut changed = citation;
+        changed["title"] = json!("Changed");
+        assert!(
+            t.accept(&json!({
+                "type":"response.output_item.done", "output_index":0,
+                "item":{"type":"message", "id":"msg", "content":[
+                    {"type":"output_text", "text":"Source", "annotations":[changed]},
+                ]},
             }))
             .is_err()
         );

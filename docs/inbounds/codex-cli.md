@@ -60,8 +60,8 @@ stream_max_retries = 0
 
 The bundled `gpt-5.5` catalog keeps native freeform `apply_patch` and advertises
 client-side Tool Search. No custom catalog or multi-agent override is required
-for this profile. `web_search = "disabled"` disables a different, hosted tool
-that this route does not support. The tested profile does not need `env_key`.
+for this profile. The sample keeps the separate hosted search tool disabled until
+an eligible model route is configured. The tested profile does not need `env_key`.
 `/v1/models` lists recognized IDs in OpenAI format; it is **not** the Codex
 capabilities catalog and should not be used as `model_catalog_url`. No discovery
 GET was observed for this profile. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
@@ -70,16 +70,54 @@ Increasing client retries can start new HTTP requests, each with its own proxy b
 
 ## Routing
 
-`gpt-5.5` is a recognized ID and uses the full Codex lane. A proxy alias can
-select another model, but the alias must also be known to the Codex client if
-used for its model selection. At startup the proxy resolves alias, registered
-model or built-in ID using its configured route. The optional `llm-proxy use codex`
-Unix command activates configured exact client-model mappings for new requests;
-then native IDs and compatible fallback routes are considered. It does not reload
-TOML. An in-flight request keeps its resolved model and provider; account
-reselection is limited by the [recovery policy](#recovery-ownership-and-telemetry).
+Keep a model ID in the client's bundled catalog, then map the ID in the proxy's
+`config.toml` if you want a different upstream target. Leave the client on
+`model = "gpt-5.5"` and replace `YOUR_UPSTREAM_MODEL` below with a model your
+account can access:
+
+```toml
+[aliases]
+"gpt-5.5" = "YOUR_UPSTREAM_MODEL"
+
+[model_mappings.codex_cli]
+"gpt-5.5" = { codex = "YOUR_UPSTREAM_MODEL" }
+
+[models."YOUR_UPSTREAM_MODEL"]
+responses_lite = false
+```
+
+`[aliases]` applies in startup routing. The exact mapping applies after
+`llm-proxy use codex` (use the same state directory as the server); it takes
+precedence over the built-in ID. The group name `codex_cli` is organizational,
+not an inbound filter. Neither table changes the client's capabilities catalog.
+The `use` command does not reload TOML. An in-flight request keeps its route;
+account reselection is subject to the [recovery policy](#recovery-ownership-and-telemetry).
 Manual `accounts use` affects new requests and invalidates old session affinity.
-See [routing precedence](../reference/configuration.md#model-routing).
+Keeping `gpt-5.5` as the client label retains the bundled tool profile used by
+the smoke test. See [the example configuration](../../config.example.toml) and
+[routing precedence](../reference/configuration.md#model-routing).
+
+## Hosted web search (optional)
+
+Only opt in if your upstream model and account support the hosted `web_search`
+tool. In the **proxy's** config, enable it on the resolved target. The example
+below assumes `gpt-5.5` is not mapped; otherwise use the target's model table.
+Update an existing table rather than duplicating it:
+
+```toml
+[models."gpt-5.5"]
+responses_lite = false
+native_web_search = true
+```
+
+In the **client's** config, replace `web_search = "disabled"` with
+`web_search = "cached"` or, if you explicitly want live access, `web_search = "live"`.
+The proxy forwards the requested mode and options unchanged. Codex upstream
+performs the search; the proxy never fetches result URLs. This is independent
+of client Tool Search (`tool_search`) and Anthropic Messages WebSearch.
+Search calls and public URL citations are supported; opaque search state and
+requests for extra source lists are not. Upstream availability is not verified
+by this setting; the tests below use a synthetic backend.
 
 ## Verify
 
@@ -127,6 +165,7 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | Code Mode | Opt-in pinned CLI executed a fixed local marker and returned a normal custom tool result; two mock requests. No Code Mode execution surface in the proxy. |
 | Structured schema, phase, `end_turn`, interleaving, and usage | Structural request fixtures and Rust streaming/buffered parity tests. |
 | Failure, bounds, and ownership | Mock pre-commit rejection and dropped SSE with one request each; Rust tests for malformed events, unfinished arguments, size limits, cancellation, credential ownership, recovery, and Anthropic regressions. |
+| Opt-in hosted web search | Pinned CLI through the release proxy and synthetic upstream: cached/live tool options and public search history (two requests per mode). Rust tests verify URL citations in SSE and JSON. An opted-out route rejects search before dispatch. |
 | Native compaction or native agent messages | Not implemented or live-tested. The ordinary mock workflows did not request compaction or native agent messages. |
 
 ## Troubleshooting
@@ -149,7 +188,8 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | Validated extensions | Namespaces containing function/custom definitions; distinct `(namespace, name)` identities; deferred definitions; client `tool_search` declarations, calls and matching outputs; structured text-only tool results; assistant message phase and terminal `end_turn` when provided. Function arguments remain JSON-encoded strings. |
 | Ownership-bound | Only `reasoning.encrypted_content` is supported in `include`. Its signed proxy envelope is verified against the selected account, generation, canonical model and reasoning item ID before the upstream ciphertext is restored. |
 | Advisory | A bounded `client_metadata` object is accepted and stripped. Validated session/thread hints can derive upstream identity fields and fill a missing cache key, but do not authenticate the caller. |
-| Unsupported | Hosted search, additional unrecognized fields/items, private reasoning text, media, sampling, `max_output_tokens`, arbitrary encrypted tool/agent content, compaction items/triggers, `store:true`, and stored continuation. No Responses WebSocket or `/v1/responses/compact` endpoint. |
+| Opt-in hosted tool | `web_search`, public `web_search_call` history/actions and `url_citation` annotations when the non-Lite target permits [hosted web search](#hosted-web-search-optional). |
+| Unsupported | Additional unrecognized fields/items, private reasoning text, media, sampling, `max_output_tokens`, arbitrary encrypted tool/agent content, compaction items/triggers, `store:true`, and stored continuation. No Responses WebSocket or `/v1/responses/compact` endpoint. |
 
 The proxy validates stream item lifecycle, indexes, IDs, deltas and terminal
 snapshots; it sends canonical Responses SSE rather than relaying raw bytes. Known

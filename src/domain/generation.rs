@@ -68,6 +68,10 @@ pub enum TranscriptItem {
         summary: Vec<String>,
         signature: Option<String>,
     },
+    HostedWebSearch {
+        id: String,
+        action: Option<Value>,
+    },
     Extension {
         id: Option<String>,
         payload: Value,
@@ -76,8 +80,25 @@ pub enum TranscriptItem {
 
 #[derive(Clone, Debug)]
 pub enum MessagePart {
-    Text(String),
+    Text {
+        text: String,
+        citations: Vec<UrlCitation>,
+    },
     Refusal(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlCitation {
+    pub url: String,
+    pub title: String,
+    pub start_index: usize,
+    pub end_index: usize,
+}
+
+impl UrlCitation {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.url.capacity() + self.title.capacity()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -161,10 +182,17 @@ impl TranscriptItem {
             Self::Message { id, parts, phase } => parts.iter().fold(
                 optional(id).saturating_add(optional(phase)),
                 |bytes, part| {
-                    let (MessagePart::Text(text) | MessagePart::Refusal(text)) = part;
+                    let payload = match part {
+                        MessagePart::Text { text, citations } => {
+                            citations.iter().fold(text.capacity(), |bytes, citation| {
+                                bytes.saturating_add(citation.retained_bytes())
+                            })
+                        }
+                        MessagePart::Refusal(text) => text.capacity(),
+                    };
                     bytes
                         .saturating_add(std::mem::size_of::<MessagePart>())
-                        .saturating_add(text.capacity())
+                        .saturating_add(payload)
                 },
             ),
             Self::Call {
@@ -205,6 +233,9 @@ impl TranscriptItem {
                         .saturating_add(text.capacity())
                 },
             ),
+            Self::HostedWebSearch { id, action } => id
+                .capacity()
+                .saturating_add(action.as_ref().map_or(Ok(0), json_retained_bytes)?),
             Self::Extension { id, payload } => {
                 optional(id).saturating_add(json_retained_bytes(payload)?)
             }
@@ -223,13 +254,16 @@ impl TranscriptItem {
             (Self::Message { parts, .. }, ItemDeltaKind::Text | ItemDeltaKind::Refusal) => {
                 if part == parts.len() && part < 4096 {
                     parts.push(if kind == ItemDeltaKind::Text {
-                        MessagePart::Text(String::new())
+                        MessagePart::Text {
+                            text: String::new(),
+                            citations: Vec::new(),
+                        }
                     } else {
                         MessagePart::Refusal(String::new())
                     });
                 }
                 match (parts.get_mut(part), kind) {
-                    (Some(MessagePart::Text(value)), ItemDeltaKind::Text)
+                    (Some(MessagePart::Text { text: value, .. }), ItemDeltaKind::Text)
                     | (Some(MessagePart::Refusal(value)), ItemDeltaKind::Refusal) => value,
                     _ => return Err(invalid()),
                 }
@@ -435,6 +469,7 @@ impl std::str::FromStr for ReasoningEffort {
 pub struct NativeRequest {
     pub body: Map<String, Value>,
     pub encrypted_reasoning: bool,
+    pub uses_hosted_web_search: bool,
 }
 
 impl std::fmt::Debug for NativeRequest {
@@ -522,6 +557,15 @@ pub enum GenerationEvent {
         part: usize,
         kind: ItemDeltaKind,
         text: String,
+    },
+    ItemCitation {
+        index: usize,
+        part: usize,
+        citation: UrlCitation,
+    },
+    HostedWebSearchAction {
+        index: usize,
+        action: Value,
     },
     ItemPhase {
         index: usize,

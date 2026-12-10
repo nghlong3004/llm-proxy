@@ -33,6 +33,7 @@ previews = false
 # haiku = "gpt-6-luna"
 # sonnet = "gpt-6.1-sol"
 # opus = "gpt-6-astra"
+# "gpt-5.5" = "gpt-6.2-sol" # Keep the bundled Codex CLI label, route to another model.
 
 # Routes for a running proxy after `llm-proxy use codex`.
 # Claude Code aliases and versioned model IDs use these family mappings.
@@ -41,11 +42,19 @@ sonnet = { codex = "gpt-6.2-sol" }
 opus = { codex = "gpt-6.2-astra" }
 haiku = { codex = "gpt-6-luna" }
 
+# [model_mappings.codex_cli]
+# "gpt-5.5" = { codex = "gpt-6.2-sol" } # Exact mapping after `llm-proxy use codex`.
+
 # gpt-5.6 / gpt-6 families default to Responses Lite. Select the full lane to allow
 # parallel tools for models/accounts that support it. Explicit client restrictions
 # on parallel tools still apply. Hosted automatic search uses the full search lane.
 [models."gpt-6.1-sol"]
 responses_lite = false
+
+# Optional native Responses target for the Codex CLI mappings above.
+# [models."gpt-6.2-sol"]
+# responses_lite = false # Native Responses requires the full lane.
+# native_web_search = true # Separately opt in only if upstream supports hosted search.
 
 # Register an additional account-supported model without changing source:
 # [models."another-model-id"]
