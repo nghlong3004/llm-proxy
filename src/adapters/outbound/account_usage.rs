@@ -4,12 +4,12 @@ use crate::{
 };
 use serde_json::Value;
 
-/// AGY does not yet expose a verified account telemetry or quota-reset contract.
-pub struct AgyAccountUsage;
+/// Retains status support for an account type with no telemetry or quota-reset contract.
+pub(crate) struct UnsupportedAccountUsage(pub(crate) &'static str);
 
-impl AccountUsageProvider for AgyAccountUsage {
+impl AccountUsageProvider for UnsupportedAccountUsage {
     fn name(&self) -> &'static str {
-        "agy"
+        self.0
     }
 
     fn capabilities(&self) -> UsageCapabilities {

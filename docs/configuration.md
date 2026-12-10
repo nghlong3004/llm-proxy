@@ -35,23 +35,20 @@ corresponding configuration values for that run.
 
 ## Model routing
 
-### Switch the running proxy
+### Activate live model mappings
 
-Run `llm-proxy use` against the same state directory as the running server:
+Codex is the only inference provider. To activate the configured inbound mappings,
+run this command against the same state directory as the running server:
 
 ```sh
-llm-proxy use agy
-llm-proxy use claude-web
 llm-proxy use codex
 ```
 
 On Unix, the command uses a private socket in the state directory. Run one proxy
 per state directory. The directory path must fit the platform's Unix socket
-pathname limit for live switching. A successful command selects the provider for all new
-inference, including Claude Code action review. In-flight requests keep their
-resolved provider and model. `/health` reports the selected provider and its
-account readiness. The selection lives in that server process. Each new server
-starts from its configured default, alias and model policies.
+pathname limit. The command applies the mappings to new inference requests, including
+Claude Code action review. In-flight requests keep their resolved model. The
+selection lives in that server process; a restart returns to startup routing.
 
 Add inbound mappings under `[model_mappings.<harness>]`. Each key is an inbound
 model ID and each value maps provider names to their outbound model IDs. An exact
@@ -61,11 +58,11 @@ provider can also be used directly. An unmapped request with no model on the
 selected provider returns an error.
 
 Use models your account can access. The example file includes Sonnet, Opus and
-Haiku mappings for all three providers. [Example configuration](../config.example.toml)
+Haiku mappings for Codex. [Example configuration](../config.example.toml)
 
 For Docker, run the command inside the proxy container with the same state
 directory. The Compose service can be reached with
-`docker compose exec proxy llm-proxy use agy`.
+`docker compose exec proxy llm-proxy use codex`.
 
 ### Startup routing
 
@@ -93,49 +90,35 @@ are rejected rather than guessed. Unmapped generic Claude-family names such as
 registrations take precedence. The `[1m]` client suffix is accepted by model recognition
 but does not grant an upstream context window.
 
-### Mixed providers
-
-```toml
-default_provider = "codex"
-default_model = "gpt-6.1-sol"
-
-[aliases]
-sonnet = "claude-sonnet-4-6"
-
-[models."claude-sonnet-4-6"]
-provider = "agy"
-```
-
-Both `sonnet` and the explicitly registered `claude-sonnet-4-6` select AGY. Unmapped
-client aliases continue using the default Codex route. Sign in to each provider you
-route to; an account for one provider cannot satisfy the other's route.
-
 Model examples in this repository are not entitlement checks. Use canonical IDs your
-provider/account actually serves; AGY IDs are not necessarily first-party API IDs.
-Register additional models through `[models."MODEL_ID"]`. `GET /v1/models` lists the
-configured catalog, not a live inventory of usable upstream models.
+Codex account can access. Register additional models through `[models."MODEL_ID"]`.
+`GET /v1/models` lists the configured catalog, not a live upstream inventory.
+Failover keeps the canonical model and execution options unchanged.
 
-Failover keeps the selected provider, canonical model and execution options unchanged.
-It never automatically moves AGY requests to Codex, or vice versa.
+### Migrate from retired inference providers
+
+Antigravity (`agy`) and Claude Web (`claude-web`) no longer serve inference. Set
+`default_provider = "codex"`, choose a Codex `default_model`, and remove or replace
+retired model policies, aliases and `auto_review.provider` settings. The proxy
+ignores obsolete AGY tuning keys and retired provider entries in `model_mappings`;
+it does not rewrite your configuration or migrate existing accounts.
+
+### Recovery limits
+
+`[recovery]` sets `max_account_selections` (default 64, range 1–64),
+`max_inference_dispatches` (128, 1–128), and `pre_output_timeout_seconds`
+(300, 1–3600). The resend after a definite 401 consumes another inference
+slot; OAuth refresh does not. See [recovery and commitment](responses.md#recovery-ownership-and-telemetry).
 
 ### Codex execution options
 
 See the Codex guide for Lite and full lanes, service tiers, search and account usage.
 [Codex execution options](codex.md#model-and-execution-options)
 
-### Antigravity
-
-Use native browser sign-in and omit explicit reasoning effort from AGY requests.
-[Antigravity setup and limits](antigravity.md)
-
-## Claude Web
-
-Import a Claude.ai browser session and register a `claude-web` model route using
-[the Claude Web setup guide](claude-web.md).
-
 ## Client configuration example
 
-The inbound API is Anthropic Messages-compatible, not a universal coding-agent API.
+The proxy supports Anthropic Messages and a bounded [OpenAI Responses](responses.md)
+subset. Neither endpoint is a universal coding-agent API.
 The following is a **Claude Code-specific example**. For other clients, use their
 base-URL settings and verify the protocol/features they send.
 
@@ -161,21 +144,14 @@ as a provider credential.
 
 ### Action-review / Auto mode routing
 
-For the recognized client action-review request, provider and model can be configured
-independently of conversations. For example, with AGY as the conversation default:
+For the recognized client action-review request, use a separate Codex model if needed:
 
 ```toml
-default_provider = "agy"
-default_model = "claude-sonnet-4-6"
-
 [auto_review]
-provider = "codex"
 model = "gpt-6-luna"
 ```
 
-This requires a separate Codex account. AGY does not support the structured-output
-requests used by the documented classifier workflow; do not route that classifier to
-AGY. Review errors remain errors and never become synthetic approvals.
+Review errors remain errors and never become synthetic approvals.
 
 `auto_review.model` defaults to `gpt-6-luna`; its provider otherwise follows model/default
 routing. Keep the example review model within your account's entitlement. The
@@ -291,8 +267,12 @@ Use `--id UUID` for duplicate legacy names and `--name` to force an exact name
 match. A unique UUID prefix of at least eight characters works with `rename`,
 `use` and `remove`. Quota resets require a full UUID.
 
-For Docker, prefix commands with `docker compose exec proxy`. Use the documented
-sign-in method for your provider. [Docker Compose setup](installation.md#docker-compose)
+Existing Antigravity and Claude Web accounts remain manageable but cannot serve
+new inference. [Antigravity account management](antigravity.md) ·
+[Claude Web account management](claude-web.md)
+
+For Docker, prefix commands with `docker compose exec proxy`.
+[Docker Compose setup](installation.md#docker-compose)
 
 ## Quota reset and uncertain outcomes
 

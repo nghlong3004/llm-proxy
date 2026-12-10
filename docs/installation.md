@@ -134,10 +134,6 @@ docker compose down          # remove containers, keep named volume
 **Do not use `docker compose down -v`: it deletes the state volume, including
 accounts and credentials.** Keep the same Compose project/volume when updating.
 
-For AGY, run its browser sign-in command inside the container and open the printed
-URL in the browser on the Docker host. Its callback needs a free loopback port
-`51121`. [Antigravity setup](antigravity.md)
-
 ## Verify without contacting a provider
 
 Check health from the host with the configured port.

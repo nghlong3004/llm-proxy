@@ -198,7 +198,7 @@ async fn native_default_with_codex_classifier_normalizes_fast_lane_on_actual_wir
         )
         .unwrap();
     let config = Config {
-        default_provider: "agy".into(),
+        default_provider: "test-provider".into(),
         default_model: Some("claude-sonnet-4-6".into()),
         codex_endpoint: format!("http://{address}/responses"),
         auto_review: AutoReviewConfig {

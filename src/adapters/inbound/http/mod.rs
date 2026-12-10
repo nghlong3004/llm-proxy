@@ -1,5 +1,6 @@
 //! Inbound HTTP adapter: parsing, admission, delivery and cancellation ownership.
 pub mod anthropic;
+pub mod responses;
 use crate::{
     application::{Application, WorkPermit},
     domain::{
@@ -27,6 +28,7 @@ use tokio::sync::Semaphore;
 pub struct AppState {
     pub application: Application,
     pub protocol: Arc<dyn ProtocolAdapter>,
+    responses: Option<Arc<dyn ProtocolAdapter>>,
     permits: Arc<Semaphore>,
 }
 impl AppState {
@@ -34,8 +36,13 @@ impl AppState {
         Self {
             application,
             protocol,
+            responses: None,
             permits: Arc::new(Semaphore::new(32)),
         }
+    }
+    pub fn with_responses(mut self, protocol: Arc<dyn ProtocolAdapter>) -> Self {
+        self.responses = Some(protocol);
+        self
     }
     pub fn shutdown(&self) {
         self.application.shutdown();
@@ -44,17 +51,72 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(responses_handler))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/models", get(models))
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Messages,
+    Responses,
+}
+
+impl Wire {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Messages => "anthropic_messages",
+            Self::Responses => "openai_responses",
+        }
+    }
+
+    fn session(self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let names: &[&str] = match self {
+            Self::Messages => &["x-claude-code-session-id"],
+            Self::Responses => &["thread-id", "thread_id", "session-id", "session_id"],
+        };
+        names.iter().find_map(|&name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .filter(|id| responses::valid_identifier(id))
+                .map(str::to_owned)
+        })
+    }
+}
+
 async fn messages(State(state): State<AppState>, request: Request) -> Response {
     let protocol = state.protocol.clone();
+    generation(state, request, protocol, Wire::Messages).await
+}
+
+async fn responses_handler(State(state): State<AppState>, request: Request) -> Response {
+    let Some(protocol) = state.responses.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    generation(state, request, protocol, Wire::Responses).await
+}
+
+async fn generation(
+    state: AppState,
+    request: Request,
+    protocol: Arc<dyn ProtocolAdapter>,
+    wire: Wire,
+) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
-    let mut log = Some(RequestLog::new(request_id.clone()));
-    let response = match generate_response(state, request, &request_id, &mut log).await {
+    let mut log = Some(RequestLog::for_route(request_id.clone(), wire.name()));
+    let response = match generate_response(
+        state,
+        request,
+        &request_id,
+        &mut log,
+        protocol.clone(),
+        wire,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             if let Some(log) = log.as_mut() {
@@ -65,6 +127,7 @@ async fn messages(State(state): State<AppState>, request: Request) -> Response {
     };
     tag_response(response, &request_id)
 }
+
 fn tag_response(mut response: Response, request_id: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -114,22 +177,18 @@ async fn generate_response(
     request: Request,
     request_id: &str,
     log: &mut Option<RequestLog>,
+    adapter: Arc<dyn ProtocolAdapter>,
+    wire: Wire,
 ) -> Result<Response, ProxyError> {
     let permit = admit(&state)?;
-    let headers = request.headers().clone();
-    let value = read_json(&state, request).await?;
-    let request = decode_request(state.protocol.as_ref(), value)?;
+    let session_id = wire.session(request.headers());
+    let request = if wire == Wire::Responses {
+        read_responses(request, adapter.clone(), permit.clone()).await?
+    } else {
+        decode_request(adapter.as_ref(), read_json(&state, request).await?)?
+    };
     let stream = request.stream;
-    let session_id = headers
-        .get("x-claude-code-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 256
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
-        })
-        .map(str::to_owned);
+    let mut encoder = stream.then(|| adapter.clone().stream_encoder(&request));
     let context = RequestContext {
         request_id: request_id.to_owned(),
         session_id,
@@ -138,42 +197,87 @@ async fn generate_response(
         .application
         .generate(request, context, permit.clone())
         .await?;
-    let adapter = state.protocol.clone();
-    let response = if stream {
+    let response = if let Some(mut encoder) = encoder.take() {
+        let mut initial = None;
+        if wire == Wire::Responses {
+            // Do not send headers or heartbeats until the same event that commits application
+            // recovery can be encoded. Dropping this waiter drops the lazy inference stream.
+            loop {
+                let event = events.next().await.transpose()?.ok_or_else(|| {
+                    ProxyError::protocol("Response ended before streaming started")
+                })?;
+                if event.commits_generation() {
+                    let finished = match &event {
+                        GenerationEvent::Finish { usage, reason } => {
+                            Some((usage.clone(), reason.clone()))
+                        }
+                        _ => None,
+                    };
+                    let frames = encoder.event(event)?;
+                    if frames.is_empty() {
+                        return Err(ProxyError::protocol("No initial response frame"));
+                    }
+                    if let Some(log) = log.as_mut() {
+                        log.commit();
+                    }
+                    initial = Some((frames, finished));
+                    break;
+                }
+            }
+        }
         let mut log = log
             .take()
             .ok_or_else(|| ProxyError::protocol("Missing request trace"))?;
         let body = async_stream::stream! {
-            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+            if let Some((frames, terminal)) = initial {
+                let finished = terminal.is_some();
+                if let Some((usage, reason)) = terminal { log.finish(&usage, &reason); }
+                for (name, value) in frames {
+                    yield Ok::<Bytes, Infallible>(sse_frame(&name, &value));
+                }
+                if finished { return; }
+            }
+            let period = Duration::from_secs(15);
+            let first = if wire == Wire::Messages { Duration::ZERO } else { period };
+            let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let event = tokio::select! {
                     event = events.next() => event,
-                    _ = heartbeat.tick() => Some(Ok(GenerationEvent::Ping)),
+                    _ = heartbeat.tick() => {
+                        if wire == Wire::Responses {
+                            yield Ok(Bytes::from_static(b": keepalive\n\n"));
+                            continue;
+                        }
+                        Some(Ok(GenerationEvent::Ping))
+                    },
                 };
-                match event {
+                let encoded = match event {
                     Some(Ok(event)) => {
-                        let finished = matches!(event, GenerationEvent::Finish { .. });
-                        if let GenerationEvent::Finish { usage, .. } = &event {
-                            log.complete(usage);
-                        }
-                        for (name, value) in adapter.encode_event(event) {
-                            let frame = anthropic::sse::encode(&name, &value);
-                            yield Ok::<Bytes, Infallible>(Bytes::from(frame));
-                        }
-                        if finished {
-                            break;
-                        }
+                        if event.commits_generation() { log.commit(); }
+                        let terminal = match &event {
+                            GenerationEvent::Finish { usage, reason } => Some((usage.clone(), reason.clone())),
+                            _ => None,
+                        };
+                        encoder.event(event).map(|frames| (frames, terminal))
                     }
-                    Some(Err(error)) => {
+                    Some(Err(error)) => Err(error),
+                    None => Err(ProxyError::protocol("Stream ended without a terminal event")),
+                };
+                match encoded {
+                    Ok((frames, terminal)) => {
+                        let finished = terminal.is_some();
+                        if let Some((usage, reason)) = terminal { log.finish(&usage, &reason); }
+                        for (name, value) in frames { yield Ok(sse_frame(&name, &value)); }
+                        if finished { break; }
+                    }
+                    Err(error) => {
                         log.fail(&error);
-                        for (name, value) in adapter.encode_stream_error(&error) {
-                            let frame = anthropic::sse::encode(&name, &value);
-                            yield Ok(Bytes::from(frame));
+                        for (name, value) in encoder.error(&error) {
+                            yield Ok(sse_frame(&name, &value));
                         }
                         break;
                     }
-                    None => break,
                 }
             }
         };
@@ -189,16 +293,80 @@ async fn generate_response(
     } else {
         let mut accumulator = Accumulator::default();
         while let Some(event) = events.next().await {
-            accumulator.accept(event?)?;
+            let event = event?;
+            if event.commits_generation()
+                && let Some(log) = log.as_mut()
+            {
+                log.commit();
+            }
+            accumulator.accept(event)?;
         }
         let output = accumulator.finish()?;
         if let Some(log) = log.as_mut() {
-            log.complete(&output.usage);
+            log.finish(&output.usage, &output.reason);
         }
         Json(adapter.encode_response(output)).into_response()
     };
     Ok(retain_admission(response, permit))
 }
+
+async fn read_responses(
+    request: Request,
+    adapter: Arc<dyn ProtocolAdapter>,
+    permit: WorkPermit,
+) -> Result<GenerationRequest, ProxyError> {
+    if request
+        .headers()
+        .get_all("content-encoding")
+        .iter()
+        .any(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|s| s.eq_ignore_ascii_case("identity"))
+        })
+    {
+        return Err(ProxyError::new(
+            415,
+            FailureKind::InvalidRequest,
+            "Only identity content encoding is supported",
+        )
+        .with_code("unsupported_content_encoding"));
+    }
+    if !request
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(ProxyError::new(
+            415,
+            FailureKind::InvalidRequest,
+            "Expected application/json",
+        ));
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| {
+            ProxyError::new(408, FailureKind::InvalidRequest, "Request body timeout")
+                .with_code("request_body_timeout")
+        })?
+        .map_err(|error| body_error(error.status()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|_| ProxyError::invalid("Expected a valid application/json request body"))?;
+        decode_request(adapter.as_ref(), value)
+    })
+    .await
+    .map_err(|_| ProxyError::protocol("Request decoding task failed"))?
+}
+
+fn sse_frame(name: &str, value: &Value) -> Bytes {
+    // JSON string escaping ensures that payload newlines remain inside one SSE data field.
+    Bytes::from(format!("event: {name}\ndata: {value}\n\n"))
+}
+
 async fn count_tokens(State(state): State<AppState>, request: Request) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
     let response = match token_count(&state, request).await {
@@ -241,7 +409,10 @@ async fn health(State(state): State<AppState>) -> Response {
     }
 }
 fn json_error(error: JsonRejection) -> ProxyError {
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    body_error(error.status())
+}
+fn body_error(status: StatusCode) -> ProxyError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
         ProxyError::new(
             413,
             FailureKind::InvalidRequest,

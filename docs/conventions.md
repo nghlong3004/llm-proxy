@@ -27,6 +27,8 @@ python3 -I scripts/check-resources.py --seconds 180 --workers 8
 Smoke scripts use disposable state and synthetic upstreams. The classifier check
 verifies fail-closed behavior. Resource measurements cover the sampled interval.
 Exit 2 means blocked or inconclusive. Use real accounts only with authorization.
+The [Codex Responses smoke](responses.md#isolated-reproduction) additionally
+requires the pinned Codex CLI and a loopback-only network namespace.
 
 ## Provenance
 

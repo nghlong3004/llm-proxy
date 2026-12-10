@@ -703,3 +703,149 @@ async fn native_validation_failure_preserves_status_and_safe_parameter_without_b
     assert!(!format!("{error:?}").contains("SECRET_UPSTREAM"));
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
+async fn definite_401_refresh_resend_spends_the_same_http_request_budget() {
+    #[derive(Clone, Default)]
+    struct Counts {
+        sends: Arc<AtomicUsize>,
+        refreshes: Arc<AtomicUsize>,
+    }
+    async fn inference(
+        State(counts): State<Counts>,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        counts.sends.fetch_add(1, Ordering::SeqCst);
+        if headers["authorization"] == "Bearer access-synthetic" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":{"code":"invalid_token"}})),
+            )
+                .into_response();
+        }
+        assert_eq!(headers["authorization"], "Bearer renewed");
+        (
+            [("content-type", "text/event-stream")],
+            concat!(
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_refresh\"}}\r\n\r\n",
+                "data: {\"type\":\"response.completed\",\r\n",
+                "data: \"response\":{\"id\":\"resp_refresh\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_refresh\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Việt 🦀\",\"annotations\":[]}]}]}}\r\n\r\n",
+            ),
+        ).into_response()
+    }
+    async fn refresh(State(counts): State<Counts>) -> Json<Value> {
+        counts.refreshes.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"access_token":"renewed","refresh_token":"rotated","expires_in":3600}))
+    }
+    for max_sends in [1, 2] {
+        let counts = Counts::default();
+        let (url, server) = serve(
+            Router::new()
+                .route("/responses", post(inference))
+                .route("/oauth/token", post(refresh))
+                .with_state(counts.clone()),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .login("synthetic", credential("synthetic", u64::MAX))
+            .unwrap();
+        let config = Config {
+            codex_endpoint: format!("{url}/responses"),
+            recovery: llm_proxy::config::RecoveryConfig {
+                max_inference_dispatches: max_sends,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
+        providers.register(Arc::new(
+            Codex::with_auth(
+                store.clone(),
+                Arc::new(config.clone()),
+                AuthClient::with_issuer(url).unwrap(),
+            )
+            .unwrap(),
+        ));
+        let app = llm_proxy::adapters::inbound::http::router(llm_proxy::bootstrap::http_state(
+            store, config, providers,
+        ));
+        let response = tower::ServiceExt::oneshot(
+            app,
+            axum::http::Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.5","input":"fixture"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(counts.sends.load(Ordering::SeqCst), max_sends);
+        if max_sends == 1 {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["error"]["code"], "inference_dispatch_limit");
+            assert_eq!(counts.refreshes.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["output"][0]["content"][0]["text"], "Việt 🦀");
+            assert_eq!(counts.refreshes.load(Ordering::SeqCst), 1);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
+async fn malformed_sse_after_semantic_output_stays_postcommit_even_in_one_chunk() {
+    let (url, server) = serve(Router::new().route("/responses", post(|| async {
+        ([("content-type", "text/event-stream")], concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_chunk\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_chunk\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"msg_chunk\",\"delta\":\"partial\"}\n\n",
+            "data: not-json\n\n",
+        ))
+    }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .login("synthetic", credential("synthetic", u64::MAX))
+        .unwrap();
+    let config = Config {
+        codex_endpoint: format!("{url}/responses"),
+        ..Default::default()
+    };
+    let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
+    providers.register(Arc::new(
+        Codex::with_auth(
+            store.clone(),
+            Arc::new(config.clone()),
+            AuthClient::with_issuer(url).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let app = llm_proxy::adapters::inbound::http::router(llm_proxy::bootstrap::http_state(
+        store, config, providers,
+    ));
+    let request = axum::http::Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"gpt-5.5","input":"fixture","stream":true}"#,
+        ))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.contains("event: response.output_text.delta\n"));
+    assert!(body.contains("event: response.failed\n"));
+    assert!(!body.contains("event: response.completed\n"));
+    server.abort();
+}

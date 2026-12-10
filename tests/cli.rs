@@ -11,10 +11,7 @@ fn cli(args: &[&str]) -> std::process::Output {
 fn resource_commands_and_flags_match_documented_convention() {
     for (args, expected) in [
         (vec!["--help"], vec!["accounts", "serve", "--state-dir"]),
-        (
-            vec!["use", "--help"],
-            vec!["<PROVIDER>", "codex", "agy", "claude-web"],
-        ),
+        (vec!["use", "--help"], vec!["<PROVIDER>", "codex"]),
         (
             vec!["accounts", "--help"],
             vec!["add", "status", "reset-quota", "remove", "rename", "use"],
@@ -56,7 +53,7 @@ fn resource_commands_and_flags_match_documented_convention() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires synthetic loopback sockets"]
-async fn use_changes_the_running_proxy_without_rewriting_config() {
+async fn use_accepts_codex_only_without_rewriting_config() {
     use std::{
         os::unix::fs::PermissionsExt,
         process::{Child, Stdio},
@@ -75,7 +72,7 @@ async fn use_changes_the_running_proxy_without_rewriting_config() {
     let root = state.path().to_str().unwrap();
     let missing = state.path().join("typo");
     assert!(
-        !cli(&["--state-dir", missing.to_str().unwrap(), "use", "agy"])
+        !cli(&["--state-dir", missing.to_str().unwrap(), "use", "codex"])
             .status
             .success()
     );
@@ -83,7 +80,7 @@ async fn use_changes_the_running_proxy_without_rewriting_config() {
     let config = include_str!("../config.example.toml");
     let config_path = state.path().join("config.toml");
     std::fs::write(&config_path, config).unwrap();
-    let offline = cli(&["--state-dir", root, "use", "agy"]);
+    let offline = cli(&["--state-dir", root, "use", "codex"]);
     assert!(!offline.status.success());
     assert!(String::from_utf8_lossy(&offline.stderr).contains("running proxy"));
 
@@ -125,56 +122,47 @@ async fn use_changes_the_running_proxy_without_rewriting_config() {
         std::fs::metadata(&control).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    for provider in ["agy", "claude-web", "codex"] {
+    for provider in ["agy", "claude-web"] {
         let output = cli(&["--state-dir", root, "use", provider]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let status: serde_json::Value = client
-            .get(&health)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(status["provider"], provider);
-        assert_eq!(status["ready"], false);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("possible values: codex"), "{error}");
     }
+    let output = cli(&["--state-dir", root, "use", "codex"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: serde_json::Value = client
+        .get(&health)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["provider"], "codex");
+    assert_eq!(status["ready"], false);
     assert!(proxy.0.try_wait().unwrap().is_none());
     assert_eq!(std::fs::read_to_string(config_path).unwrap(), config);
 
-    assert!(cli(&["--state-dir", root, "use", "agy"]).status.success());
     let response = client
         .post(format!("{root_url}/v1/messages"))
         .json(&serde_json::json!({
-            "model":"gpt-6.1-sol", "messages":[{"role":"user", "content":"test"}]
+            "model":"sonnet", "messages":[{"role":"user", "content":"test"}]
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         response
             .text()
             .await
             .unwrap()
-            .contains("on selected provider 'agy'")
+            .contains("accounts add codex")
     );
-
-    assert!(
-        cli(&["--state-dir", root, "use", "claude-web"])
-            .status
-            .success()
-    );
-    let response = client.post(format!("{root_url}/v1/messages")).json(&serde_json::json!({
-        "model":"sonnet", "system":"You are a security monitor for autonomous AI coding agents.",
-        "messages":[{"role":"user", "content":"test"}]
-    })).send().await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert!(response.text().await.unwrap().contains("action review"));
 
     assert!(
         Command::new("kill")

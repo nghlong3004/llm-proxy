@@ -391,7 +391,7 @@ async fn original_unknown_model_is_rejected_even_with_review_override() {
 async fn native_default_classifier_codex_fast_route_is_frozen_across_account_failover() {
     use llm_proxy::ports::request_routing::ServiceTier;
     let config = Config {
-        default_provider: "agy".into(),
+        default_provider: "test-provider".into(),
         default_model: Some("claude-sonnet-4-6".into()),
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),

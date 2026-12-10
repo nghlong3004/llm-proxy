@@ -111,7 +111,7 @@ async fn saturated_admission_rejects_generation_and_token_count_without_reading_
         assert_eq!(response.status(), StatusCode::OK);
         active.push(response);
     }
-    for route in ["/v1/messages", "/v1/messages/count_tokens"] {
+    for route in ["/v1/messages", "/v1/messages/count_tokens", "/v1/responses"] {
         let polled = Arc::new(AtomicBool::new(false));
         let probe = polled.clone();
         let mut bytes = Some(axum::body::Bytes::from_static(
@@ -498,5 +498,201 @@ async fn concurrent_relogin_reselects_without_marking_new_generation_exhausted()
     assert_eq!(
         store.list().unwrap().accounts[0].status,
         llm_proxy::accounts::AccountStatus::Available
+    );
+}
+
+fn responses_req(body: Value) -> Request<Body> {
+    Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn responses_app(
+    events: Vec<Result<GenerationEvent, ProxyError>>,
+) -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let account = store.login("synthetic", credential("synthetic")).unwrap();
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(Fake {
+        events: HashMap::from([(account.id, events)]),
+        calls: Arc::new(Mutex::new(vec![])),
+    }));
+    let state = llm_proxy::bootstrap::http_state(store, Config::default(), providers);
+    (dir, router(state))
+}
+
+async fn sse_json(response: axum::response::Response) -> Vec<Value> {
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+fn start_responses() -> GenerationEvent {
+    GenerationEvent::Start {
+        id: "resp_test".into(),
+        model: "gpt-5.5".into(),
+        input_tokens: 10,
+    }
+}
+
+#[tokio::test]
+async fn responses_interleaves_exact_tool_arguments_and_matches_buffered_output() {
+    let start = |index: usize, id: &str, name: &str, input| {
+        Ok(GenerationEvent::BlockStart {
+            index,
+            block: Content::Item(Box::new(TranscriptItem::Call {
+                item_id: Some(format!("item_{id}")),
+                call_id: id.into(),
+                name: name.into(),
+                input,
+            })),
+        })
+    };
+    let delta = |index: usize, kind, text: &str| {
+        Ok(GenerationEvent::ItemDelta {
+            index,
+            part: 0,
+            kind,
+            text: text.into(),
+        })
+    };
+    let patch = "*** Begin Patch\n+Xin chào\r\n*** End Patch\n";
+    let (_dir, app) = responses_app(vec![
+        Ok(GenerationEvent::Ping),
+        Ok(start_responses()),
+        start(
+            0,
+            "call_patch",
+            "apply_patch",
+            ToolInput::Custom(String::new()),
+        ),
+        start(1, "call_read", "read", ToolInput::Function(String::new())),
+        delta(0, ItemDeltaKind::Custom, "*** Begin Patch\n"),
+        delta(1, ItemDeltaKind::Function, "{\"path\":"),
+        delta(0, ItemDeltaKind::Custom, "+Xin chào\r\n*** End Patch\n"),
+        delta(1, ItemDeltaKind::Function, "\"fixture.txt\"}"),
+        Ok(GenerationEvent::BlockEnd { index: 1 }),
+        Ok(GenerationEvent::BlockEnd { index: 0 }),
+        Ok(GenerationEvent::Finish {
+            usage: Usage {
+                input: 10,
+                cached: 3,
+                output: 8,
+                reasoning: 2,
+            },
+            reason: StopReason::ToolUse,
+        }),
+    ]);
+    let stream_request =
+        || responses_req(json!({"model":"gpt-5.5","input":"edit fixture","stream":true}));
+    let (a, b) = tokio::join!(
+        app.clone().oneshot(stream_request()),
+        app.clone().oneshot(stream_request())
+    );
+    let a = a.unwrap();
+    assert_eq!(a.headers()["content-type"], "text/event-stream");
+    assert_ne!(
+        a.headers()["x-request-id"],
+        b.as_ref().unwrap().headers()["x-request-id"]
+    );
+    let frames = sse_json(a).await;
+    let other = sse_json(b.unwrap()).await;
+    for events in [&frames, &other] {
+        assert_eq!(events[0]["type"], "response.created");
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], i);
+        }
+        let deltas = events
+            .iter()
+            .filter(|v| v["type"] == "response.custom_tool_call_input.delta")
+            .map(|v| {
+                assert_eq!(v["item_id"], "item_call_patch");
+                v["delta"].as_str().unwrap()
+            })
+            .collect::<String>();
+        assert_eq!(deltas, patch);
+    }
+    let terminal = &frames.last().unwrap()["response"];
+    assert_eq!(terminal["output"][0]["input"], patch);
+    assert_eq!(
+        terminal["output"][1]["arguments"],
+        "{\"path\":\"fixture.txt\"}"
+    );
+    assert_eq!(terminal["usage"]["total_tokens"], 18);
+    let buffered = app
+        .oneshot(responses_req(
+            json!({"model":"gpt-5.5","input":"edit fixture"}),
+        ))
+        .await
+        .unwrap();
+    let buffered = response_json(buffered).await;
+    for field in ["id", "model", "usage", "output", "status"] {
+        assert_eq!(terminal[field], buffered[field]);
+    }
+}
+
+#[tokio::test]
+async fn responses_uses_http_error_before_commit_and_failed_frame_after_commit() {
+    let fault = || Err(ProxyError::new(429, FailureKind::RateLimit, "Rate limited"));
+    let request = || responses_req(json!({"model":"gpt-5.5","input":"test","stream":true}));
+    let (_dir, app) = responses_app(vec![Ok(GenerationEvent::Ping), fault()]);
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "rate_limited"
+    );
+    let (_dir, app) = responses_app(vec![Ok(start_responses()), fault()]);
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frames = sse_json(response).await;
+    assert_eq!(frames.last().unwrap()["type"], "response.failed");
+    assert!(!frames.iter().any(|v| v["type"] == "response.completed"));
+}
+
+#[tokio::test]
+async fn responses_rejects_unsupported_features_and_oversized_payloads() {
+    let (_dir, app) = responses_app(vec![]);
+    for (key, value) in [
+        ("store", json!(true)),
+        ("temperature", json!(1)),
+        ("previous_response_id", json!("resp_ab")),
+    ] {
+        let mut body = json!({"model":"gpt-5.5","input":"hello"});
+        body[key] = value;
+        let response = app.clone().oneshot(responses_req(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+    }
+    let custom = json!({"model":"gpt-5.5","input":[{"type":"custom_tool_call","name":"apply_patch","call_id":"call_a","input":"x".repeat(1024 * 1024 + 1)}]});
+    assert_eq!(
+        app.clone()
+            .oneshot(responses_req(custom))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let body = Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(Body::from("{}".repeat(1024)))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(body).await.unwrap().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let body = Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(vec![b'x'; 32 * 1024 * 1024 + 1]))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(body).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
     );
 }

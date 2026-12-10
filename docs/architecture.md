@@ -14,15 +14,15 @@ outbound adapters implement ports; bootstrap composes implementations
 | `application/` | Generation preflight, routing, failover, token count, account/usage/reset use cases |
 | `ports/` | Protocol/provider/routing/estimator contracts and focused account repositories |
 | `adapters/inbound/cli/` | Clap parsing and output formatting |
-| `adapters/inbound/control.rs` | Private Unix socket for live provider selection |
+| `adapters/inbound/control.rs` | Private Unix socket to activate the configured Codex model mappings |
 | `adapters/inbound/http/` | HTTP parsing, admission, SSE/buffered delivery, cancellation |
 | `adapters/inbound/http/anthropic/` | Anthropic Messages translation and SSE encoding |
+| `adapters/inbound/http/responses/` | OpenAI Responses translation and request-local SSE encoding |
 | `adapters/outbound/codex/` | Codex client, translation, quota, reasoning, search, tokenizer |
-| `adapters/outbound/agy/` | Native Antigravity client, translation, bounded stream, scoped thinking |
-| `adapters/outbound/claude_web/` | Clewdr-style session verification, temporary chat, image uploads and bounded SSE |
+| `adapters/outbound/account_usage.rs` | Unsupported-telemetry adapter for legacy account types |
 | `adapters/outbound/{http,sse}.rs` | Shared bounded body reading and SSE JSON framing |
 | `accounts/` | Filesystem repository implementations, atomic persistence, selection and leases |
-| `authentication/` | Shared refresh lifecycle; separate Codex and Google OAuth wire flows |
+| `authentication/` | Shared refresh lifecycle, Codex and legacy Google OAuth, legacy Claude.ai session verification |
 | `config.rs`, `logging/` | Model/config registry and bounded metadata logging |
 
 `domain/application/ports` never import adapters, bootstrap, concrete account storage
@@ -31,7 +31,8 @@ live in domain. Application depends on three synchronous repository ports (infer
 account commands, usage/reset); blocking implementations remain behind `spawn_blocking`.
 Provider ports receive a narrow account identity, not the serialized registry record.
 `bootstrap::http_state` composes injectable components; architecture tests guard
-these dependencies. Both response modes consume the same neutral EventStream.
+these dependencies. Both protocols and response modes share the admission pool and consume the same type
+of neutral EventStream. [Responses field and capability matrix](responses.md#field-and-capability-matrix)
 
 ## Request lifecycle
 
@@ -60,16 +61,11 @@ exact system prefix. Policy uses neutral RequestPurpose. Reviews retain transcri
 schema and requested effort but omit session/cache identity and encrypted replay;
 response model identity remains the client's. Token count uses an injected estimator
 and does not apply review routing. Defaults live in config, not provider code.
-An explicit live selection takes precedence for all inference. The application
-captures it once and resolves the selected provider's inbound model mapping before
-account selection. The private control socket is independent of the HTTP listener.
-Provider routing precedence is explicit review provider, then the effective canonical
-model's provider policy, then `default_provider` until a live provider is selected.
-Explicit native Claude model registrations override generic Claude-family aliases.
-Provider overrides are applied before Codex service-tier suffix normalization; the
-original request model remains the client-facing response identity. Token count uses
-model recognition without generation capability validation. Provider-specific effort
-policies are in [Codex](codex.md#model-and-execution-options) and [Antigravity](antigravity.md#current-limits-and-operational-notes).
+Codex is the only outbound inference adapter. Explicitly selecting Codex via the
+private control socket activates the configured inbound model mappings. The
+application captures the selection once before account selection. The original request
+model remains the client-facing response identity. Token count uses model recognition
+without generation capability validation. [Codex execution options](codex.md#model-and-execution-options)
 
 ## Account lifecycle
 
@@ -129,7 +125,8 @@ it never clears revoked authentication, resurrects accounts or steals active pla
 | Upload / connect / upstream idle | 30 / 15 / 300 seconds |
 | SSE heartbeat | 15 seconds |
 | Tokenizer jobs / tracked refresh tasks | 32 / 64 |
-| Failover attempts / unknown-reset cooldown | 64 / 60 seconds |
+| Default account selections / inference sends | 64 / 128 (shared across credential changes and 401 resend) |
+| Default pre-output deadline / unknown-reset cooldown | 300 / 60 seconds |
 
 Buffered bodies hold admission until consumed/dropped. Blocking closures hold permits
 independently of their HTTP waiter. Byte/concurrency limits are not a process RAM cap.

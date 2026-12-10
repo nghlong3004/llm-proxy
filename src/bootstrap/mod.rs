@@ -2,15 +2,14 @@
 use crate::{
     accounts::{Account, Registry, Store},
     adapters::{
-        inbound::http::{AppState, anthropic::Anthropic, router},
+        inbound::http::{AppState, anthropic::Anthropic, responses::Responses, router},
         outbound::{
-            agy::client::Agy,
-            claude_web::{ClaudeWeb, ClaudeWebAccountUsage},
+            account_usage::UnsupportedAccountUsage,
             codex::{CodexTokenEstimator, client::Codex},
         },
     },
     application::{Application, account_commands},
-    authentication::AuthClient,
+    authentication::{AuthClient, claude_web::ClaudeWebAuth},
     config::{self, Config},
     ports::llm_provider::ProviderRegistry,
 };
@@ -77,13 +76,12 @@ pub async fn login_claude_web(
     session: String,
     organization: Option<uuid::Uuid>,
 ) -> Result<Account> {
-    let auth_store = store.clone();
     account_commands::login_for(
         store,
         config::CLAUDE_WEB_PROVIDER.into(),
         name,
         async move {
-            let client = tokio::task::spawn_blocking(move || ClaudeWeb::new(auth_store)).await??;
+            let client = tokio::task::spawn_blocking(ClaudeWebAuth::new).await??;
             Ok(client.authenticate(session, organization).await?)
         },
     )
@@ -120,8 +118,8 @@ async fn account_usage_service(
         store,
         vec![
             Arc::new(implementation),
-            Arc::new(crate::adapters::outbound::agy::account_usage::AgyAccountUsage),
-            Arc::new(ClaudeWebAccountUsage),
+            Arc::new(UnsupportedAccountUsage("agy")),
+            Arc::new(UnsupportedAccountUsage(config::CLAUDE_WEB_PROVIDER)),
         ],
     ))
 }
@@ -170,7 +168,7 @@ pub async fn reset_quota(
 
 pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> AppState {
     let application = Application::new(store, config, providers, Arc::new(CodexTokenEstimator));
-    AppState::new(application, Arc::new(Anthropic))
+    AppState::new(application, Arc::new(Anthropic)).with_responses(Arc::new(Responses))
 }
 
 pub async fn use_provider(directory: &std::path::Path, provider: &str) -> Result<()> {
@@ -214,14 +212,6 @@ pub async fn serve(
     let codex =
         tokio::task::spawn_blocking(move || Codex::new(provider_store, provider_config)).await??;
     providers.register(Arc::new(codex));
-    let provider_store = store.clone();
-    let provider_config = Arc::new(config.clone());
-    let agy =
-        tokio::task::spawn_blocking(move || Agy::new(provider_store, provider_config)).await??;
-    providers.register(Arc::new(agy));
-    let provider_store = store.clone();
-    let claude_web = tokio::task::spawn_blocking(move || ClaudeWeb::new(provider_store)).await??;
-    providers.register(Arc::new(claude_web));
     providers.get(&config.default_provider)?;
     for policy in config.models.values() {
         if let Some(provider) = &policy.provider {

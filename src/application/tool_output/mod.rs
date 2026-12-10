@@ -25,7 +25,10 @@ pub(super) fn prepare(
     mut request: GenerationRequest,
     config: ToolResultCompactionConfig,
 ) -> GenerationRequest {
-    if !config.enabled || request.purpose == RequestPurpose::ActionReview {
+    if !config.enabled
+        || request.transcript.is_some()
+        || request.purpose == RequestPurpose::ActionReview
+    {
         return request;
     }
     for (message, block, replacement) in replacements(&request, config.previews) {
@@ -212,6 +215,7 @@ mod tests {
                 .collect::<String>(),
         );
         GenerationRequest {
+            transcript: None,
             purpose: RequestPurpose::Conversation,
             model: "synthetic".into(),
             system: String::new(),

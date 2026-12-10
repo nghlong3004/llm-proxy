@@ -1,5 +1,7 @@
 # Codex
 
+For Codex CLI as a **client** of the proxy, see [OpenAI Responses](responses.md).
+
 The native `codex` adapter routes Anthropic Messages requests to the Codex Responses
 backend with the selected ChatGPT subscription account.
 

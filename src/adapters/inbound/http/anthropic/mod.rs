@@ -1,5 +1,4 @@
 //! Anthropic Messages adapter. Client-specific field names stop at this boundary.
-pub mod sse;
 use crate::ports::protocol_adapter::ProtocolAdapter;
 use crate::{
     domain::error::{FailureKind, ProxyError},
@@ -151,6 +150,7 @@ impl ProtocolAdapter for Anthropic {
         if let ToolChoice::Named(name) = &tool_choice
             && !tools.iter().any(|tool| match tool {
                 Tool::Function { name: n, .. } | Tool::WebSearch { name: n, .. } => n == name,
+                _ => false,
             })
         {
             return Err(ProxyError::invalid(
@@ -202,6 +202,7 @@ impl ProtocolAdapter for Anthropic {
             })
             .transpose()?;
         Ok(GenerationRequest {
+            transcript: None,
             purpose: RequestPurpose::Conversation,
             model,
             system,
@@ -270,7 +271,7 @@ impl ProtocolAdapter for Anthropic {
                 ];
             }
             GenerationEvent::Ping => ("ping", json!({"type":"ping"})),
-            GenerationEvent::QuotaSnapshot(_) => return vec![],
+            GenerationEvent::QuotaSnapshot(_) | GenerationEvent::ItemDelta { .. } => return vec![],
         };
         vec![(name.into(), value)]
     }
@@ -300,13 +301,15 @@ fn stop_reason(reason: StopReason) -> &'static str {
         StopReason::EndTurn => "end_turn",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
-        StopReason::PauseTurn => "pause_turn",
+        StopReason::PauseTurn | StopReason::Incomplete => "pause_turn",
+        StopReason::ContentFiltered => "refusal",
         StopReason::Refusal => "refusal",
         StopReason::ModelContextWindowExceeded => "model_context_window_exceeded",
     }
 }
 pub fn content_json(content: &Content) -> Value {
     match content {
+        Content::Item(_) => Value::Null,
         Content::Text(text) => json!({"type":"text","text":text}),
         Content::Image { media_type, data } => {
             json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}})
