@@ -1,13 +1,28 @@
 //! Synchronous account lifecycle operations; callers offload blocking implementations.
 use crate::domain::{
     account::{
-        AccountCatalog, AccountSelector, AccountSnapshot, AccountStatus, Credential, SelectionError,
+        AccountCatalog, AccountIdentity, AccountSelector, AccountSnapshot, AccountStatus,
+        Credential, SelectionError,
     },
     account_usage::{ResetAttempt, UsageObservation},
 };
 use anyhow::Result;
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
+
+/// Account identity and the explicit provider selection revision at binding time.
+#[derive(Clone)]
+pub struct AccountAffinity {
+    pub identity: AccountIdentity,
+    pub manual_selection_revision: u64,
+}
+
+pub struct AffinitySelection {
+    pub account: AccountSnapshot,
+    /// `None` means this repository does not support affinity.
+    pub manual_selection_revision: Option<u64>,
+    pub preferred: bool,
+}
 
 pub trait InferenceAccountRepository: Send + Sync {
     fn list(&self) -> Result<AccountCatalog>;
@@ -18,6 +33,33 @@ pub trait InferenceAccountRepository: Send + Sync {
         excluded: &HashSet<String>,
         time: u64,
     ) -> Result<AccountSnapshot, SelectionError>;
+    /// Prefer only an eligible, exact generation at the current manual selection revision.
+    /// Returning a preferred account must not change ordinary provider selection.
+    fn select_with_affinity_at(
+        &self,
+        provider: &str,
+        excluded: &HashSet<String>,
+        time: u64,
+        _affinity: Option<&AccountAffinity>,
+    ) -> Result<AffinitySelection, SelectionError> {
+        self.select_for_provider_at(provider, excluded, time)
+            .map(|account| AffinitySelection {
+                account,
+                manual_selection_revision: None,
+                preferred: false,
+            })
+    }
+    /// Attempt best-effort publication without waiting for the registry lock. Invoke
+    /// `publish` under the lock only for the selected, still-eligible account revision.
+    /// The callback must not access the repository or do I/O.
+    fn publish_if_affinity_eligible(
+        &self,
+        _affinity: &AccountAffinity,
+        _status_revision: u64,
+        _publish: &mut dyn FnMut(),
+    ) -> Result<()> {
+        Ok(())
+    }
     fn record_usage(&self, id: &str, generation: &str, usage: Value) -> Result<()>;
     fn mark_quota_at(&self, id: &str, generation: &str, reset_at: u64, time: u64) -> Result<()>;
     fn mark_needs_login(&self, id: &str, generation: &str) -> Result<()>;

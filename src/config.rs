@@ -13,9 +13,8 @@ pub const DEFAULT_CODEX_EFFORT: crate::domain::ReasoningEffort =
 pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const CODEX_ACCOUNT_ENDPOINT: &str = "https://chatgpt.com/backend-api";
 pub const CLAUDE_WEB_PROVIDER: &str = "claude-web";
-pub const PROVIDERS: &[&str] = &["codex", "agy", CLAUDE_WEB_PROVIDER];
-pub const CLAUDE_WEB_ENDPOINT: &str = "https://api.anthropic.com/";
-pub const AGY_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
+/// Providers available for inference; legacy account types are managed separately.
+pub const PROVIDERS: &[&str] = &["codex"];
 pub const BUILTIN_MODELS: &[&str] = &[
     "gpt-5.2",
     "gpt-5.3-codex",
@@ -38,6 +37,29 @@ pub const BUILTIN_MODELS: &[&str] = &[
 type ProviderMappings = BTreeMap<String, String>;
 type InboundMappings = BTreeMap<String, ProviderMappings>;
 
+fn is_retired_provider(provider: &str) -> bool {
+    matches!(provider, "agy" | CLAUDE_WEB_PROVIDER)
+}
+
+fn deserialize_model_mappings<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, InboundMappings>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut mappings = BTreeMap::<String, InboundMappings>::deserialize(deserializer)?;
+    // Older sample files included all providers. Retain Codex mappings without advertising
+    // inputs or targets that were only mapped to retired inference adapters.
+    mappings.retain(|_, group| {
+        group.retain(|_, targets| {
+            targets.retain(|provider, _| !is_retired_provider(provider));
+            !targets.is_empty()
+        });
+        !group.is_empty()
+    });
+    Ok(mappings)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -46,17 +68,26 @@ pub struct Config {
     pub default_provider: String,
     pub aliases: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelPolicy>,
+    #[serde(deserialize_with = "deserialize_model_mappings")]
     pub model_mappings: BTreeMap<String, InboundMappings>,
     pub listen_address: IpAddr,
     #[serde(alias = "port")]
     pub listen_port: u16,
     pub codex_endpoint: String,
     pub codex_account_endpoint: String,
-    pub agy_endpoint: String,
-    pub agy_max_output_tokens: u32,
-    pub agy_thinking_budget: u32,
+    // Parse older configuration files without applying or re-serializing AGY tuning.
+    #[doc(hidden)]
+    #[serde(rename = "agy_endpoint", skip_serializing)]
+    pub ignored_agy_endpoint: serde::de::IgnoredAny,
+    #[doc(hidden)]
+    #[serde(rename = "agy_max_output_tokens", skip_serializing)]
+    pub ignored_agy_max_output_tokens: serde::de::IgnoredAny,
+    #[doc(hidden)]
+    #[serde(rename = "agy_thinking_budget", skip_serializing)]
+    pub ignored_agy_thinking_budget: serde::de::IgnoredAny,
     pub log_level: String,
     pub auto_review: AutoReviewConfig,
+    pub recovery: RecoveryConfig,
     pub tool_result_compaction: ToolResultCompactionConfig,
 }
 impl Default for Config {
@@ -71,11 +102,12 @@ impl Default for Config {
             listen_port: 18765,
             codex_endpoint: CODEX_ENDPOINT.into(),
             codex_account_endpoint: CODEX_ACCOUNT_ENDPOINT.into(),
-            agy_endpoint: AGY_ENDPOINT.into(),
-            agy_max_output_tokens: 40960,
-            agy_thinking_budget: 32000,
+            ignored_agy_endpoint: serde::de::IgnoredAny,
+            ignored_agy_max_output_tokens: serde::de::IgnoredAny,
+            ignored_agy_thinking_budget: serde::de::IgnoredAny,
             log_level: "info".into(),
             auto_review: AutoReviewConfig::default(),
+            recovery: RecoveryConfig::default(),
             tool_result_compaction: ToolResultCompactionConfig::default(),
         }
     }
@@ -92,6 +124,53 @@ impl Default for AutoReviewConfig {
         Self {
             provider: None,
             model: Some("gpt-6-luna".into()),
+        }
+    }
+}
+
+/// Hard request bounds, separate from any per-provider timeout or idle limits.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecoveryConfig {
+    pub max_account_selections: usize,
+    pub max_inference_dispatches: usize,
+    pub pre_output_timeout_seconds: u64,
+}
+
+impl RecoveryConfig {
+    const MAX_SELECTIONS: usize = 64;
+    const MAX_DISPATCHES: usize = 128;
+    const MAX_TIMEOUT_SECONDS: u64 = 3600;
+
+    fn validate(self) -> Result<()> {
+        if !(1..=Self::MAX_SELECTIONS).contains(&self.max_account_selections) {
+            bail!(
+                "recovery.max_account_selections must be 1–{}",
+                Self::MAX_SELECTIONS
+            );
+        }
+        if !(1..=Self::MAX_DISPATCHES).contains(&self.max_inference_dispatches) {
+            bail!(
+                "recovery.max_inference_dispatches must be 1–{}",
+                Self::MAX_DISPATCHES
+            );
+        }
+        if !(1..=Self::MAX_TIMEOUT_SECONDS).contains(&self.pre_output_timeout_seconds) {
+            bail!(
+                "recovery.pre_output_timeout_seconds must be 1–{}",
+                Self::MAX_TIMEOUT_SECONDS
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            max_account_selections: Self::MAX_SELECTIONS,
+            max_inference_dispatches: Self::MAX_DISPATCHES,
+            pre_output_timeout_seconds: 300,
         }
     }
 }
@@ -125,6 +204,7 @@ impl Config {
         self.log_level
             .parse::<tracing::level_filters::LevelFilter>()
             .context("Invalid log_level; use off, error, warn, info, debug or trace")?;
+        self.recovery.validate()?;
         let model = self
             .default_model
             .as_deref()
@@ -134,22 +214,11 @@ impl Config {
         }
         validate_endpoint(&self.codex_endpoint)?;
         validate_endpoint(&self.codex_account_endpoint)?;
-        validate_endpoint(&self.agy_endpoint)?;
-        if self.default_provider.trim().is_empty() {
-            bail!("default_provider cannot be empty");
-        }
-        if !(1..=65536).contains(&self.agy_max_output_tokens)
-            || self.agy_thinking_budget >= self.agy_max_output_tokens
-        {
-            bail!("agy_max_output_tokens must be 1–65536 and greater than agy_thinking_budget");
-        }
-        for policy in self.models.values() {
-            if policy
-                .provider
-                .as_ref()
-                .is_some_and(|provider| provider.trim().is_empty())
-            {
-                bail!("Model provider cannot be empty");
+        validate_route_provider(&self.default_provider).context("Invalid default_provider")?;
+        for (model, policy) in &self.models {
+            if let Some(provider) = &policy.provider {
+                validate_route_provider(provider)
+                    .with_context(|| format!("Invalid provider for model '{model}'"))?;
             }
         }
         if self.listen_port == 0 {
@@ -179,10 +248,8 @@ impl Config {
                 }
             }
         }
-        if let Some(provider) = &self.auto_review.provider
-            && provider.trim().is_empty()
-        {
-            bail!("auto_review.provider cannot be empty");
+        if let Some(provider) = &self.auto_review.provider {
+            validate_route_provider(provider).context("Invalid auto_review.provider")?;
         }
         if let Some(model) = &self.auto_review.model {
             if model.trim().is_empty() {
@@ -366,6 +433,16 @@ impl Config {
         models
     }
 }
+fn validate_route_provider(provider: &str) -> Result<()> {
+    if provider.trim().is_empty() {
+        bail!("Provider cannot be empty");
+    }
+    if is_retired_provider(provider) {
+        bail!("Inference provider '{provider}' was removed; use Codex");
+    }
+    Ok(())
+}
+
 fn base_model(id: &str) -> &str {
     id.strip_suffix("-ultrafast")
         .or_else(|| id.strip_suffix("-fast"))
@@ -414,6 +491,35 @@ pub fn validate_endpoint(endpoint: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_config_defaults_and_rejects_unbounded_settings() {
+        let with_defaults: Config = toml::from_str("default_model = 'gpt-6.1-sol'").unwrap();
+        with_defaults.validate().unwrap();
+        assert_eq!(with_defaults.recovery.max_account_selections, 64);
+        assert_eq!(with_defaults.recovery.max_inference_dispatches, 128);
+        assert_eq!(with_defaults.recovery.pre_output_timeout_seconds, 300);
+        for (name, upper) in [
+            ("max_account_selections", 64),
+            ("max_inference_dispatches", 128),
+            ("pre_output_timeout_seconds", 3600),
+        ] {
+            for value in [0, upper + 1] {
+                let configured: Config = toml::from_str(&format!(
+                    "default_model = 'gpt-6.1-sol'\n[recovery]\n{name} = {value}"
+                ))
+                .unwrap();
+                assert!(
+                    configured
+                        .validate()
+                        .unwrap_err()
+                        .to_string()
+                        .contains(name)
+                );
+            }
+        }
+    }
+
     #[test]
     fn aliases_use_selected_default_and_unknown_models_do_not_fall_back() {
         let c = Config {

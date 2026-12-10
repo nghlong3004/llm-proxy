@@ -2,7 +2,7 @@
 mod rotation;
 pub use rotation::RotatingFile;
 
-use crate::domain::{Usage, error::ProxyError};
+use crate::domain::{StopReason, Usage, error::ProxyError};
 use anyhow::{Context, Result};
 use std::{
     io::{self, Write},
@@ -52,28 +52,44 @@ pub(crate) struct RequestLog {
     pub id: String,
     started: Instant,
     finished: bool,
+    route: &'static str,
+    first_semantic_ms: Option<u128>,
 }
 
 impl RequestLog {
-    pub fn new(id: String) -> Self {
+    pub fn for_route(id: String, route: &'static str) -> Self {
         Self {
             id,
             started: Instant::now(),
             finished: false,
+            route,
+            first_semantic_ms: None,
         }
     }
 
-    pub fn complete(&mut self, usage: &Usage) {
+    pub fn commit(&mut self) {
+        self.first_semantic_ms
+            .get_or_insert_with(|| self.started.elapsed().as_millis());
+    }
+
+    pub fn finish(&mut self, usage: &Usage, reason: &StopReason) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
-        tracing::info!(request_id = %self.id, elapsed_ms = self.started.elapsed().as_millis(),
+        tracing::info!(request_id = %self.id, route = self.route, elapsed_ms = self.started.elapsed().as_millis(),
+            first_semantic_ms = self.first_semantic_ms, committed = self.first_semantic_ms.is_some(),
             input_tokens = usage.input, output_tokens = usage.output,
             cached_tokens = usage.cached, reasoning_tokens = usage.reasoning,
-            event = "request_completed");
+            event = if reason.incomplete() { "request_incomplete" } else { "request_completed" });
     }
 
     pub fn fail(&mut self, error: &ProxyError) {
+        if self.finished {
+            return;
+        }
         self.finished = true;
-        tracing::warn!(request_id = %self.id, elapsed_ms = self.started.elapsed().as_millis(),
+        tracing::warn!(request_id = %self.id, route = self.route, first_semantic_ms = self.first_semantic_ms, committed = self.first_semantic_ms.is_some(), elapsed_ms = self.started.elapsed().as_millis(),
             kind = ?error.kind, error_code = error.code, status = error.status, retry_after = error.retry_after,
             upstream_status = error.upstream_status, upstream_parameter = error.upstream_parameter,
             event = "request_failed");
@@ -83,7 +99,7 @@ impl RequestLog {
 impl Drop for RequestLog {
     fn drop(&mut self) {
         if !self.finished {
-            tracing::info!(request_id = %self.id, elapsed_ms = self.started.elapsed().as_millis(),
+            tracing::info!(request_id = %self.id, route = self.route, first_semantic_ms = self.first_semantic_ms, committed = self.first_semantic_ms.is_some(), elapsed_ms = self.started.elapsed().as_millis(),
                 event = "request_cancelled");
         }
     }
@@ -118,15 +134,18 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            let mut completed = RequestLog::new("completed-id".into());
-            completed.complete(&Usage {
-                input: 9,
-                output: 3,
-                ..Default::default()
-            });
-            let mut failed = RequestLog::new("failed-id".into());
+            let mut completed = RequestLog::for_route("completed-id".into(), "test");
+            completed.finish(
+                &Usage {
+                    input: 9,
+                    output: 3,
+                    ..Default::default()
+                },
+                &StopReason::EndTurn,
+            );
+            let mut failed = RequestLog::for_route("failed-id".into(), "test");
             failed.fail(&ProxyError::invalid("PROMPT_TOKEN_REASONING_SECRET"));
-            let _cancelled = RequestLog::new("cancelled-id".into());
+            let _cancelled = RequestLog::for_route("cancelled-id".into(), "test");
         });
         let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(!text.contains("PROMPT_TOKEN_REASONING_SECRET"));

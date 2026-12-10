@@ -1,52 +1,109 @@
 //! Account failover policy, independent of HTTP delivery.
-use super::{Application, WorkPermit};
+use super::{
+    Application, WorkPermit,
+    session_affinity::{Observation, SelectedAccount, SelectedAffinity},
+};
 use crate::{
+    config::RecoveryConfig,
     domain::error::{FailureKind, ProxyError},
     domain::*,
     domain::{account::AccountSnapshot, time::now},
-    ports::request_routing::RequestRoute,
+    ports::{
+        llm_provider::{DispatchBudget, recovery_deadline_error},
+        request_routing::RequestRoute,
+    },
 };
 use futures_util::StreamExt;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{Instant, Sleep},
+};
 
-pub fn generate(
+pub(super) struct RecoveryBudget {
+    pub(super) deadline: Instant,
+    max_selections: usize,
+    dispatches: DispatchBudget,
+}
+
+impl RecoveryBudget {
+    pub(super) fn new(config: RecoveryConfig) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(config.pre_output_timeout_seconds);
+        Self {
+            deadline,
+            max_selections: config.max_account_selections,
+            dispatches: DispatchBudget::new(config.max_inference_dispatches, deadline),
+        }
+    }
+}
+
+pub(super) async fn await_step<T>(
+    work: impl Future<Output = T>,
+    shutdown: &mut watch::Receiver<bool>,
+    deadline: Pin<&mut Sleep>,
+    committed: bool,
+) -> Result<T, ProxyError> {
+    if *shutdown.borrow() {
+        return Err(shutdown_error());
+    }
+    if !committed && Instant::now() >= deadline.deadline() {
+        return Err(recovery_deadline_error());
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => Err(shutdown_error()),
+        _ = deadline, if !committed => Err(recovery_deadline_error()),
+        result = work => Ok(result),
+    }
+}
+
+pub(super) fn generate(
     state: Application,
     request: Arc<GenerationRequest>,
     context: RequestContext,
-    first_account: AccountSnapshot,
+    first_account: SelectedAccount,
     permit: WorkPermit,
     route: Arc<RequestRoute>,
+    budget: RecoveryBudget,
 ) -> EventStream {
     Box::pin(async_stream::stream! {
         let mut first_account = Some(first_account);
+        let mut retry_affinity = None;
         let mut excluded = HashSet::new();
-        let mut committed = false;
         let mut shutdown = state.shutdown.subscribe();
+        let deadline = tokio::time::sleep_until(budget.deadline);
+        tokio::pin!(deadline);
 
-        for _ in 0..64 {
+        for selection in 1..=budget.max_selections {
             if *shutdown.borrow() {
                 yield Err(shutdown_error());
                 return;
             }
-            let account = if let Some(account) = first_account.take() {
+            if let Err(error) = budget.dispatches.check_available() {
+                yield Err(error);
+                return;
+            }
+            let SelectedAccount { account, mut affinity } = if let Some(account) = first_account.take() {
                 account
             } else {
                 let store = state.store.clone();
                 let skip = excluded.clone();
                 let provider_name = route.provider.clone();
                 let preparation_permit = permit.clone();
-                let selection = tokio::task::spawn_blocking(move || {
-                    let _permit = preparation_permit;
-                    store.select_for_provider_at(&provider_name, &skip, now())
-                }).await;
-                match selection {
+                let observation = retry_affinity.take();
+                let work = async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = preparation_permit;
+                        SelectedAccount::select(store.as_ref(), &provider_name, &skip, observation)
+                    })
+                    .await
+                    .map_err(|_| ProxyError::storage())?
+                    .map_err(ProxyError::from)
+                };
+                match await_step(work, &mut shutdown, deadline.as_mut(), false).await {
                     Ok(Ok(account)) => account,
-                    Ok(Err(error)) => {
-                        yield Err(error.into());
-                        return;
-                    }
-                    Err(_) => {
-                        yield Err(ProxyError::storage());
+                    Ok(Err(error)) | Err(error) => {
+                        yield Err(error);
                         return;
                     }
                 }
@@ -59,152 +116,331 @@ pub fn generate(
                     return;
                 }
             };
-            tracing::debug!(
-                request_id = %context.request_id,
-                account_id = %account.id,
-                provider = provider.name(),
-                routed_model = %route.model,
-                request_purpose = request.purpose.as_str(),
-                event = "provider_attempt"
+            let mut log = AttemptLog::new(
+                &context.request_id, &account.id, &route, request.purpose, selection,
+                &budget.dispatches,
             );
-
-            let attempt = tokio::select! {
-                result = provider.generate(
-                    request.clone(),
-                    route.clone(),
-                    account.identity(),
-                    context.clone(),
-                ) => result,
-                _ = shutdown.changed() => {
-                    yield Err(shutdown_error());
-                    return;
-                }
+            let start = async {
+                provider.generate_budgeted(
+                    request.clone(), route.clone(), account.identity(), context.clone(),
+                    budget.dispatches.clone(),
+                ).await
             };
-            let mut stream = match attempt {
-                Ok(stream) => stream,
-                Err(error) => {
+            let error = match await_step(start, &mut shutdown, deadline.as_mut(), false).await {
+                Ok(Ok(mut stream)) => loop {
+                    let next = await_step(
+                        stream.next(), &mut shutdown, deadline.as_mut(), log.committed(),
+                    ).await;
+                    match next {
+                        Ok(Some(Ok(GenerationEvent::QuotaSnapshot(usage)))) => {
+                            let store = state.store.clone();
+                            let id = account.id.clone();
+                            let generation = account.generation.clone();
+                            let preparation_permit = permit.clone();
+                            let save = async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let _permit = preparation_permit;
+                                    store.record_usage(&id, &generation, usage)
+                                }).await
+                            };
+                            match await_step(
+                                save, &mut shutdown, deadline.as_mut(), log.committed(),
+                            ).await {
+                                Ok(Ok(Ok(()))) => {},
+                                Ok(_) => break ProxyError::storage(),
+                                Err(error) => break error,
+                            }
+                        }
+                        Ok(Some(Ok(event))) => {
+                            if event.commits_generation() {
+                                log.commit();
+                            }
+                            if let GenerationEvent::Finish { reason, .. } = &event {
+                                if matches!(reason, StopReason::EndTurn | StopReason::ToolUse)
+                                    && let Some(affinity) = affinity.take()
+                                {
+                                    // Optional post-completion bookkeeping does not spend dispatch
+                                    // budget or turn an observed success into a failure.
+                                    let _ = await_step(
+                                        affinity.publish(state.store.clone(), &account, permit.clone()),
+                                        &mut shutdown,
+                                        deadline.as_mut(),
+                                        true,
+                                    ).await;
+                                }
+                                let outcome = if reason.incomplete() {
+                                    "incomplete"
+                                } else {
+                                    "completed"
+                                };
+                                log.finish(outcome, None);
+                                yield Ok(event);
+                                return;
+                            }
+                            yield Ok(event);
+                        }
+                        Ok(Some(Err(error))) | Err(error) => break error,
+                        Ok(None) => break ProxyError::protocol(
+                            "Provider ended before reporting completion",
+                        ),
+                    }
+                },
+                Ok(Err(error)) | Err(error) => error,
+            };
+            let failure = match await_step(
+                handle_failure(&state, &account, &error, affinity, permit.clone()),
+                &mut shutdown,
+                deadline.as_mut(),
+                log.committed(),
+            ).await {
+                Ok(Ok(FailureAction::Reselect(observation))) if !log.committed() => {
+                    retry_affinity = observation;
                     if error.kind == FailureKind::AccountChanged {
                         excluded.remove(&account.id);
                     }
-                    let recovery = handle_failure(
-                        &state, &account, &error, committed, &context.request_id, permit.clone(),
-                    ).await;
-                    match recovery {
-                        Ok(true) => continue,
-                        Ok(false) => yield Err(error),
-                        Err(storage) => yield Err(storage),
+                    let exhausted = if selection == budget.max_selections {
+                        Some(selection_limit_error())
+                    } else {
+                        budget.dispatches.check_available().err()
+                    };
+                    if let Some(exhausted) = exhausted {
+                        log.finish("recovery_stopped", Some(&exhausted));
+                        yield Err(exhausted);
+                        return;
                     }
-                    return;
+                    log.finish("reselect", Some(&error));
+                    continue;
                 }
+                Ok(Ok(_)) => error,
+                Ok(Err(terminal)) | Err(terminal) => terminal,
             };
-            let mut retry = false;
-            loop {
-                let event = tokio::select! {
-                    event = stream.next() => event,
-                    _ = shutdown.changed() => {
-                        yield Err(shutdown_error());
-                        return;
-                    }
-                };
-                match event {
-                    Some(Ok(GenerationEvent::QuotaSnapshot(usage))) => {
-                        let store = state.store.clone();
-                        let id = account.id.clone();
-                        let generation = account.generation.clone();
-                        let preparation_permit = permit.clone();
-                        let saved = tokio::task::spawn_blocking(move || {
-                            let _permit = preparation_permit;
-                            store.record_usage(&id, &generation, usage)
-                        }).await;
-                        if !matches!(saved, Ok(Ok(()))) {
-                            yield Err(ProxyError::storage());
-                            return;
-                        }
-                    }
-                    Some(Ok(event)) => {
-                        let finished = matches!(event, GenerationEvent::Finish { .. });
-                        if !matches!(event, GenerationEvent::Ping) {
-                            committed = true;
-                        }
-                        yield Ok(event);
-                        if finished {
-                            return;
-                        }
-                    }
-                    Some(Err(error)) => {
-                        let recovery = handle_failure(
-                            &state, &account, &error, committed, &context.request_id, permit.clone(),
-                        ).await;
-                        match recovery {
-                            Ok(true) => retry = true,
-                            Ok(false) => yield Err(error),
-                            Err(storage) => yield Err(storage),
-                        }
-                        break;
-                    }
-                    None => {
-                        yield Err(ProxyError::protocol("Provider ended before reporting completion"));
-                        return;
-                    }
-                }
-            }
-            if !retry {
-                return;
-            }
+            log.finish("failed", Some(&failure));
+            yield Err(failure);
+            return;
         }
-        yield Err(ProxyError::new(
-            429,
-            FailureKind::RateLimit,
-            "Account failover attempt limit reached",
-        ));
+        yield Err(selection_limit_error());
     })
+}
+
+enum FailureAction {
+    Stop,
+    Reselect(Option<Observation>),
 }
 
 async fn handle_failure(
     state: &Application,
     account: &AccountSnapshot,
     error: &ProxyError,
-    committed: bool,
-    request_id: &str,
+    affinity: Option<SelectedAffinity>,
     permit: WorkPermit,
-) -> Result<bool, ProxyError> {
+) -> Result<FailureAction, ProxyError> {
+    let kind = error.kind.clone();
+    if !matches!(
+        kind,
+        FailureKind::Quota { .. } | FailureKind::Authentication | FailureKind::AccountChanged
+    ) {
+        return Ok(FailureAction::Stop);
+    }
+    if kind == FailureKind::AccountChanged && affinity.is_none() {
+        return Ok(FailureAction::Reselect(None));
+    }
     let store = state.store.clone();
     let id = account.id.clone();
     let generation = account.generation.clone();
-    let retry = if let Some(reset) = error.quota_reset() {
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.mark_quota_at(&id, &generation, reset, now())
-        })
-        .await
-        .map_err(|_| ProxyError::storage())?
+    let observation = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match kind {
+            FailureKind::Quota { reset_at } => {
+                store.mark_quota_at(&id, &generation, reset_at, now())
+            }
+            FailureKind::Authentication => store.mark_needs_login(&id, &generation),
+            _ => Ok(()),
+        }
         .map_err(|_| ProxyError::storage())?;
-        true
-    } else if error.kind == FailureKind::Authentication {
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.mark_needs_login(&id, &generation)
-        })
-        .await
-        .map_err(|_| ProxyError::storage())?
-        .map_err(|_| ProxyError::storage())?;
-        true
-    } else {
-        error.kind == FailureKind::AccountChanged
-    };
-    tracing::warn!(
-        request_id,
-        account_id = %account.id,
-        kind = ?error.kind,
-        error_code = error.code,
-        committed,
-        upstream_status = error.upstream_status,
-        upstream_parameter = error.upstream_parameter,
-        retry = retry && !committed,
-        event = "upstream_failure"
-    );
-    Ok(retry && !committed)
+        Ok::<_, ProxyError>(affinity.map(SelectedAffinity::invalidate))
+    })
+    .await
+    .map_err(|_| ProxyError::storage())??;
+    Ok(FailureAction::Reselect(observation))
 }
-fn shutdown_error() -> ProxyError {
+
+fn selection_limit_error() -> ProxyError {
+    ProxyError::new(
+        429,
+        FailureKind::RateLimit,
+        "Account failover attempt limit reached",
+    )
+    .with_code("account_selection_limit")
+}
+
+pub(super) fn shutdown_error() -> ProxyError {
     ProxyError::new(503, FailureKind::Upstream, "Proxy is shutting down")
+        .with_code("proxy_shutting_down")
+}
+
+/// Only sinks metadata explicitly; never formats provider errors or request contents.
+struct AttemptLog<'a> {
+    request_id: &'a str,
+    account_id: &'a str,
+    route: &'a RequestRoute,
+    purpose: RequestPurpose,
+    selection: usize,
+    budget: &'a DispatchBudget,
+    dispatches_before: usize,
+    started: Instant,
+    committed_after: Option<Duration>,
+    finished: bool,
+}
+
+impl<'a> AttemptLog<'a> {
+    fn new(
+        request_id: &'a str,
+        account_id: &'a str,
+        route: &'a RequestRoute,
+        purpose: RequestPurpose,
+        selection: usize,
+        budget: &'a DispatchBudget,
+    ) -> Self {
+        Self {
+            request_id,
+            account_id,
+            route,
+            purpose,
+            selection,
+            budget,
+            dispatches_before: budget.used(),
+            started: Instant::now(),
+            committed_after: None,
+            finished: false,
+        }
+    }
+
+    fn committed(&self) -> bool {
+        self.committed_after.is_some()
+    }
+
+    fn commit(&mut self) {
+        if !self.committed() {
+            self.committed_after = Some(self.started.elapsed());
+        }
+    }
+
+    fn finish(&mut self, outcome: &'static str, error: Option<&ProxyError>) {
+        self.finished = true;
+        self.emit(outcome, error);
+    }
+
+    fn emit(&self, outcome: &'static str, error: Option<&ProxyError>) {
+        let dispatches = self.budget.used();
+        tracing::info!(
+            event = "provider_attempt_finished",
+            request_id = self.request_id,
+            account_id = self.account_id,
+            provider = self.route.provider,
+            routed_model = self.route.model,
+            request_purpose = self.purpose.as_str(),
+            selection = self.selection,
+            attempt_dispatches = dispatches - self.dispatches_before,
+            request_dispatches = dispatches,
+            elapsed_ms = self.started.elapsed().as_millis(),
+            committed = self.committed(),
+            time_to_commit_ms = self.committed_after.map(|elapsed| elapsed.as_millis()),
+            outcome,
+            kind = error.map(|error| tracing::field::debug(&error.kind)),
+            error_code = error.map(|error| error.code),
+            upstream_status = error.and_then(|error| error.upstream_status),
+            upstream_parameter = error.and_then(|error| error.upstream_parameter),
+        );
+    }
+}
+
+impl Drop for AttemptLog<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.emit("cancelled", None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::request_routing::RouteOptions;
+    use std::{io, sync::Mutex};
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn attempt_records_emit_once_with_only_allowlisted_metadata() {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let budget = DispatchBudget::new(2, Instant::now() + Duration::from_secs(10));
+            let route = RequestRoute {
+                provider: "synthetic".into(),
+                model: "synthetic-model".into(),
+                options: RouteOptions::Standard,
+            };
+            let mut failed = AttemptLog::new(
+                "synthetic-request",
+                "synthetic-account",
+                &route,
+                RequestPurpose::Conversation,
+                1,
+                &budget,
+            );
+            budget.spend().unwrap();
+            failed.finish(
+                "reselect",
+                Some(&ProxyError::new(
+                    401,
+                    FailureKind::Authentication,
+                    "SECRET_ERROR_PAYLOAD",
+                )),
+            );
+            let mut cancelled = AttemptLog::new(
+                "synthetic-request",
+                "synthetic-account",
+                &route,
+                RequestPurpose::Conversation,
+                2,
+                &budget,
+            );
+            budget.spend().unwrap();
+            cancelled.commit();
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("SECRET_ERROR_PAYLOAD"));
+        let records: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        let failed = &records[0]["fields"];
+        let cancelled = &records[1]["fields"];
+        assert_eq!(failed["outcome"], "reselect");
+        assert_eq!(failed["error_code"], "account_authentication_failed");
+        assert_eq!(failed["committed"], false);
+        assert_eq!(failed["request_dispatches"], 1);
+        assert_eq!(cancelled["outcome"], "cancelled");
+        assert_eq!(cancelled["committed"], true);
+        assert_eq!(cancelled["attempt_dispatches"], 1);
+        assert_eq!(cancelled["request_dispatches"], 2);
+    }
 }

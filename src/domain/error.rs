@@ -102,7 +102,7 @@ impl From<crate::domain::account::SelectionError> for ProxyError {
             crate::domain::account::SelectionError::NoAccounts => Self::new(
                 503,
                 FailureKind::NoAccounts,
-                "No usable account. Run: llm-proxy accounts add PROVIDER --name NAME (codex, agy, or claude-web)",
+                "No usable account. Run: llm-proxy accounts add codex --name NAME",
             ),
             crate::domain::account::SelectionError::Storage(_) => Self::storage(),
         }

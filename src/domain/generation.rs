@@ -4,6 +4,7 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     System,
+    Developer,
     User,
     Assistant,
 }
@@ -37,7 +38,56 @@ pub enum Content {
         id: String,
         results: Value,
     },
+    Item(Box<TranscriptItem>),
 }
+
+/// An ordered transcript item whose identity cannot be reduced to an individual content block.
+#[derive(Clone, Debug)]
+pub enum TranscriptItem {
+    Message {
+        id: Option<String>,
+        parts: Vec<MessagePart>,
+    },
+    Call {
+        item_id: Option<String>,
+        call_id: String,
+        name: String,
+        input: ToolInput,
+    },
+    Result {
+        item_id: Option<String>,
+        call_id: String,
+        custom: bool,
+        output: String,
+    },
+    Reasoning {
+        id: Option<String>,
+        summary: Vec<String>,
+        signature: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum MessagePart {
+    Text(String),
+    Refusal(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum ToolInput {
+    Function(String),
+    Custom(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemDeltaKind {
+    Text,
+    Refusal,
+    Summary,
+    Function,
+    Custom,
+}
+
 pub(crate) const MAX_GENERATED_BYTES: usize = 16 * 1024 * 1024;
 
 impl Content {
@@ -86,6 +136,7 @@ impl Content {
                     .saturating_add(summary.capacity())
                     .saturating_add(signature.as_ref().map_or(0, String::capacity));
             }
+            Self::Item(item) => bytes = bytes.saturating_add(item.retained_bytes()),
             Self::HostedResult { id, results } => {
                 bytes = bytes
                     .saturating_add(id.capacity())
@@ -93,6 +144,122 @@ impl Content {
             }
         }
         check_retained_bytes(bytes)
+    }
+}
+
+impl TranscriptItem {
+    fn retained_bytes(&self) -> usize {
+        let optional = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        std::mem::size_of::<Self>().saturating_add(match self {
+            Self::Message { id, parts } => parts.iter().fold(optional(id), |bytes, part| {
+                let (MessagePart::Text(text) | MessagePart::Refusal(text)) = part;
+                bytes
+                    .saturating_add(std::mem::size_of::<MessagePart>())
+                    .saturating_add(text.capacity())
+            }),
+            Self::Call {
+                item_id,
+                call_id,
+                name,
+                input,
+            } => {
+                let (ToolInput::Function(text) | ToolInput::Custom(text)) = input;
+                optional(item_id)
+                    .saturating_add(call_id.capacity())
+                    .saturating_add(name.capacity())
+                    .saturating_add(text.capacity())
+            }
+            Self::Result {
+                item_id,
+                call_id,
+                output,
+                ..
+            } => optional(item_id)
+                .saturating_add(call_id.capacity())
+                .saturating_add(output.capacity()),
+            Self::Reasoning {
+                id,
+                summary,
+                signature,
+            } => summary.iter().fold(
+                optional(id).saturating_add(optional(signature)),
+                |bytes, text| {
+                    bytes
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(text.capacity())
+                },
+            ),
+        })
+    }
+
+    pub(crate) fn append_delta(
+        &mut self,
+        part: usize,
+        kind: ItemDeltaKind,
+        text: &str,
+    ) -> Result<(), ProxyError> {
+        let invalid = || ProxyError::protocol("Item delta does not match its content");
+        let value = match (self, kind) {
+            (Self::Message { parts, .. }, ItemDeltaKind::Text | ItemDeltaKind::Refusal) => {
+                if part == parts.len() && part < 4096 {
+                    parts.push(if kind == ItemDeltaKind::Text {
+                        MessagePart::Text(String::new())
+                    } else {
+                        MessagePart::Refusal(String::new())
+                    });
+                }
+                match (parts.get_mut(part), kind) {
+                    (Some(MessagePart::Text(value)), ItemDeltaKind::Text)
+                    | (Some(MessagePart::Refusal(value)), ItemDeltaKind::Refusal) => value,
+                    _ => return Err(invalid()),
+                }
+            }
+            (Self::Reasoning { summary, .. }, ItemDeltaKind::Summary) => {
+                if part == summary.len() && part < 4096 {
+                    summary.push(String::new());
+                }
+                summary.get_mut(part).ok_or_else(invalid)?
+            }
+            (
+                Self::Call {
+                    input: ToolInput::Function(value),
+                    ..
+                },
+                ItemDeltaKind::Function,
+            )
+            | (
+                Self::Call {
+                    input: ToolInput::Custom(value),
+                    ..
+                },
+                ItemDeltaKind::Custom,
+            ) if part == 0 => value,
+            _ => return Err(invalid()),
+        };
+        value.push_str(text);
+        Ok(())
+    }
+
+    pub(crate) fn validate_output(&self) -> Result<(), ProxyError> {
+        match self {
+            Self::Call {
+                input: ToolInput::Function(value),
+                ..
+            } => {
+                json_argument_bytes(value)?;
+                if !serde_json::from_str::<Value>(value).is_ok_and(|v| v.is_object()) {
+                    return Err(ProxyError::protocol("Invalid function arguments"));
+                }
+            }
+            Self::Call {
+                input: ToolInput::Custom(value),
+                ..
+            } if value.is_empty() => {
+                return Err(ProxyError::protocol("Missing custom tool input"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -178,6 +345,17 @@ pub enum Tool {
         description: String,
         parameters: Value,
     },
+    FunctionSpec {
+        name: String,
+        description: Option<String>,
+        parameters: Option<Value>,
+        strict: Option<bool>,
+    },
+    Custom {
+        name: String,
+        description: Option<String>,
+        grammar: Option<Grammar>,
+    },
     WebSearch {
         name: String,
         allowed_domains: Vec<String>,
@@ -244,7 +422,22 @@ impl std::str::FromStr for ReasoningEffort {
     }
 }
 #[derive(Clone, Debug)]
+pub struct Grammar {
+    pub syntax: String,
+    pub definition: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptOptions {
+    pub encrypted_reasoning: bool,
+    pub reasoning_summary: Option<String>,
+    pub verbosity: Option<String>,
+    pub cache_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct GenerationRequest {
+    pub transcript: Option<TranscriptOptions>,
     pub purpose: RequestPurpose,
     pub model: String,
     pub system: String,
@@ -274,6 +467,20 @@ pub enum StopReason {
     PauseTurn,
     Refusal,
     ModelContextWindowExceeded,
+    Incomplete,
+    ContentFiltered,
+}
+
+impl StopReason {
+    pub fn incomplete(&self) -> bool {
+        matches!(
+            self,
+            Self::MaxTokens
+                | Self::ModelContextWindowExceeded
+                | Self::Incomplete
+                | Self::ContentFiltered
+        )
+    }
 }
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {
@@ -302,6 +509,12 @@ pub enum GenerationEvent {
         index: usize,
         json: String,
     },
+    ItemDelta {
+        index: usize,
+        part: usize,
+        kind: ItemDeltaKind,
+        text: String,
+    },
     BlockEnd {
         index: usize,
     },
@@ -312,6 +525,13 @@ pub enum GenerationEvent {
     QuotaSnapshot(Value),
     Ping,
 }
+impl GenerationEvent {
+    /// Providers may map handshake metadata to Ping, but all generation events commit.
+    pub fn commits_generation(&self) -> bool {
+        !matches!(self, Self::Ping | Self::QuotaSnapshot(_))
+    }
+}
+
 #[derive(Clone)]
 pub struct RequestContext {
     pub request_id: String,
@@ -322,6 +542,7 @@ pub struct GenerationOutput {
     pub id: String,
     pub model: String,
     pub content: Vec<Content>,
+    pub unfinished: std::collections::BTreeSet<usize>,
     pub usage: Usage,
     pub reason: StopReason,
 }

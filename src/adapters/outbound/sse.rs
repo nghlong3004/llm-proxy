@@ -56,6 +56,9 @@ impl Decoder {
     }
     fn line_end(&mut self) -> Result<Option<Frame>, ProxyError> {
         if self.frame.len() != self.line_start {
+            if self.frame.len() >= MAX_FRAME {
+                return Err(ProxyError::protocol("Upstream SSE frame exceeds 8 MiB"));
+            }
             self.frame.push(b'\n');
             self.line_start = self.frame.len();
             return Ok(None);

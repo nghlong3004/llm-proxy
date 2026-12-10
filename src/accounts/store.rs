@@ -4,9 +4,10 @@ use crate::domain::account_usage::{
     ResetAttempt, ResetAttemptState, UsageObservation, UsageSource,
 };
 use crate::{
-    domain::account::{AccountCatalog, AccountSelector, validate_name},
+    domain::account::{AccountCatalog, AccountIdentity, AccountSelector, validate_name},
     ports::account_repository::{
-        AccountCommandRepository, AccountUsageRepository, InferenceAccountRepository, ResetGuard,
+        AccountAffinity, AccountCommandRepository, AccountUsageRepository, AffinitySelection,
+        InferenceAccountRepository, ResetGuard,
     },
     private_state::{atomic_bytes, lock_file, private_dir, private_open},
 };
@@ -29,6 +30,8 @@ pub struct Registry {
     pub operation_sequence: u64,
     #[serde(default)]
     pub identity_operations: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    manual_selection_revisions: BTreeMap<String, u64>,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -38,11 +41,29 @@ impl Default for Registry {
             accounts: vec![],
             operation_sequence: 0,
             identity_operations: BTreeMap::new(),
+            manual_selection_revisions: BTreeMap::new(),
         }
     }
 }
 
 impl Registry {
+    fn manual_selection_revision(&self, provider: &str) -> u64 {
+        self.manual_selection_revisions
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn available_identity(&self, identity: &AccountIdentity) -> Option<&Account> {
+        self.accounts.iter().find(|account| {
+            account.status == AccountStatus::Available
+                && account.id == identity.id
+                && account.provider == identity.provider
+                && account.subject == identity.subject
+                && account.workspace == identity.workspace
+                && account.generation == identity.generation
+        })
+    }
     fn account_index(&self, selector: &AccountSelector) -> Result<usize> {
         let (name, id) = match selector {
             AccountSelector::Name(name) => (Some(name), None),
@@ -329,15 +350,17 @@ impl Store {
         excluded: &HashSet<String>,
         time: u64,
     ) -> Result<Lease, SelectionError> {
-        self.select_inner(provider, excluded, time)
+        self.select_inner(provider, excluded, time, None)
             .map_err(SelectionError::Storage)?
+            .map(|(lease, _, _)| lease)
     }
     fn select_inner(
         &self,
         provider: &str,
         excluded: &HashSet<String>,
         time: u64,
-    ) -> Result<Result<Lease, SelectionError>> {
+        affinity: Option<&AccountAffinity>,
+    ) -> Result<Result<(Lease, u64, bool), SelectionError>> {
         let _guard = self.registry_lock()?;
         let mut registry = self.read_registry()?;
         let mut dirty = false;
@@ -351,6 +374,19 @@ impl Store {
                     .context("Account status counter exhausted")?;
                 dirty = true;
             }
+        }
+        let manual_revision = registry.manual_selection_revision(provider);
+        if let Some(affinity) = affinity
+            && affinity.manual_selection_revision == manual_revision
+            && affinity.identity.provider == provider
+            && !excluded.contains(&affinity.identity.id)
+            && let Some(account) = registry.available_identity(&affinity.identity)
+        {
+            let lease = self.load_lease(&registry, &account.id)?;
+            if dirty {
+                self.save_registry(&registry)?;
+            }
+            return Ok(Ok((lease, manual_revision, true)));
         }
         let start = registry
             .active
@@ -373,7 +409,7 @@ impl Store {
                 if dirty {
                     self.save_registry(&registry)?;
                 }
-                return Ok(Ok(lease));
+                return Ok(Ok((lease, manual_revision, false)));
             }
         }
         if dirty {
@@ -706,6 +742,46 @@ impl InferenceAccountRepository for Store {
         Store::select_for_provider_at(self, provider, excluded, time).map(|lease| lease.account)
     }
 
+    fn select_with_affinity_at(
+        &self,
+        provider: &str,
+        excluded: &HashSet<String>,
+        time: u64,
+        affinity: Option<&AccountAffinity>,
+    ) -> Result<AffinitySelection, SelectionError> {
+        let (lease, revision, preferred) = self
+            .select_inner(provider, excluded, time, affinity)
+            .map_err(SelectionError::Storage)??;
+        Ok(AffinitySelection {
+            account: lease.account,
+            manual_selection_revision: Some(revision),
+            preferred,
+        })
+    }
+
+    fn publish_if_affinity_eligible(
+        &self,
+        affinity: &AccountAffinity,
+        status_revision: u64,
+        publish: &mut dyn FnMut(),
+    ) -> Result<()> {
+        let guard = private_open(&self.root.join("registry.lock"))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let registry = self.read_registry()?;
+        if affinity.manual_selection_revision
+            == registry.manual_selection_revision(&affinity.identity.provider)
+            && let Some(account) = registry.available_identity(&affinity.identity)
+            && account.status_revision == status_revision
+        {
+            publish();
+        }
+        Ok(())
+    }
+
     fn record_usage(&self, id: &str, generation: &str, usage: serde_json::Value) -> Result<()> {
         Store::record_usage(self, id, generation, usage)
     }
@@ -757,6 +833,13 @@ impl AccountCommandRepository for Store {
         registry
             .active
             .insert(account.provider.clone(), account.id.clone());
+        let revision = registry
+            .manual_selection_revisions
+            .entry(account.provider.clone())
+            .or_default();
+        *revision = revision
+            .checked_add(1)
+            .context("Manual account selection counter exhausted")?;
         self.save_registry(&registry)
     }
 }

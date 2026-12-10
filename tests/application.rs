@@ -153,6 +153,7 @@ impl Provider for FakeProvider {
 }
 fn request(purpose: RequestPurpose) -> GenerationRequest {
     GenerationRequest {
+        transcript: None,
         purpose,
         model: "sonnet".into(),
         system: "synthetic".into(),
@@ -558,4 +559,192 @@ async fn account_login_does_not_poll_authentication_before_name_validation_or_ti
             .is_err()
     );
     assert!(store.list().unwrap().accounts.is_empty());
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryBehavior {
+    AccountChanged,
+    PingAndStall,
+    CommitAndFinishLate,
+}
+
+struct RecoveryProbe {
+    behavior: RecoveryBehavior,
+    calls: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct StreamDrop(Arc<AtomicUsize>);
+
+impl Drop for StreamDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Provider for RecoveryProbe {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn generate(
+        &self,
+        _request: Arc<GenerationRequest>,
+        _route: Arc<RequestRoute>,
+        _account: AccountIdentity,
+        _context: RequestContext,
+    ) -> BoxFuture<'static, Result<EventStream, ProxyError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let behavior = self.behavior;
+        let dropped = self.dropped.clone();
+        Box::pin(async move {
+            if matches!(behavior, RecoveryBehavior::AccountChanged) {
+                return Err(ProxyError::new(
+                    409,
+                    FailureKind::AccountChanged,
+                    "synthetic",
+                ));
+            }
+            Ok(async_stream::stream! {
+                let _dropped = StreamDrop(dropped);
+                if matches!(behavior, RecoveryBehavior::PingAndStall) {
+                    yield Ok(GenerationEvent::Ping);
+                    std::future::pending::<()>().await;
+                } else {
+                    yield Ok(GenerationEvent::Start {
+                        id: "synthetic".into(), model: "main-model".into(), input_tokens: 1,
+                    });
+                    yield Ok(GenerationEvent::TextDelta { index: 0, text: "synthetic".into() });
+                    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                    yield Ok(GenerationEvent::Finish {
+                        usage: Usage::default(), reason: StopReason::EndTurn,
+                    });
+                }
+            }
+            .boxed())
+        })
+    }
+}
+
+async fn recovery_test_stream(
+    behavior: RecoveryBehavior,
+    recovery: llm_proxy::config::RecoveryConfig,
+) -> (EventStream, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(RecoveryProbe {
+        behavior,
+        calls: calls.clone(),
+        dropped: dropped.clone(),
+    }));
+    let app = Application::new(
+        MemoryAccounts::new(None),
+        Config {
+            default_provider: "fake".into(),
+            default_model: Some("main-model".into()),
+            recovery,
+            ..Default::default()
+        },
+        providers,
+        Arc::new(FixedEstimator(Arc::new(AtomicUsize::new(0)))),
+    );
+    let permits = Arc::new(Semaphore::new(1));
+    let stream = app
+        .generate(
+            request(RequestPurpose::Conversation),
+            RequestContext {
+                request_id: "recovery-probe".into(),
+                session_id: None,
+            },
+            Arc::new(permits.acquire_owned().await.unwrap()),
+        )
+        .await
+        .unwrap();
+    (stream, calls, dropped)
+}
+
+#[tokio::test]
+async fn recovery_limits_account_changes_even_when_the_same_account_is_reselected() {
+    let (mut stream, calls, _) = recovery_test_stream(
+        RecoveryBehavior::AccountChanged,
+        llm_proxy::config::RecoveryConfig::default(),
+    )
+    .await;
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().code,
+        "account_selection_limit"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 64);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn recovery_limits_dispatches_across_selections_with_legacy_provider_interface() {
+    let (mut stream, calls, _) = recovery_test_stream(
+        RecoveryBehavior::AccountChanged,
+        llm_proxy::config::RecoveryConfig {
+            max_inference_dispatches: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().code,
+        "inference_dispatch_limit"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn recovery_deadline_ignores_ping_and_drops_the_provider_stream() {
+    let (mut stream, calls, dropped) = recovery_test_stream(
+        RecoveryBehavior::PingAndStall,
+        llm_proxy::config::RecoveryConfig {
+            pre_output_timeout_seconds: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(GenerationEvent::Ping))
+    ));
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (error.status, error.code),
+        (504, "recovery_deadline_exceeded")
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn committed_stream_can_finish_after_the_recovery_deadline() {
+    let (mut stream, calls, _) = recovery_test_stream(
+        RecoveryBehavior::CommitAndFinishLate,
+        llm_proxy::config::RecoveryConfig {
+            pre_output_timeout_seconds: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(GenerationEvent::Start { .. }))
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(GenerationEvent::TextDelta { .. }))
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(GenerationEvent::Finish { .. }))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

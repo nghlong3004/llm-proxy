@@ -3,8 +3,8 @@ mod status;
 mod usage;
 use crate::{
     accounts::{AccountStatus, now},
-    adapters::outbound::claude_web::MAX_SESSION_BYTES,
     application::account_commands,
+    authentication::claude_web::MAX_SESSION_BYTES,
     bootstrap,
     config::{CLAUDE_WEB_PROVIDER, PROVIDERS},
     domain::account::AccountSelector,
@@ -17,10 +17,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Local coding-agent proxy for Codex, Antigravity and Claude Web"
-)]
+#[command(version, about = "Local coding-agent proxy for Codex")]
 struct Cli {
     /// Private state/config directory; defaults to $XDG_STATE_HOME/llm-proxy.
     #[arg(long, global = true, env = "LLM_PROXY_STATE_DIR", value_name = "PATH")]
@@ -44,7 +41,7 @@ enum Command {
         #[command(subcommand)]
         command: AccountsCommand,
     },
-    /// Change the provider for new requests on a running proxy.
+    /// Select the inference provider for new requests on a running proxy.
     Use {
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(PROVIDERS.iter().copied()))]
         provider: String,

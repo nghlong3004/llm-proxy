@@ -2,71 +2,44 @@
 
 ## State
 
-- Opt-in [tool-result compaction](configuration.md#tool-result-compaction) uses
-  bounded, pure application strategies shared by inference and token counting.
-  Action review and signed reasoning transcripts bypass it. Only fixture-backed
-  output profiles are enabled; other command variants pass through. RTK CLI
-  provenance and Apache notice are retained; no daemon or engine was imported.
-- The separate native `llm-proxy-wrap` CLI runs supported local commands only
-  when explicitly invoked. It shares the pure strategies, captures eligible
-  stdout up to 64 KiB, preserves stderr and child exit status, and never reruns
-  on fallback. Git porcelain human rendering requires a dedicated opt-in.
-  Nothing in the server invokes the wrapper, and the image does not ship it.
-- Added fixture-backed package-script test output, Maven Failsafe, Git path
-  lists, exact `grep`/`rg`/`find` profiles, and explicit-local Docker `ps`,
-  `images` and `compose ps` table profiles. The complete requested scope is
-  not yet covered; the guide lists the remaining gaps. The root `LICENSE`
-  contains both the original MIT notice and the full RTK Apache-2.0 notice.
-- Quick start and common commands live in both READMEs. The configuration guide
-  covers shared routing and account workflows. Provider guides own setup, limits
-  and provenance for [Codex](codex.md), [Antigravity](antigravity.md) and
-  [Claude Web](claude-web.md).
-- The CLI supports account management by name, persistent per-provider account
-  selection and Vietnamese `status` with the existing JSON schema. Unix live provider
-  selection applies to new requests for the lifetime of the server process.
-  [Accounts and routing](configuration.md)
-- The model-mapping milestone updated the example and native `config.toml` for
-  the three providers. The native update preserved other settings and mode `0600`.
-  The installed binary and running services have not been updated by this work.
-- Linux Docker Compose uses the host network and binds the API directly to
-  `127.0.0.1:${LLM_PROXY_PORT:-18765}`. The non-root image defaults to loopback.
-  The inspected reference trees ship no Dockerfile or Compose file.
-  [Installation](installation.md#docker-compose) · [Pinned references](docker-reference.md)
+- `POST /v1/responses` serves buffered JSON and HTTP SSE through the same
+  application and admission pool as Anthropic Messages. Native Codex translation
+  preserves ordered function and raw custom-tool calls/results, including local
+  `apply_patch`; the proxy executes no client tools. Native transcripts bypass
+  the existing tool-result compactor. [Fields and client profile](responses.md)
+- Codex is the sole outbound inference backend. Retired Antigravity and Claude
+  Web inference adapters are removed; legacy account administration, credential
+  records, and sign-in/import remain available. No installed binary, state
+  directory or running service was changed.
+- The shared recovery policy counts selections separately from inference sends,
+  including the definite-401 resend, and applies an independent pre-output
+  deadline. Only the established quota/auth/account-change classifications permit
+  reselection. Native Responses primes SSE without exposing handshake events;
+  incomplete and failed outcomes remain distinct. [Recovery](responses.md#recovery-ownership-and-telemetry)
+- Explicit Responses session/thread identity supports bounded local affinity with
+  eligibility, generation and manual-selection checks. Signed reasoning replay
+  independently verifies login generation, item and model. Logs are metadata-only.
+- Starting checkout `fbfba2ccbfa7d6c7c7113c04e84564d5f1f1495e`; reference
+  `vayungodara/cliproxy-rs@5c64274a6fb47544316c5e43bd4a70ff49296e06` inspected
+  read-only. Codex CLI `0.175.0` tested over HTTP with WebSocket and retry disabled.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| Documentation audit | PASS, 15 Markdown files, 88 local links/anchors and 35 shell, TOML and JSON snippets |
-| Tool-result compaction | PASS, 111 focused RTK OSS tests; added a failure-context fixture that exposed an upstream omission and passes with the adapted parser. Staged variants were tested before integration. |
-| Filter / wrapper extension | PASS, 64 isolated strategy harness tests before final import, then 360 full-suite tests including ignored synthetic loopback checks and explicit subprocess fixtures. Formatting, strict locked offline Clippy and release build passed. A real Git porcelain smoke in disposable state retained all 40 entries (840 → 749 bytes). No authenticated provider was used. |
-| Local Docker table profiles | PASS, two standalone synthetic fixtures before import and 362 full-suite Rust tests including ignored synthetic loopback checks after import. Format, strict offline Clippy and locked offline release build passed. The table layouts were not verified against live Docker command output. |
-| Compaction example | PASS, a synthetic Cargo output shrank from 567 to 120 bytes, rendered identically 100 times, and kept its rendering when another eligible exchange was appended. Local estimation reported 233 → 90 input tokens and inference/counting parity passed. No upstream cache hit or billing was measured. |
-| Vietnamese CLI status | PASS, synthetic Codex and Claude Web accounts and matching JSON fields |
-| Native live switching | PASS, disposable process reflected all three providers in `/health` without rewriting TOML. A long state path retained HTTP startup. |
-| Release CLI and loopback | PASS, help, empty status, empty-pool routing and clean shutdown |
-| Claude Web authenticated smoke | PASS, session import and buffered `claude-sonnet-4-6` text using disposable state and a random loopback port. Live streaming and images remain unverified. |
-
-## Docker evidence
-
-- Final consolidated-license image: PASS, isolated image build, RTK notice in
-  `/usr/share/licenses/llm-proxy/LICENSE`, and disposable Docker smoke. Build
-  log: `/tmp/llm-proxy-consolidated-docker.O4HKOXW0/build.log`.
-- Compose config and isolated image build: PASS on Docker Engine 29.9.3.
-  Default and custom ports render with host networking and a loopback bind.
-- `python3 -I scripts/check-docker.py`: PASS in disposable project
-  `llm-proxy-smoke-7b067020e892`. Verified direct HTTP, non-root private state,
-  persistence, hot removal and SIGINT cleanup.
-- A separate random-port probe confirmed `/health` on loopback and refused a
-  connection to that port on the host's non-loopback IPv4 address. The team VPN
-  was not exercised. Existing services and state were untouched.
-- Logs are in `/tmp/llm-proxy-docker-review-hivwzcfc`.
+| Codex CLI local wire stub | PASS: four requests for fixture read, raw patch, local command and final continuation; one request each in HTTP error and interrupted SSE cases. |
+| Codex CLI through proxy + synthetic upstream | PASS: same workflow with proxy-owned bearer, signed reasoning replay, and byte-identical raw tool result with compaction enabled. Disposable loopback-only network namespace. |
+| Native outbound stream tests | PASS: 11 focused tests, including interleaving, interrupted/incomplete arguments, identities, signed reasoning and size limits. |
+| HTTP Responses and recovery | PASS: shared admission, SSE/buffered parity, protocol errors and limits; isolated 401 refresh/resend counts one or two inference sends as configured. |
+| Outbound retirement | PASS: 63 focused routing, CLI/auth and action-review tests (synthetic). |
+| Session affinity | PASS: expiry, eviction, thread isolation, credential replacement, manual override and stale publication. |
+| Full locked Rust gates | PASS on Rust 1.100.0: fmt, strict Clippy, 364 tests including ignored synthetic loopback contracts, and release build. Rust checks used cached dependencies offline. |
+| Final release CLI smoke | PASS: Codex CLI 0.175.0 against the release proxy and synthetic upstream in a private network namespace. |
+| Authenticated live compatibility | Not run; requires separate authorization. Docker files were not modified. |
 
 ## Next
 
-- Before expanding compaction coverage, add representative fixtures for currently
-  unsupported wrappers, reporter variants, and local runtime commands. Leave
-  unverified formats unchanged.
-- Apply the Compose change with the same project and state volume when updating
-  an existing deployment. Use a free loopback port. [Docker update](updating.md#docker-rebuild-and-recreate)
-- Live provider streaming or upload checks require separate authorization.
+- Validate live Responses only when authorized. Native compaction, WebSocket,
+  stored continuation, namespaces/tool search, and generic Chat Completions
+  remain separate compatibility milestones. Start with native compaction only if
+  a supported CLI workflow demonstrates a need.

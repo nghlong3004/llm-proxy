@@ -4,7 +4,31 @@ use crate::{
     domain::{GenerationEvent, GenerationOutput, GenerationRequest, RequestPurpose},
 };
 use serde_json::Value;
-pub trait ProtocolAdapter: Send + Sync {
+use std::sync::Arc;
+
+pub type Frames = Vec<(String, Value)>;
+
+pub trait StreamEncoder: Send {
+    fn event(&mut self, event: GenerationEvent) -> Result<Frames, ProxyError>;
+    fn error(&mut self, error: &ProxyError) -> Frames;
+}
+
+struct Stateless<P: ?Sized>(Arc<P>);
+
+impl<P: ProtocolAdapter + ?Sized> StreamEncoder for Stateless<P> {
+    fn event(&mut self, event: GenerationEvent) -> Result<Frames, ProxyError> {
+        Ok(self.0.encode_event(event))
+    }
+
+    fn error(&mut self, error: &ProxyError) -> Frames {
+        self.0.encode_stream_error(error)
+    }
+}
+
+pub trait ProtocolAdapter: Send + Sync + 'static {
+    fn stream_encoder(self: Arc<Self>, _request: &GenerationRequest) -> Box<dyn StreamEncoder> {
+        Box::new(Stateless(self))
+    }
     fn request_purpose(&self, _value: &Value) -> RequestPurpose {
         RequestPurpose::Conversation
     }

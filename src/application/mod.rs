@@ -3,6 +3,7 @@ pub mod account_commands;
 mod account_failover;
 pub mod account_usage;
 pub mod request_routing;
+mod session_affinity;
 mod tool_output;
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
 };
 use futures_util::StreamExt;
 use request_routing::ConfiguredRequestRoutingPolicy;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 /// Keeps admitted work bounded while blocking jobs outlive their HTTP waiter.
@@ -33,6 +34,7 @@ pub struct Application {
     token_estimator: Arc<dyn TokenEstimator>,
     shutdown: watch::Sender<bool>,
     selected_provider: watch::Sender<Option<String>>,
+    session_affinity: Arc<session_affinity::Cache>,
 }
 #[derive(serde::Serialize)]
 pub struct HealthStatus {
@@ -60,6 +62,7 @@ impl Application {
             token_estimator,
             shutdown,
             selected_provider: watch::channel(None).0,
+            session_affinity: Arc::default(),
         }
     }
     pub fn select_provider(&self, provider: &str) -> Result<(), ProxyError> {
@@ -77,6 +80,7 @@ impl Application {
         mut context: RequestContext,
         permit: WorkPermit,
     ) -> Result<EventStream, ProxyError> {
+        let budget = account_failover::RecoveryBudget::new(self.config.recovery);
         self.config
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
@@ -104,21 +108,41 @@ impl Application {
         if request.purpose == RequestPurpose::ActionReview {
             context.session_id = None;
         }
+        let mut shutdown = self.shutdown.subscribe();
+        if *shutdown.borrow() {
+            // Keep the legacy lazy terminal error for streaming callers. Clients that
+            // prime the stream can still return the error before opening SSE.
+            return Ok(futures_util::stream::once(async move {
+                let _permit = permit;
+                Err(account_failover::shutdown_error())
+            })
+            .boxed());
+        }
+        let affinity_key = session_affinity::Key::new(&request, &context, &route);
+        let cache = self.session_affinity.clone();
         let store = self.store.clone();
         let provider_name = route.provider.clone();
         let preparation_permit = permit.clone();
         let compaction = self.config.tool_result_compaction;
-        let (account, request) = tokio::task::spawn_blocking(move || {
-            let _permit = preparation_permit;
-            let account = store.select_for_provider_at(
-                &provider_name,
-                &std::collections::HashSet::new(),
-                now(),
-            )?;
-            Ok::<_, ProxyError>((account, tool_output::prepare(request, compaction)))
-        })
-        .await
-        .map_err(|_| ProxyError::storage())??;
+        let prepare = async move {
+            tokio::task::spawn_blocking(move || {
+                let _permit = preparation_permit;
+                let observation = affinity_key.and_then(|key| cache.observe(key, Instant::now()));
+                let account = session_affinity::SelectedAccount::select(
+                    store.as_ref(),
+                    &provider_name,
+                    &HashSet::new(),
+                    observation,
+                )?;
+                Ok::<_, ProxyError>((account, tool_output::prepare(request, compaction)))
+            })
+            .await
+            .map_err(|_| ProxyError::storage())?
+        };
+        let deadline = tokio::time::sleep_until(budget.deadline);
+        tokio::pin!(deadline);
+        let (account, request) =
+            account_failover::await_step(prepare, &mut shutdown, deadline, false).await??;
         Ok(account_failover::generate(
             self.clone(),
             Arc::new(request),
@@ -126,6 +150,7 @@ impl Application {
             account,
             permit,
             route,
+            budget,
         )
         .map(move |event| {
             event.map(|event| match event {

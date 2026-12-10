@@ -43,13 +43,18 @@ pub fn translate(
     let mut input = vec![];
     for message in &request.messages {
         let role = match message.role {
-            Role::System => "developer",
+            Role::System | Role::Developer => "developer",
             Role::User => "user",
             Role::Assistant => "assistant",
         };
         let mut text = vec![];
         for content in &message.content {
             match content {
+                Content::Item(_) => {
+                    return Err(ProxyError::invalid(
+                        "Ordered transcript requires native translation",
+                    ));
+                }
                 Content::Text(value) => text.push(text_part(value, role)),
                 Content::Image { media_type, data } => text.push(image_part(media_type, data)?),
                 Content::Thinking { summary, signature } => {
@@ -111,6 +116,7 @@ pub fn translate(
             strip_tool_schema_patterns(&mut parameters);
             json!({"type":"function","name":name,"description":description,"parameters":parameters,"strict":false})
         },
+        Tool::FunctionSpec { .. } | Tool::Custom { .. } => Value::Null,
         Tool::WebSearch {allowed_domains,blocked_domains,..}=>{
             let mut filters=serde_json::Map::new();
             if !allowed_domains.is_empty(){filters.insert("allowed_domains".into(),json!(allowed_domains));}
@@ -251,6 +257,12 @@ fn tool_result_parts(content: &[Content], is_error: bool) -> Result<Vec<Value>, 
     }
     Ok(parts)
 }
+fn count_text(text: &str) -> u64 {
+    tiktoken_rs::o200k_base_singleton()
+        .encode_with_special_tokens(text)
+        .len() as u64
+}
+
 pub fn estimate_tokens(request: &GenerationRequest) -> u64 {
     let tokenizer = tiktoken_rs::o200k_base_singleton();
     let mut total = tokenizer.encode_with_special_tokens(&request.system).len() as u64 + 16;
@@ -262,6 +274,29 @@ pub fn estimate_tokens(request: &GenerationRequest) -> u64 {
     }
     for tool in &request.tools {
         total += match tool {
+            Tool::FunctionSpec {
+                name,
+                description,
+                parameters,
+                ..
+            } => {
+                count_text(name)
+                    + description.as_deref().map_or(0, count_text)
+                    + parameters
+                        .as_ref()
+                        .map_or(0, |value| count_text(&value.to_string()))
+            }
+            Tool::Custom {
+                name,
+                description,
+                grammar,
+            } => {
+                count_text(name)
+                    + description.as_deref().map_or(0, count_text)
+                    + grammar
+                        .as_ref()
+                        .map_or(0, |grammar| count_text(&grammar.definition))
+            }
             Tool::Function {
                 name,
                 description,
@@ -280,6 +315,26 @@ pub fn estimate_tokens(request: &GenerationRequest) -> u64 {
 fn content_tokens(content: &Content) -> u64 {
     let tokenizer = tiktoken_rs::o200k_base_singleton();
     match content {
+        Content::Item(item) => {
+            let text_count =
+                |parts: &[String]| parts.iter().map(|text| count_text(text)).sum::<u64>();
+            match item.as_ref() {
+                TranscriptItem::Message { parts, .. } => parts
+                    .iter()
+                    .map(|part| match part {
+                        MessagePart::Text(text) | MessagePart::Refusal(text) => count_text(text),
+                    })
+                    .sum(),
+                TranscriptItem::Call { name, input, .. } => {
+                    count_text(name)
+                        + match input {
+                            ToolInput::Function(text) | ToolInput::Custom(text) => count_text(text),
+                        }
+                }
+                TranscriptItem::Result { output, .. } => count_text(output),
+                TranscriptItem::Reasoning { summary, .. } => text_count(summary),
+            }
+        }
         Content::Text(text) => tokenizer.encode_with_special_tokens(text).len() as u64,
         // shortcut: conservative local image estimate; upstream billing may differ.
         Content::Image { .. } => 4096,
