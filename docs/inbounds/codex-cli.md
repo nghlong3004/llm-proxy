@@ -5,9 +5,9 @@ JSON by default or HTTP server-sent events (SSE) with `stream: true`. This is a
 subset of OpenAI Responses, not the Chat Completions API. It does not expose a
 WebSocket, a Responses compaction endpoint, or stored continuation.
 
-The tested client is **Codex CLI 0.175.0** with its bundled `gpt-5.5` profile
-and WebSocket disabled, against a synthetic upstream. The configuration examples
-below select `gpt-6.2-sol`; they are not a live verification of that model. Local
+The tested client is **Codex CLI 0.175.0** with its bundled `gpt-5.5` and
+`gpt-6.2-sol` profiles over HTTP, against a synthetic upstream. The latter tests
+Code Mode and its `additional_tools` prefix, not live model availability. Local
 tools execute in the CLI. The listener is unauthenticated and loopback-only by
 default; the proxy owns the upstream Codex OAuth credentials.
 
@@ -36,6 +36,13 @@ can change the client's tool profile. `/v1/models` is an OpenAI-style local
 catalog, not a Codex `model_catalog_url`. Increasing client retries can start
 new requests with separate proxy budgets. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
 and [pinned config schema](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/config.schema.json).
+
+The `gpt-6.2-sol` profile puts declarations in a leading developer
+`additional_tools` item. The proxy lifts one complete prefix into top-level
+`tools`, preserving namespaces and grammar, and retains `reasoning.context`.
+It still uses the configured full upstream lane. Mixed top-level tools, multiple
+or history-positioned prefixes, incremental catalog changes and private state
+are rejected; this is not general Responses Lite or incremental-state support.
 
 ## Routing
 
@@ -104,8 +111,9 @@ unshare -Urn sh -c 'ip link set lo up && exec python3 -I scripts/check-codex-res
 This mock smoke uses disposable Codex home, workspace, proxy state, synthetic
 credentials, and random loopback ports in a Linux network namespace. It verifies
 a local fixture read, freeform patch, post-patch command and final turn; reasoning
-replay, direct namespaced calls, and client tool search with deferred declarations.
-It does not contact a live provider. Add `--code-mode` for the experimental custom `exec` round trip.
+replay, direct namespaced calls, client tool search with deferred declarations,
+and the direct `gpt-6.2-sol` Code Mode round trip. It does not contact a live
+provider. Add `--code-mode` to also test opt-in Code Mode on `gpt-5.5`.
 `--stub-only` checks the CLI against a synthetic wire stub without
 the proxy. The checked-in smoke also exercises an ignored synthetic client bearer.
 
@@ -115,7 +123,7 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | --- | --- |
 | Text, standard function calls, raw `apply_patch`, reasoning replay | Pinned CLI with bundled catalog through release proxy and synthetic SSE backend. Exact raw call/result content asserted; four generation requests with the default profile and four with multi-agent disabled. |
 | Direct namespaces and client-side discovery | Pinned CLI's actual local stdio fixture returned structured text. Two requests for direct namespace and three for search → deferred declaration → namespaced call. Namespaced local-name collisions independently covered by Rust tests. |
-| Code Mode | Opt-in pinned CLI executed a fixed local marker and returned a normal custom tool result; two mock requests. No Code Mode execution surface in the proxy. |
+| Code Mode | Direct `gpt-6.2-sol` profile and opt-in `gpt-5.5`: CLI executed a fixed local marker and returned its custom result (two requests per profile). GPT-6 declarations are lifted from `additional_tools` without flattening namespaces; `reasoning.context` is preserved. No execution surface in the proxy. |
 | Structured schema, phase, `end_turn`, interleaving, and usage | Structural request fixtures and Rust streaming/buffered parity tests. |
 | Failure, bounds, and ownership | Mock pre-commit rejection and dropped SSE with one request each; Rust tests for malformed events, unfinished arguments, size limits, cancellation, credential ownership, recovery, and Anthropic regressions. |
 | Opt-in hosted web search | Pinned CLI through the release proxy and synthetic upstream: cached/live tool options and public search history (two requests per mode). Rust tests verify URL citations in SSE and JSON. An opted-out route rejects search before dispatch. |

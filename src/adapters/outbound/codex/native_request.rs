@@ -201,6 +201,57 @@ mod tests {
     }
 
     #[test]
+    fn normalized_tools_prefix_keeps_full_route_and_search_admission() {
+        let tools = json!([
+            {"type":"namespace", "name":"functions", "description":"", "tools":[
+                {"type":"custom", "name":"exec", "format":{"type":"text"}}
+            ]},
+            {"type":"web_search", "external_web_access":false}
+        ]);
+        let reasoning = json!({"effort":"low", "context":"all_turns"});
+        let request = request(json!({
+            "model":"fixture-model",
+            "input":[
+                {"type":"additional_tools", "id":"at_fixture", "role":"developer", "tools":tools},
+                {"type":"message", "role":"developer", "content":[
+                    {"type":"input_text", "text":"instructions"}
+                ]}
+            ],
+            "reasoning":reasoning,
+            "client_metadata":{
+                "ws_request_header_x_openai_internal_codex_responses_lite":"true"
+            }
+        }));
+        let config: Config = toml::from_str(
+            "[models.fixture-model]\nresponses_lite = false\nnative_web_search = true",
+        )
+        .unwrap();
+        let route = config.resolve_route("fixture-model", None).unwrap();
+        validate(&request, &route).unwrap();
+        let body = prepare(
+            &request,
+            &route,
+            "a",
+            "g",
+            &ReasoningSigner::new([0; 32]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(body["tools"], tools);
+        assert_eq!(body["reasoning"], reasoning);
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert!(body.get("client_metadata").is_none());
+        let disabled: Config =
+            toml::from_str("[models.fixture-model]\nresponses_lite = false").unwrap();
+        let disabled = disabled.resolve_route("fixture-model", None).unwrap();
+        assert_eq!(
+            validate(&request, &disabled).unwrap_err().code,
+            "unsupported_model_capability"
+        );
+    }
+
+    #[test]
     fn route_must_authorize_explicit_tier() {
         let default = Config::default();
         let basic = default.resolve_route("gpt-5.5", None).unwrap();

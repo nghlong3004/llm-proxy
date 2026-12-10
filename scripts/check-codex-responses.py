@@ -29,6 +29,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gpt-5.5"
+GPT6_MODEL = "gpt-6.2-sol"
 CLIENT_TOKEN = "synthetic-client-only"
 UPSTREAM_TOKEN = "synthetic-upstream-only"
 MARKER = "CODEX_RESPONSES_SMOKE_DONE"
@@ -130,8 +131,11 @@ default_tools_approval_mode = "approve"
 '''
         if scenario == "direct_namespace":
             mcp += 'omit_tools_from = ["deferred"]\n'
-    search_mode = {"hosted_cached": "cached", "hosted_live": "live"}.get(scenario, "disabled")
-    private_write(codex_home / "config.toml", f'''model = "{MODEL}"
+    search_mode = {
+        "hosted_cached": "cached", "hosted_live": "live", "gpt6_code_mode": "live",
+    }.get(scenario, "disabled")
+    model = GPT6_MODEL if scenario.startswith("gpt6_") else MODEL
+    private_write(codex_home / "config.toml", f'''model = "{model}"
 model_provider = "mock"
 web_search = "{search_mode}"
 approval_policy = "never"
@@ -191,7 +195,7 @@ WEB_CITATION = {"type": "url_citation", "url": "https://example.invalid/fixture"
 
 def hosted_search_events(index):
     if index == 0:
-        # A local read makes the CLI send another request with the hosted search item in history.
+        # A local read makes the CLI replay the search item on its next request.
         events = fixture_events(0)
         for event in events[1:-1]:
             event["output_index"] += 1
@@ -300,7 +304,9 @@ def run(binary, codex, timeout, code_mode):
                 length = int(self.headers.get("content-length", 0))
                 require(0 < length <= MAX_BODY, "invalid_mock_body_size")
                 body = json.loads(self.rfile.read(length))
-                require(body.get("model") == MODEL and body.get("stream") is True
+                scenario = observed["scenario"]
+                expected_model = GPT6_MODEL if scenario.startswith("gpt6_") else MODEL
+                require(body.get("model") == expected_model and body.get("stream") is True
                         and body.get("store") is False, "wrong_model_or_mode")
                 require(not any(item["type"] == "compaction_trigger" for item in body["input"]),
                         "unexpected_native_compaction_trigger")
@@ -311,8 +317,19 @@ def run(binary, codex, timeout, code_mode):
                 if binary is not None:
                     require("x-codex-turn-metadata" not in self.headers, "client_turn_metadata_leaked")
                     require("x-codex-beta-features" not in self.headers, "codex_beta_features_leaked")
+                    require("x-openai-internal-codex-responses-lite" not in self.headers, "lite_selector_leaked")
                     require("client_metadata" not in body, "client_metadata_leaked")
-                scenario = observed["scenario"]
+                if scenario.startswith("gpt6_"):
+                    prefixes = [item for item in body["input"] if item["type"] == "additional_tools"]
+                    if binary is None:
+                        require(len(prefixes) == 1 and body["input"][0] is prefixes[0]
+                                and prefixes[0]["role"] == "developer" and "tools" not in body,
+                                "unexpected_gpt6_tool_prefix")
+                        body["tools"] = prefixes[0]["tools"]
+                    else:
+                        require(not prefixes and "tools" in body, "gpt6_tools_not_normalized")
+                    require(body.get("reasoning", {}).get("context") == "all_turns",
+                            "gpt6_reasoning_context_changed")
                 if scenario == "http_error":
                     self.reply(503, {"error": {"message": "Synthetic upstream unavailable"}})
                     return
@@ -338,7 +355,7 @@ def run(binary, codex, timeout, code_mode):
                     self.check_namespace(body, index, search)
                     sessions.append(session)
                     events = namespace_events(index, search)
-                elif scenario == "code_mode":
+                elif scenario in ("code_mode", "gpt6_code_mode"):
                     self.check_code_mode(body, index)
                     sessions.append(session)
                     events = code_mode_events(index)
@@ -346,6 +363,9 @@ def run(binary, codex, timeout, code_mode):
                     self.check_tools(body, index, scenario != "tools_agent_disabled")
                     sessions.append(session)
                     events = fixture_events(index)
+                for event in events:
+                    if "response" in event:
+                        event["response"]["model"] = expected_model
                 stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
                 self.reply(200, stream, "text/event-stream")
             except ValueError as error:
@@ -403,7 +423,11 @@ def run(binary, codex, timeout, code_mode):
 
         def check_code_mode(self, body, index):
             require(index < 2, "unexpected_code_mode_retry")
-            tools = {(tool["type"], tool.get("name")) for tool in body["tools"]}
+            tools = {
+                (child["type"], child.get("name"))
+                for tool in body["tools"]
+                for child in (tool["tools"] if tool["type"] == "namespace" and tool["name"] == "functions" else [tool])
+            }
             require(("custom", "exec") in tools and ("function", "wait") in tools, "code_mode_tools_missing")
             history = [item for item in body["input"] if item["type"] in ("custom_tool_call", "custom_tool_call_output")]
             require(len(history) == 2 * index, "code_mode_history_count_mismatch")
@@ -485,6 +509,10 @@ enabled = true
 [models."{MODEL}"]
 responses_lite = false
 native_web_search = true
+
+[models."{GPT6_MODEL}"]
+responses_lite = false
+native_web_search = true
 ''')
                     with socket.socket() as probe:
                         probe.bind(("127.0.0.1", 0))
@@ -513,6 +541,7 @@ native_web_search = true
                            "--json", "-C", str(work)]
                 tool_prompt = "Read fixture.txt, replace before with after, and verify by reading it again."
                 prompts = {
+                    "gpt6_code_mode": "Return the marker from the harmless Code Mode example.",
                     "direct_namespace": "Use the synthetic echo tool to read its marker.",
                     "tool_search": "Find and use the synthetic echo tool to read its marker.",
                     "code_mode": "Return the marker from the harmless Code Mode example.",
@@ -520,7 +549,8 @@ native_web_search = true
                     "hosted_live": "Search for the synthetic fixture.",
                 }
                 workflows = {"tools": 4, "tools_agent_disabled": 4, "direct_namespace": 2, "tool_search": 3,
-                             "hosted_cached": 2, "hosted_live": 2}
+                             "hosted_cached": 2, "hosted_live": 2,
+                             "gpt6_code_mode": 2}
                 if code_mode:
                     workflows["code_mode"] = 2
                 for scenario in (*workflows, "http_error", "dropped_stream"):

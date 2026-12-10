@@ -12,6 +12,11 @@
   tracker validates item/event life cycles and retains assistant phase and
   `end_turn`; it rejects unknown semantic events rather than silently losing them.
   The client executes local tools. [Fields and client profile](inbounds/codex-cli.md)
+- Native input now accepts the pinned GPT-6 Code Mode profile's single leading
+  developer `additional_tools` catalog. Ingress lifts its declarations intact
+  into full Responses `tools` and preserves `reasoning.context`. Mixed or
+  incremental catalogs, private state and configured Lite upstream routes remain
+  rejected. No model-specific routing override or tool execution was added.
 - Native hosted search is off by default and opt-in on the resolved non-Lite
   model. The proxy forwards cached/live controls, bounded public search history,
   and citations; only Codex upstream fetches URLs. Model targets come from
@@ -28,8 +33,8 @@
 
 | Check | Result |
 | --- | --- |
-| Pinned Codex CLI `0.175.0` | PASS against a loopback wire stub and the release proxy with synthetic upstream. Cached and live declarations and public search replay passed (two requests each); disabled route returned a capability error with zero upstream requests. Existing tool, Code Mode, error, dropped SSE, reasoning replay and compaction-bypass cases passed. |
-| Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 385 locked/offline tests including ignored loopback contracts, and locked/offline release build. The tracker and citation tests cover buffered/SSE parity and rejection of opaque output. |
+| Pinned Codex CLI `0.175.0` | PASS through the release proxy with synthetic upstream: bundled `gpt-6.2-sol` Code Mode declaration prefix and custom-result replay (two requests), plus the existing `gpt-5.5` tool, namespace, discovery, hosted-search, opt-in Code Mode and error cases. Reasoning context and full-lane header isolation are asserted. |
+| Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 388 locked/offline tests including ignored loopback contracts, and locked/offline release build. New cases cover exact catalog/grammar preservation, bounds, ambiguous/private prefix rejection and hosted-search admission after normalization. |
 | Documentation examples | PASS: all three templates parse and agree on the loopback routes, live search and model policies; all local Markdown links and anchors resolve. The Rust suite validates the relocated proxy template. |
 | Live upstream | Not run for this build. Native Responses and hosted search remain unverified on a real account. |
 

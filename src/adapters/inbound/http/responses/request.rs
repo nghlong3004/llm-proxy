@@ -13,7 +13,7 @@ const MAX_REASONING_ENVELOPE: usize = 12 * 1024 * 1024;
 const DEFAULT_NAMESPACE: &str = "functions";
 
 pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
-    let Value::Object(body) = value else {
+    let Value::Object(mut body) = value else {
         return Err(ProxyError::invalid("Expected a JSON object"));
     };
     allowed_fields(
@@ -68,6 +68,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
     {
         return Err(ProxyError::invalid("Invalid prompt_cache_key"));
     }
+    normalize_additional_tools(&mut body)?;
     let input = body
         .get("input")
         .ok_or_else(|| ProxyError::invalid("input is required"))?;
@@ -126,9 +127,63 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
     })
 }
 
+/// The pinned CLI's Lite profile carries request-scoped tool declarations in a
+/// developer prefix. Normalize that prefix to our full Responses lane before
+/// applying the same catalog, capability and tool-choice validation as usual.
+fn normalize_additional_tools(body: &mut Map<String, Value>) -> Result<(), ProxyError> {
+    let Some(value @ Value::Array(_)) = body.get("input") else {
+        return Ok(());
+    };
+    // Bound the original array before scanning or removing its prefix.
+    let input = array(value)?;
+    let mut prefixes = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.get("type").and_then(Value::as_str) == Some("additional_tools"));
+    let Some((index, prefix)) = prefixes.next() else {
+        return Ok(());
+    };
+    if index != 0 || prefixes.next().is_some() || non_null(body, "tools").is_some() {
+        return Err(ProxyError::invalid(
+            "additional_tools requires one leading prefix and no top-level tools",
+        ));
+    }
+    let prefix = fields(prefix, &["type", "id", "role", "tools"])?;
+    if string(prefix, "role")? != "developer" {
+        return Err(ProxyError::invalid(
+            "additional_tools requires the developer role",
+        ));
+    }
+    if let Some(id) = optional_string(prefix, "id")?
+        && (!super::valid_identifier(id)
+            || input
+                .iter()
+                .skip(1)
+                .any(|item| item.get("id").and_then(Value::as_str) == Some(id)))
+    {
+        return Err(ProxyError::invalid("Invalid or duplicate item ID"));
+    }
+    array(
+        prefix
+            .get("tools")
+            .ok_or_else(|| ProxyError::invalid("Missing additional tools"))?,
+    )?;
+    let Some(Value::Array(input)) = body.get_mut("input") else {
+        return Err(ProxyError::invalid("Missing additional tools input"));
+    };
+    let mut prefix = input.remove(0);
+    let tools = prefix
+        .as_object_mut()
+        .and_then(|prefix| prefix.remove("tools"))
+        .ok_or_else(|| ProxyError::invalid("Missing additional tools"))?;
+    body.insert("tools".into(), tools);
+    Ok(())
+}
+
 fn validate_controls(body: &Map<String, Value>) -> Result<(), ProxyError> {
     if let Some(reasoning) = non_null(body, "reasoning") {
-        let reasoning = fields(reasoning, &["effort", "summary"])?;
+        let reasoning = fields(reasoning, &["effort", "summary", "context"])?;
+        choice(reasoning, "context", &["all_turns", "current_turn"])?;
         if let Some(effort) = optional_string(reasoning, "effort")? {
             effort.parse::<ReasoningEffort>()?;
         }
@@ -881,6 +936,94 @@ mod tests {
         assert_eq!(request.tool_choice, ToolChoice::Auto);
         assert!(!request.parallel_tools && !request.thinking && !request.compact);
         assert!(request.effort.is_none() && request.output_format.is_none());
+    }
+
+    #[test]
+    fn normalizes_one_request_scoped_tools_prefix_without_changing_the_catalog() {
+        let tools = json!([
+            {"type":"namespace", "name":"functions", "description":"", "tools":[
+                {"type":"custom", "name":"exec", "description":"Run code", "format":{
+                    "type":"grammar", "syntax":"lark", "definition":"start: TEXT\n"}},
+                {"type":"function", "name":"wait", "strict":false, "parameters":{"type":"object"}}
+            ]},
+            {"type":"tool_search", "execution":"client", "description":"Discover tools",
+                "parameters":{"type":"object"}},
+            {"type":"web_search", "external_web_access":false}
+        ]);
+        let history = json!([
+            {"type":"message", "role":"developer", "content":[
+                {"type":"input_text", "text":"instructions"}
+            ]},
+            {"type":"custom_tool_call", "id":"ctc_fixture", "call_id":"call_fixture",
+                "name":"exec", "namespace":"functions", "input":"text('fixture');\n"},
+            {"type":"custom_tool_call_output", "call_id":"call_fixture", "output":[
+                {"type":"input_text", "text":"fixture"}
+            ]}
+        ]);
+        let mut input = vec![
+            json!({"type":"additional_tools", "id":"at_fixture", "role":"developer", "tools":tools}),
+        ];
+        input.extend(history.as_array().unwrap().iter().cloned());
+        let reasoning = json!({"effort":"low", "summary":"auto", "context":"all_turns"});
+        let request = decode(json!({
+            "model":"fixture-model", "input":input, "reasoning":reasoning,
+            "tool_choice":"required", "parallel_tool_calls":false
+        }))
+        .unwrap();
+        let native = request.transcript.unwrap();
+        assert_eq!(native.body["tools"], tools);
+        assert_eq!(native.body["input"], history);
+        assert_eq!(native.body["reasoning"], reasoning);
+        assert!(native.uses_hosted_web_search);
+    }
+
+    #[test]
+    fn rejects_ambiguous_incremental_or_private_tools_prefixes() {
+        let prefix =
+            json!({"type":"additional_tools", "id":"at_fixture", "role":"developer", "tools":[]});
+        for input in [
+            json!([prefix, prefix]),
+            json!([{"role":"user", "content":"hello"}, prefix]),
+            json!([prefix, {"type":"message", "id":"at_fixture", "role":"user", "content":"hello"}]),
+        ] {
+            assert!(decode(with_input(input)).is_err());
+        }
+        for (key, value) in [
+            ("role", json!("assistant")),
+            ("id", json!("invalid id")),
+            ("tools", json!({})),
+            ("encrypted_content", json!("opaque")),
+            ("status", json!("completed")),
+            (
+                "tools",
+                json!([{"type":"function", "name":"f", "encrypted_content":"opaque"}]),
+            ),
+            (
+                "tools",
+                json!([{"type":"function", "name":"f"}, {"type":"function", "name":"f"}]),
+            ),
+            (
+                "tools",
+                json!([{"type":"namespace", "name":"functions", "description":"", "tools":[
+                    {"type":"namespace", "name":"nested", "tools":[]}
+                ]}]),
+            ),
+        ] {
+            let mut invalid = prefix.clone();
+            invalid[key] = value;
+            assert!(decode(with_input(json!([invalid]))).is_err());
+        }
+        for tools in [json!([]), json!([{"type":"function", "name":"conflict"}])] {
+            let mut body = with_input(json!([prefix]));
+            body["tools"] = tools;
+            assert!(decode(body).is_err());
+        }
+        let mut oversized_input = vec![json!({"role":"user", "content":"hello"}); MAX_ITEMS];
+        oversized_input.insert(0, prefix);
+        assert!(decode(with_input(json!(oversized_input))).is_err());
+        let mut invalid = with_input(json!("hello"));
+        invalid["reasoning"] = json!({"context":"unknown"});
+        assert!(decode(invalid).is_err());
     }
 
     #[test]

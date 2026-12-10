@@ -150,6 +150,14 @@ and delivery policy, verifies signed reasoning ownership, and serializes under
 the outbound size limit. Anthropic continues through its normalized transcript
 translation; it never enters native preparation.
 
+The ingress can normalize one leading developer `additional_tools` catalog from
+the pinned CLI's Lite-profile request into full Responses `tools`. Declarations,
+namespaces, grammar and `reasoning.context` are preserved; ordinary history is
+not rewritten. It rejects mixed catalogs and incremental/history-resident
+prefixes rather than reconstructing tool state. This does not select a Lite
+upstream lane or relax opaque-state validation. The pinned contract comes from
+`core/src/client.rs`, `tools/src/tool_spec.rs` and `codex-api/src/common.rs`.
+
 The Codex stream tracker validates typed item identities, authoritative snapshots,
 terminal state and resource bounds before emitting shared generation events.
 Namespace, assistant phase, client search items, structured text results and
