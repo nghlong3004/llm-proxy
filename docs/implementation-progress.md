@@ -25,8 +25,12 @@
   `docs/config/` share the same loopback port. The proxy example keeps Claude
   family mappings and 1:1 Codex routes; the client examples use `sonnet` and
   `gpt-6.2-sol`. The live search setting is paired with the proxy route opt-in.
-  Legacy redirects and overlapping Docker notes were removed; deployment
-  provenance remains in the conventions and architecture guides.
+  Documentation is grouped by task: installation includes updates/rollback;
+  `inbounds/` owns client setup; `reference/` owns CLI/accounts, model policies,
+  and compaction/wrapper options. The former provider guide and update page are
+  merged into those owners. Account docs explain the existing in-place renewal
+  through `accounts add` without deletion. Obsolete guides are removed; source
+  comments and LICENSE retain implementation attribution.
 - [Protocol source references and implementation decisions](architecture.md#responses-implementation-provenance).
 
 ## Verification
@@ -35,7 +39,7 @@
 | --- | --- |
 | Pinned Codex CLI `0.175.0` | PASS through the release proxy with synthetic upstream: bundled `gpt-6.2-sol` Code Mode declaration prefix and custom-result replay (two requests), plus the existing `gpt-5.5` tool, namespace, discovery, hosted-search, opt-in Code Mode and error cases. Reasoning context and full-lane header isolation are asserted. |
 | Rust gates | PASS on Rust 1.100.0: format, strict locked/offline Clippy, 388 locked/offline tests including ignored loopback contracts, and locked/offline release build. New cases cover exact catalog/grammar preservation, bounds, ambiguous/private prefix rejection and hosted-search admission after normalization. |
-| Documentation examples | PASS: all three templates parse and agree on the loopback routes, live search and model policies; all local Markdown links and anchors resolve. The Rust suite validates the relocated proxy template. |
+| Documentation consolidation | PASS: 11 Markdown files including the root README; all local links/anchors, TOML/JSON snippets and three examples validate. No obsolete provider guides, removed-page links or old version claims remain. Formatting, 22 CLI tests and 14 account-store tests pass; no runtime behavior changed. |
 | Live upstream | Not run for this build. Native Responses and hosted search remain unverified on a real account. |
 
 ## Next

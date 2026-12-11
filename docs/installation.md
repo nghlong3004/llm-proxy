@@ -1,4 +1,4 @@
-# Installation
+# Installation and updates
 
 Choose **native Ubuntu/WSL** or **Docker Compose**. Commands below are for you to
 run deliberately; login contacts the provider and stores private OAuth credentials.
@@ -46,12 +46,12 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 This builds from source and installs `~/.local/bin/llm-proxy`. Add the PATH export
-to `~/.bashrc` or `~/.zshrc` for new terminals. See [updating](updating.md) for an
-existing installation.
+to `~/.bashrc` or `~/.zshrc` for new terminals. See [updating](#updating-and-rollback)
+for an existing installation.
 
 ### Sign in, then run in the foreground
 
-Choose a [Codex sign-in method](providers/codex.md#sign-in). Sign-in and serving
+Choose a [Codex sign-in method](reference/cli.md#add-or-renew). Sign-in and serving
 must use the same state directory. State path precedence is `--state-dir PATH`,
 `LLM_PROXY_STATE_DIR`, `$XDG_STATE_HOME/llm-proxy` when nonempty, then
 `$HOME/.local/state/llm-proxy`. [State and option precedence](reference/configuration.md)
@@ -155,4 +155,87 @@ Health `status: "ok"` means the HTTP process is healthy, **not** necessarily rea
 Inspect `ready` and account counts; readiness reflects local eligibility, not a
 successful provider request or model entitlement. `accounts status` reads cached
 metadata offline; do not add `--refresh` unless you intend an authenticated request.
-Next: [configuration](reference/configuration.md) and [updating](updating.md).
+
+## Updating and rollback
+
+An update does not require signing in again. Keep the same state directory,
+service options and Compose project/volume. Do not run login or authenticated
+tests merely to verify an update.
+
+### Prepare and back up
+
+1. Check `git status --short` and `git branch --show-current`; preserve local
+   changes and use the intended tracked branch. Record `git rev-parse HEAD`
+   for rollback, then review incoming configuration and packaging changes.
+2. Stop the proxy and all other state users (login, refresh and reset commands).
+   Use Ctrl+C for foreground mode, `systemctl --user stop llm-proxy` for systemd,
+   or `docker compose stop` for Docker, and wait for exit.
+3. Back up the entire state directory/volume and customized service files outside
+   Git. Backups contain credentials: keep directories `0700`, files `0600`, and
+   preserve ownership (Docker: `10001:10001`). Do not inspect or publish secrets.
+
+With a clean checkout on the intended branch:
+
+```sh
+git pull --ff-only
+git rev-parse HEAD
+```
+
+If fast-forward fails, reconcile deliberately; do not discard work with
+`git reset --hard`.
+
+### Rebuild and restart
+
+For native installations with Rust 1.100.0:
+
+```sh
+cargo install --path . --locked --force --root "$HOME/.local" --bin llm-proxy
+```
+
+This installs the binary actually used by the supplied systemd service.
+`cargo build --release --locked` alone only updates `target/release/llm-proxy`;
+it neither installs that binary nor replaces a running process. After a successful
+install, restart foreground mode with the same flags, or use:
+
+```sh
+systemctl --user restart llm-proxy
+systemctl --user status llm-proxy
+```
+
+If the unit or drop-ins changed, reconcile them without overwriting customizations
+and run `systemctl --user daemon-reload` before restarting. Preserve the intended
+model and state path; the supplied unit's model flag overrides TOML.
+
+For Docker, retain the same `.env`, project name and named volume:
+
+```sh
+docker compose up -d --build
+```
+
+Do not use `down -v`. After any restart, run `llm-proxy use codex` with the same
+state directory if you use live model mappings (prefix with
+`docker compose exec proxy` for Docker).
+
+### Verify and roll back
+
+Check the installed binary's `--version`, offline `accounts status` and
+[`/health`](#verify-without-contacting-a-provider) using the actual port. On Linux
+with systemd, check the running executable rather than just the installed file:
+
+```sh
+pid=$(systemctl --user show llm-proxy.service -p MainPID --value)
+"/proc/$pid/exe" --version
+```
+
+A version string alone does not identify a commit when multiple builds share a
+version. Confirm the source commit, successful installation and process restart.
+No offline check proves upstream access.
+
+To roll back, stop all state users, save current state privately, and use
+`git switch --detach PREVIOUS_COMMIT` from a clean checkout. Rebuild and restart
+with the same state only after checking compatibility: older binaries may not
+read newer state. Restoring a backup can lose account changes or revive stale
+credentials. Return to the intended tracked branch before the next pull.
+
+Next: [client setup](inbounds/claude-code.md), [Codex CLI](inbounds/codex-cli.md),
+[configuration](reference/configuration.md) and [account commands](reference/cli.md#accounts).

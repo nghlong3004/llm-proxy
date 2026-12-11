@@ -16,8 +16,7 @@ requests; the client runs tools and owns the agent loop.
 Shared endpoints: `GET /health` and `GET /v1/models` (OpenAI-style list).
 There is no Chat Completions, Responses WebSocket, native Responses compaction,
 or stored continuation. The loopback listener has **no client authentication**;
-do not expose it publicly. [Codex](docs/providers/codex.md) is the sole upstream.
-Antigravity and Claude Web accounts remain manageable, not routable.
+do not expose it publicly. [Codex](docs/reference/cli.md#accounts) is the sole upstream.
 
 ## Quick start
 
@@ -40,8 +39,11 @@ Antigravity and Claude Web accounts remain manageable, not routable.
 
 ## Documentation
 
-- [Installation and state](docs/installation.md) · [Updating and rollback](docs/updating.md)
-- [CLI, account commands and the optional local wrapper](docs/reference/cli.md)
-- [TOML, environment variables and routing](docs/reference/configuration.md) · [Configuration examples for the proxy and clients](docs/installation.md#configuration-examples)
-- [Codex sign-in, models and quota](docs/providers/codex.md) · Legacy account administration: [Antigravity](docs/antigravity.md), [Claude Web](docs/claude-web.md)
-- [Architecture](docs/architecture.md) · [Development and checks](docs/conventions.md) · [Current checkpoint](docs/implementation-progress.md)
+| Need | Guide |
+| --- | --- |
+| Install, run, update or roll back | [Installation](docs/installation.md) |
+| Set up a client | [Claude Code](docs/inbounds/claude-code.md) · [Codex CLI](docs/inbounds/codex-cli.md) |
+| Configure models and routes | [Configuration](docs/reference/configuration.md) · [Example files](docs/installation.md#configuration-examples) |
+| Manage accounts and quota | [CLI reference](docs/reference/cli.md) |
+| Compact tool output or use the local wrapper | [Tool-output compaction](docs/reference/tool-output-compaction.md) |
+| Contribute or inspect implementation | [Architecture](docs/architecture.md) · [Checks](docs/conventions.md) · [Checkpoint](docs/implementation-progress.md) |

@@ -22,7 +22,7 @@ outbound adapters implement ports; bootstrap composes implementations
 | `adapters/outbound/account_usage.rs` | Unsupported-telemetry adapter for legacy account types |
 | `adapters/outbound/{http,sse}.rs` | Shared bounded body reading and SSE JSON framing |
 | `accounts/` | Filesystem repository implementations, atomic persistence, selection and leases |
-| `authentication/` | Shared refresh lifecycle, Codex and legacy Google OAuth, legacy Claude.ai session verification |
+| `authentication/` | OAuth, generation-safe refresh and credential verification |
 | `config.rs`, `logging/` | Model/config registry and bounded metadata logging |
 
 `domain/application/ports` never import adapters, bootstrap, concrete account storage
@@ -65,7 +65,7 @@ Codex is the only outbound inference adapter. Explicitly selecting Codex via the
 private control socket activates the configured inbound model mappings. The
 application captures the selection once before account selection. The original request
 model remains the client-facing response identity. Token count uses model recognition
-without generation capability validation. [Codex execution options](providers/codex.md#model-and-execution-options)
+without generation capability validation. [Codex execution options](reference/configuration.md#model-routing)
 
 ## Account lifecycle
 
@@ -80,9 +80,8 @@ without generation capability validation. [Codex execution options](providers/co
   Existing leases retain credentials in memory; cleanup failure does not roll back login.
 - Registry locks cover atomic filesystem updates only. Account refresh locks span the
   refresh transaction, which survives client cancellation and drains on shutdown.
-  `authentication/oauth.rs` owns this lifecycle and generation-safe publication.
-  `codex.rs` and `agy.rs` own their grants, wire formats and revocation semantics.
-  [AGY OAuth client source and cache](antigravity.md#provenance)
+  `authentication/oauth.rs` owns this lifecycle and generation-safe publication;
+  provider modules own their grants, wire formats and revocation semantics.
 - Confirmed quota or definite credential rejection can switch accounts before output;
   removed/changed accounts can reselect before dispatch. Never replay uncertain work
   or events already emitted. Quota reset does not displace a healthy active account.
@@ -107,7 +106,7 @@ clears a captured quota-exhausted state via generation/status-revision checks, s
 resets performed outside the proxy can be recognized manually. It never clears
 NeedsLogin, changes active placement, or overwrites a newer status observation.
 Missing/false availability, read errors and cached observations do not recover quota.
-Percentages never mark exhaustion. Reads are explicit. [Codex account API](providers/codex.md#usage-and-quota-resets)
+Percentages never mark exhaustion. Reads are explicit. [Codex account API](reference/cli.md#inspect-status)
 
 A private atomic journal reserves the reset request UUID before dispatch. A separate
 cross-process lock serializes each account's resets. An uncertain dispatch remains

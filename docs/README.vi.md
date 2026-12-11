@@ -17,8 +17,7 @@ Hai client dùng chung `GET /health` và `GET /v1/models` (danh sách theo đị
 OpenAI). Proxy không hỗ trợ Chat Completions, Responses qua WebSocket, nén hội
 thoại theo giao thức Responses hay tiếp tục hội thoại đã lưu trên máy chủ.
 API loopback **không xác thực client**; không mở cổng ra mạng công cộng.
-[Codex](providers/codex.md) là dịch vụ suy luận duy nhất. Có thể quản lý tài
-khoản Antigravity và Claude Web cũ nhưng không thể định tuyến yêu cầu đến chúng.
+[Codex](reference/cli.md#accounts) là dịch vụ suy luận duy nhất.
 
 ## Bắt đầu
 
@@ -41,8 +40,11 @@ khoản Antigravity và Claude Web cũ nhưng không thể định tuyến yêu 
 
 ## Tài liệu
 
-- [Cài đặt và thư mục trạng thái](installation.md) · [Cập nhật và khôi phục](updating.md)
-- [Lệnh CLI, quản lý tài khoản và trình bao lệnh cục bộ tùy chọn](reference/cli.md)
-- [TOML, biến môi trường và định tuyến](reference/configuration.md) · [Cấu hình mẫu cho proxy và các client](installation.md#configuration-examples)
-- [Đăng nhập Codex, model và hạn mức](providers/codex.md) · Quản lý tài khoản cũ: [Antigravity](antigravity.md), [Claude Web](claude-web.md)
-- [Kiến trúc](architecture.md) · [Phát triển và kiểm tra](conventions.md) · [Tiến độ hiện tại](implementation-progress.md)
+| Nhu cầu | Hướng dẫn |
+| --- | --- |
+| Cài đặt, chạy, cập nhật hoặc khôi phục | [Cài đặt](installation.md) |
+| Cấu hình client | [Claude Code](inbounds/claude-code.md) · [Codex CLI](inbounds/codex-cli.md) |
+| Cấu hình model và định tuyến | [Cấu hình](reference/configuration.md) · [File mẫu](installation.md#configuration-examples) |
+| Quản lý tài khoản và hạn mức | [Lệnh CLI](reference/cli.md) |
+| Rút gọn kết quả công cụ hoặc dùng wrapper | [Tool-output compaction](reference/tool-output-compaction.md) |
+| Phát triển và kiểm tra | [Kiến trúc](architecture.md) · [Quy ước và kiểm tra](conventions.md) · [Checkpoint](implementation-progress.md) |

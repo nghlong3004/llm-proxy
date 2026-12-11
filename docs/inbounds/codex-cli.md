@@ -14,7 +14,7 @@ default; the proxy owns the upstream Codex OAuth credentials.
 ## Set up the proxy
 
 Follow [installation](../installation.md) and sign in to a [Codex
-subscription account](../providers/codex.md#sign-in) in the same state directory
+subscription account](../reference/cli.md#add-or-renew) in the same state directory
 that the server will use. Merge the
 [proxy example](../config/.local/state/llm-proxy/config.toml.example) into
 `<state-dir>/config.toml`, keeping existing settings. Choose a model your account
@@ -197,4 +197,4 @@ prompts, tool payloads, credentials or reasoning envelopes. See
 and telemetry boundaries.
 
 [Architecture and provenance](../architecture.md#responses-implementation-provenance) ·
-[Upstream Codex setup](../providers/codex.md) · [Verification checkpoint](../implementation-progress.md)
+[Upstream Codex setup](../reference/cli.md#accounts) · [Verification checkpoint](../implementation-progress.md)
