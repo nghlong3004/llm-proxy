@@ -207,12 +207,7 @@ async fn generate_response(
                     ProxyError::protocol("Response ended before streaming started")
                 })?;
                 if event.commits_generation() {
-                    let finished = match &event {
-                        GenerationEvent::Finish { usage, reason } => {
-                            Some((usage.clone(), reason.clone()))
-                        }
-                        _ => None,
-                    };
+                    let finished = event.completion().map(|(u, r)| (u.clone(), r.clone()));
                     let frames = encoder.event(event)?;
                     if frames.is_empty() {
                         return Err(ProxyError::protocol("No initial response frame"));
@@ -255,10 +250,7 @@ async fn generate_response(
                 let encoded = match event {
                     Some(Ok(event)) => {
                         if event.commits_generation() { log.commit(); }
-                        let terminal = match &event {
-                            GenerationEvent::Finish { usage, reason } => Some((usage.clone(), reason.clone())),
-                            _ => None,
-                        };
+                        let terminal = event.completion().map(|(u, r)| (u.clone(), r.clone()));
                         encoder.event(event).map(|frames| (frames, terminal))
                     }
                     Some(Err(error)) => Err(error),
@@ -298,6 +290,31 @@ async fn generate_response(
                 && let Some(log) = log.as_mut()
             {
                 log.commit();
+            }
+            if let GenerationEvent::NativeFrame(frame) = event {
+                if wire != Wire::Responses {
+                    return Err(ProxyError::protocol("Unexpected native response frame"));
+                }
+                if let Some((usage, reason)) = frame.completion {
+                    let mut payload = frame.payload;
+                    let response = payload
+                        .get_mut("response")
+                        .filter(|v| v.is_object())
+                        .ok_or_else(|| ProxyError::protocol("Missing native terminal response"))?;
+                    let response = response.take();
+                    let job_permit = permit.clone();
+                    let response = tokio::task::spawn_blocking(move || {
+                        let _permit = job_permit;
+                        Json(response).into_response()
+                    })
+                    .await
+                    .map_err(|_| ProxyError::protocol("Response encoding failed"))?;
+                    if let Some(log) = log.as_mut() {
+                        log.finish(&usage, &reason);
+                    }
+                    return Ok(retain_admission(response, permit));
+                }
+                continue;
             }
             accumulator.accept(event)?;
         }

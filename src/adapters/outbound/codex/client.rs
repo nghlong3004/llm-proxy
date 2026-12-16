@@ -1,7 +1,7 @@
 //! HTTP implementation of the provider Strategy; no agent-specific response encoding.
 use super::{
-    native_request, native_stream::NativeTranslator, quota, reasoning::ReasoningSigner, request,
-    search, sse::Decoder, stream::Translator,
+    native_request, native_stream::NativeRelay, quota, reasoning::ReasoningSigner, request, search,
+    sse::Decoder, stream::Translator,
 };
 use crate::adapters::outbound::sse::Frame;
 use crate::{
@@ -165,7 +165,7 @@ impl Codex {
             (
                 InferenceBody::Encoded(bytes),
                 route.model.clone(),
-                false,
+                options.responses_lite,
                 effort,
             )
         } else {
@@ -292,11 +292,11 @@ impl Codex {
         }
         enum Translation {
             Legacy(Translator),
-            Native(NativeTranslator),
+            Native(NativeRelay),
         }
         let mut translator = if let Some(native) = native {
             Translation::Native(
-                NativeTranslator::new(
+                NativeRelay::new(
                     request.model.clone(),
                     actual_model,
                     account.id,
@@ -321,6 +321,7 @@ impl Codex {
             Translation::Legacy(translator) => translator.finished(),
             Translation::Native(translator) => translator.finished(),
         };
+        let preparation = self.preparation;
         let mut first_byte = true;
         let body_wait_started = std::time::Instant::now();
         let request_id = context.request_id;
@@ -338,15 +339,30 @@ impl Codex {
                 let mut bytes = chunk.as_ref();
                 while let Some(frame) = decoder.next_frame(&mut bytes)? {
                     let Frame::Json(event) = frame else { continue };
-                    let events = match &mut translator {
-                        Translation::Legacy(translator) => {
+                    let events = match translator {
+                        Translation::Legacy(ref mut legacy) => {
                             if let Some(error) = quota::classify(status, &event, &response_headers, now()) {
                                 Err(error)?;
                             }
-                            translator.accept(&event)?
+                            legacy.accept(&event)?
                         }
-                        Translation::Native(translator) => {
-                            translator.accept_with_headers(&event, &response_headers)?
+                        Translation::Native(mut relay) if matches!(event["type"].as_str(),
+                            Some("response.output_item.done" | "response.completed" | "response.incomplete")) => {
+                            // Signatures, tool JSON validation and terminal snapshots can be
+                            // multi-MiB. Keep the job bounded even if the stream is dropped.
+                            let permit = preparation.clone().acquire_owned().await
+                                .map_err(|_| ProxyError::protocol("Response processing closed"))?;
+                            let headers = response_headers.clone();
+                            let (relay, events) = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let events = relay.accept_with_headers(event, &headers);
+                                (relay, events)
+                            }).await.map_err(|_| ProxyError::protocol("Response processing failed"))?;
+                            translator = Translation::Native(relay);
+                            events?
+                        }
+                        Translation::Native(ref mut relay) => {
+                            relay.accept_with_headers(event, &response_headers)?
                         }
                     };
                     for event in events { yield event; }

@@ -849,3 +849,177 @@ async fn malformed_sse_after_semantic_output_stays_postcommit_even_in_one_chunk(
     assert!(!body.contains("event: response.completed\n"));
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
+async fn native_relay_rotates_only_before_output_and_returns_the_same_public_json() {
+    async fn upstream(
+        State(attempts): State<Arc<Mutex<Vec<String>>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        let account = headers["authorization"].to_str().unwrap();
+        attempts.lock().unwrap().push(account.into());
+        assert_eq!(body["model"], "target");
+        assert_eq!(body["stream"], true);
+        assert!(!headers.contains_key("x-openai-internal-codex-responses-lite"));
+        let quota = json!({
+            "type": "response.failed",
+            "response": {"error": {
+                "code": "usage_limit_reached", "message": "PRIVATE", "resets_in_seconds": 3600
+            }}
+        });
+        let mut events = vec![json!({
+            "type": "response.created",
+            "response": {
+                "id": if account == "Bearer access-a" { "resp_discarded" } else { "resp_public" },
+                "model": "target", "created_at": 123, "instructions": "PRIVATE", "output": ["PRIVATE"]
+            }
+        })];
+        if account == "Bearer access-a" && body["instructions"] == "rotate" {
+            events.push(quota);
+        } else {
+            events.extend([
+                json!({
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": {
+                        "type": "message", "id": "msg", "phase": "commentary",
+                        "content": [], "private": "PRIVATE"
+                    }
+                }),
+                json!({
+                    "type": "response.content_part.added", "output_index": 0,
+                    "item_id": "msg", "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "logprobs": [], "debug": "PRIVATE"}
+                }),
+                json!({
+                    "type": "response.output_text.delta", "output_index": 0,
+                    "item_id": "msg", "content_index": 0,
+                    "delta": "", "encrypted_content": "PRIVATE"
+                }),
+                json!({
+                    "type": "response.output_text.delta", "output_index": 0,
+                    "item_id": "msg", "content_index": 0,
+                    "delta": "answer", "annotation": {"debug": "PRIVATE"}
+                }),
+            ]);
+            if body["instructions"] == "after" {
+                events.push(quota);
+            } else {
+                events.extend([
+                    json!({
+                        "type": "response.output_item.done", "output_index": 0,
+                        "item": {"type": "message", "id": "msg", "content": [
+                            {"type": "output_text", "text": "answer", "private": "PRIVATE"}
+                        ]}
+                    }),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_public", "model": "target", "completed_at": 124,
+                            "end_turn": true, "metadata": {"account": "PRIVATE"},
+                            "usage": {
+                                "input_tokens": 5, "output_tokens": 2,
+                                "output_tokens_details": {"reasoning_tokens": 1, "debug": "PRIVATE"}
+                            }
+                        }
+                    }),
+                ]);
+            }
+        }
+        let stream = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        ([("content-type", "text/event-stream")], stream)
+    }
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (url, server) = serve(
+        Router::new()
+            .route("/responses", post(upstream))
+            .with_state(attempts.clone()),
+    )
+    .await;
+    for after in [true, false] {
+        attempts.lock().unwrap().clear();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.login("a", credential("a", u64::MAX)).unwrap();
+        store.login("b", credential("b", u64::MAX)).unwrap();
+        let mut config: Config =
+            toml::from_str("[aliases]\nclient = 'target'\n[models.target]\nresponses_lite = false")
+                .unwrap();
+        config.codex_endpoint = format!("{url}/responses");
+        let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
+        providers.register(Arc::new(
+            Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+        ));
+        let app = llm_proxy::adapters::inbound::http::router(llm_proxy::bootstrap::http_state(
+            store, config, providers,
+        ));
+        let mut terminal = Value::Null;
+        for stream in [true, false] {
+            let request = axum::http::Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .header("x-openai-internal-codex-responses-lite", "true")
+                .body(Body::from(
+                    json!({
+                        "model": "client", "stream": stream, "input": "fixture",
+                        "instructions": if after { "after" } else { "rotate" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(app.clone(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("PRIVATE"));
+            if !stream {
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), terminal);
+                continue;
+            }
+            let frames: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame["sequence_number"], i);
+            }
+            assert_eq!(frames[3]["part"]["logprobs"], json!([]));
+            assert_eq!(frames[4]["delta"], "");
+            assert_eq!(frames[5]["delta"], "answer");
+            let last = frames.last().unwrap();
+            if after {
+                assert_eq!(last["type"], "response.failed");
+                assert_eq!(*attempts.lock().unwrap(), ["Bearer access-a"]);
+                break;
+            }
+            assert!(!text.contains("resp_discarded"));
+            assert_eq!(last["type"], "response.completed");
+            terminal = last["response"].clone();
+            assert_eq!(terminal["model"], "client");
+            assert_eq!(terminal["created_at"], 123);
+            assert_eq!(terminal["completed_at"], 124);
+            assert_eq!(terminal["end_turn"], true);
+            assert_eq!(terminal["output"][0]["phase"], "commentary");
+            assert_eq!(terminal["output"][0]["content"][0]["text"], "answer");
+            assert_eq!(
+                terminal["usage"]["output_tokens_details"]["reasoning_tokens"],
+                1
+            );
+        }
+        if !after {
+            assert_eq!(
+                *attempts.lock().unwrap(),
+                ["Bearer access-a", "Bearer access-b", "Bearer access-b"]
+            );
+        }
+    }
+    server.abort();
+}

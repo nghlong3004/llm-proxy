@@ -17,7 +17,7 @@ outbound adapters implement ports; bootstrap composes implementations
 | `adapters/inbound/control.rs` | Private Unix socket to activate the configured Codex model mappings |
 | `adapters/inbound/http/` | HTTP parsing, admission, SSE/buffered delivery, cancellation |
 | `adapters/inbound/http/anthropic/` | Anthropic Messages translation and SSE encoding |
-| `adapters/inbound/http/responses/` | OpenAI Responses translation and request-local SSE encoding |
+| `adapters/inbound/http/responses/` | OpenAI Responses admission, buffered delivery and SSE encoding |
 | `adapters/outbound/codex/` | Codex client, translation, quota, reasoning, search, tokenizer |
 | `adapters/outbound/account_usage.rs` | Unsupported-telemetry adapter for legacy account types |
 | `adapters/outbound/{http,sse}.rs` | Shared bounded body reading and SSE JSON framing |
@@ -149,22 +149,31 @@ and delivery policy, verifies signed reasoning ownership, and serializes under
 the outbound size limit. Anthropic continues through its normalized transcript
 translation; it never enters native preparation.
 
-The ingress can normalize one leading developer `additional_tools` catalog from
-the pinned CLI's Lite-profile request into full Responses `tools`. Declarations,
-namespaces, grammar and `reasoning.context` are preserved; ordinary history is
-not rewritten. It rejects mixed catalogs and incremental/history-resident
-prefixes rather than reconstructing tool state. This does not select a Lite
-upstream lane or relax opaque-state validation. The pinned contract comes from
-`core/src/client.rs`, `tools/src/tool_spec.rs` and `codex-api/src/common.rs`.
+Ingress validates developer `additional_tools` batches without moving them.
+The resolved model, never an incoming header, selects the upstream wire format.
+Lite requires in-band tools and preserves batch positions. Full accepts ordinary
+requests or lifts one leading batch into `tools`. It cannot safely move a later
+batch ahead of prior turns. Mixed catalogs and duplicate declarations are
+rejected. The pinned contract comes from `core/src/client.rs`,
+`tools/src/tool_spec.rs` and `codex-api/src/common.rs`.
 
-The Codex stream tracker validates typed item identities, authoritative snapshots,
-terminal state and resource bounds before emitting shared generation events.
-Namespace, assistant phase, client search items, structured text results and
-`end_turn` have explicit representations. Unknown semantic events fail closed;
-known control events do not commit a generation. Both HTTP delivery modes use
-the same terminal/lifecycle information.
+`NativeRelay` validates item identities, typed fragments, snapshots and resource
+bounds. It emits `GenerationEvent::NativeFrame` rather than transcript blocks.
+Public deltas, content-part events and hosted-search progress keep their native
+boundaries. Item and response views exclude private metadata. A completed
+reasoning item gets one identity-bound signature; later snapshots cannot replace
+it. The tracker supplies missing `output_item.done` events from authoritative
+terminal snapshots and supplies missing terminal output from tracked items.
+Incomplete tool calls are not announced as finished.
 
-Hosted `web_search` is a target-model opt-in on the native non-Lite lane.
+Handshakes are held until semantic output, so an exhausted attempt cannot leak
+its response ID. Quota data stays internal. The application handles commitment,
+usage, affinity and cancellation without inspecting frame JSON. HTTP assigns
+public sequence numbers and uses the same terminal object for SSE and buffered
+JSON. Unknown semantic events fail closed. The Messages translator and
+normalized accumulator do not process native frames.
+
+Hosted `web_search` is a target-model opt-in on both native lanes.
 The route is checked before dispatch. The proxy forwards client search controls
 unchanged and validates public search items and citations; the upstream alone
 performs searches and page retrieval. Opaque search payloads do not cross the

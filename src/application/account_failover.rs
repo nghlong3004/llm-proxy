@@ -155,7 +155,7 @@ pub(super) fn generate(
                             if event.commits_generation() {
                                 log.commit();
                             }
-                            if let GenerationEvent::Finish { reason, .. } = &event {
+                            if let Some((_, reason)) = event.completion() {
                                 if matches!(reason, StopReason::EndTurn | StopReason::ToolUse)
                                     && let Some(affinity) = affinity.take()
                                 {
