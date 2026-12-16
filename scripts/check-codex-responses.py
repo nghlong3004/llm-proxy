@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run real Codex CLI 0.175.0 against a proxy and synthetic Responses backend.
+"""Run Codex CLI 0.175.0 or 0.178.0 against a proxy and synthetic Responses backend.
 
     unshare -Urn sh -c 'ip link set lo up && exec python3 -I scripts/check-codex-responses.py'
 
@@ -225,11 +225,16 @@ def namespace_events(index, search):
     return fixture_events(3)
 
 
-def code_mode_events(index):
-    if index == 0:
-        delta = {"type": "response.custom_tool_call_input.delta", "delta": CODE_CALL["input"]}
-        return response_events("code", CODE_CALL, {"input": ""}, [delta], [])
-    return fixture_events(3)
+def code_mode_events(index, reasoning):
+    if index:
+        return fixture_events(3)
+    delta = {"type": "response.custom_tool_call_input.delta", "delta": CODE_CALL["input"]}
+    events = response_events("code", CODE_CALL, {"input": ""}, [delta], [REASONING] if reasoning else [])
+    if reasoning:
+        # Only the first completed item should be replayed on the next turn.
+        events[1]["item"]["encrypted_content"] = "synthetic-draft"
+        events[-1]["response"]["output"][0] = {**REASONING, "encrypted_content": "synthetic-snapshot"}
+    return events
 
 
 def response_events(response_id, item, initial, deltas, reasoning):
@@ -271,7 +276,7 @@ def stop(process):
         process.wait(timeout=5)
 
 
-def run(binary, codex, timeout, code_mode):
+def run(binary, codex, timeout, code_mode, lite):
     sessions, failures = [], []
     observed = {"scenario": "tools", "attempts": 0}
     auth = CLIENT_TOKEN if binary is None else UPSTREAM_TOKEN
@@ -317,11 +322,13 @@ def run(binary, codex, timeout, code_mode):
                 if binary is not None:
                     require("x-codex-turn-metadata" not in self.headers, "client_turn_metadata_leaked")
                     require("x-codex-beta-features" not in self.headers, "codex_beta_features_leaked")
-                    require("x-openai-internal-codex-responses-lite" not in self.headers, "lite_selector_leaked")
+                    selector = self.headers.get("x-openai-internal-codex-responses-lite")
+                    expected_lite = lite and scenario.startswith("gpt6_")
+                    require(selector == ("true" if expected_lite else None), "wrong_lite_selector")
                     require("client_metadata" not in body, "client_metadata_leaked")
                 if scenario.startswith("gpt6_"):
                     prefixes = [item for item in body["input"] if item["type"] == "additional_tools"]
-                    if binary is None:
+                    if binary is None or lite:
                         require(len(prefixes) == 1 and body["input"][0] is prefixes[0]
                                 and prefixes[0]["role"] == "developer" and "tools" not in body,
                                 "unexpected_gpt6_tool_prefix")
@@ -358,9 +365,15 @@ def run(binary, codex, timeout, code_mode):
                 elif scenario in ("code_mode", "gpt6_code_mode"):
                     self.check_code_mode(body, index)
                     sessions.append(session)
-                    events = code_mode_events(index)
+                    if scenario == "gpt6_code_mode":
+                        replay = [{key: item.get(key) for key in REASONING} for item in body["input"]
+                                  if item["type"] == "reasoning"]
+                        require(replay == ([REASONING] if index else []), "code_mode_reasoning_replay_changed")
+                    events = code_mode_events(index, scenario == "gpt6_code_mode")
                 else:
-                    self.check_tools(body, index, scenario != "tools_agent_disabled")
+                    # 0.178.0 still declares Tool Search with multi_agent disabled.
+                    search = scenario != "tools_agent_disabled" or version == "codex-cli 0.178.0"
+                    self.check_tools(body, index, search)
                     sessions.append(session)
                     events = fixture_events(index)
                 for event in events:
@@ -511,7 +524,7 @@ responses_lite = false
 native_web_search = true
 
 [models."{GPT6_MODEL}"]
-responses_lite = false
+responses_lite = {str(lite).lower()}
 native_web_search = true
 ''')
                     with socket.socket() as probe:
@@ -536,7 +549,7 @@ native_web_search = true
                 environment.update({"CODEX_HOME": str(codex_home), "CODEX_SYNTHETIC_TOKEN": CLIENT_TOKEN})
                 version = subprocess.run([str(codex), "--version"], cwd=work, env=environment,
                                          capture_output=True, text=True, timeout=5, check=True).stdout.strip()
-                require(version == "codex-cli 0.175.0", "unsupported_codex_client_version")
+                require(version in ("codex-cli 0.175.0", "codex-cli 0.178.0"), "unsupported_codex_client_version")
                 command = [str(codex), "exec", "--strict-config", "--ephemeral", "--sandbox", "workspace-write",
                            "--json", "-C", str(work)]
                 tool_prompt = "Read fixture.txt, replace before with after, and verify by reading it again."
@@ -628,7 +641,7 @@ native_web_search = true
                 mock.shutdown()
                 server_thread.join(timeout=5)
     print(json.dumps({"result": "PASS", "client": version, "mode": "stub" if binary is None else "proxy",
-                      "attempts": attempts, "live_upstream_verified": False}))
+                      "attempts": attempts, "gpt6_proxy_lite": lite, "live_upstream_verified": False}))
     return 0
 
 
@@ -637,9 +650,12 @@ def main():
     parser.add_argument("--codex", type=Path, default=shutil.which("codex"))
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/llm-proxy")
     parser.add_argument("--stub-only", action="store_true")
+    parser.add_argument("--lite", action="store_true", help="Route the GPT-6 profile through native Lite")
     parser.add_argument("--code-mode", action="store_true", help="Also test the pinned CLI’s experimental Code Mode")
     parser.add_argument("--timeout", type=int, metavar="SECONDS", default=20)
     args = parser.parse_args()
+    if args.stub_only and args.lite:
+        parser.error("--lite selects a proxy route; omit --stub-only")
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
     blockers = {
@@ -652,7 +668,7 @@ def main():
             print(json.dumps({"result": "BLOCKED", "reason": reason}))
             return 2
     try:
-        return run(None if args.stub_only else args.binary.resolve(), args.codex.resolve(), args.timeout, args.code_mode)
+        return run(None if args.stub_only else args.binary.resolve(), args.codex.resolve(), args.timeout, args.code_mode, args.lite)
     except (KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
         reason = str(error) if type(error) is ValueError else type(error).__name__
         print(json.dumps({"result": "FAIL", "reason": reason}))

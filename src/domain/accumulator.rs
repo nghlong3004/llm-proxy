@@ -200,6 +200,9 @@ impl Accumulator {
                 }
                 self.terminal = Some((usage, reason));
             }
+            GenerationEvent::NativeFrame(_) => {
+                return Err(ProxyError::protocol("Native frame in normalized output"));
+            }
             GenerationEvent::Ping | GenerationEvent::QuotaSnapshot(_) => {}
         }
         Ok(())

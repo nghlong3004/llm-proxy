@@ -13,7 +13,7 @@ const MAX_REASONING_ENVELOPE: usize = 12 * 1024 * 1024;
 const DEFAULT_NAMESPACE: &str = "functions";
 
 pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
-    let Value::Object(mut body) = value else {
+    let Value::Object(body) = value else {
         return Err(ProxyError::invalid("Expected a JSON object"));
     };
     allowed_fields(
@@ -68,20 +68,23 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
     {
         return Err(ProxyError::invalid("Invalid prompt_cache_key"));
     }
-    normalize_additional_tools(&mut body)?;
     let input = body
         .get("input")
         .ok_or_else(|| ProxyError::invalid("input is required"))?;
+    let mut catalog = Catalog::default();
     let hosted_search_history = if input.is_string() {
         false
     } else {
-        validate_items(array(input)?)?
+        validate_items(array(input)?, &mut catalog)?
     };
-    let tools = non_null(&body, "tools")
-        .map(array)
-        .transpose()?
-        .unwrap_or_default();
-    let catalog = validate_tools(tools, ToolList::Request)?;
+    if let Some(tools) = non_null(&body, "tools") {
+        if catalog.additional_tool_batches != 0 {
+            return Err(ProxyError::invalid(
+                "additional_tools cannot be combined with top-level tools",
+            ));
+        }
+        validate_tools(array(tools)?, ToolList::Request, &mut catalog)?;
+    }
     validate_tool_choice(&body, &catalog)?;
     validate_controls(&body)?;
     let include = non_null(&body, "include")
@@ -104,6 +107,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
         })
         .transpose()?;
     let encrypted_reasoning = !include.is_empty();
+    let additional_tool_batches = catalog.additional_tool_batches;
     let uses_hosted_web_search = catalog.hosted_search || hosted_search_history;
     Ok(GenerationRequest {
         purpose: RequestPurpose::Conversation,
@@ -111,6 +115,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
             body,
             encrypted_reasoning,
             uses_hosted_web_search,
+            additional_tool_batches,
         }),
         model,
         system: String::new(),
@@ -127,57 +132,29 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
     })
 }
 
-/// The pinned CLI's Lite profile carries request-scoped tool declarations in a
-/// developer prefix. Normalize that prefix to our full Responses lane before
-/// applying the same catalog, capability and tool-choice validation as usual.
-fn normalize_additional_tools(body: &mut Map<String, Value>) -> Result<(), ProxyError> {
-    let Some(value @ Value::Array(_)) = body.get("input") else {
-        return Ok(());
-    };
-    // Bound the original array before scanning or removing its prefix.
-    let input = array(value)?;
-    let mut prefixes = input
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.get("type").and_then(Value::as_str) == Some("additional_tools"));
-    let Some((index, prefix)) = prefixes.next() else {
-        return Ok(());
-    };
-    if index != 0 || prefixes.next().is_some() || non_null(body, "tools").is_some() {
-        return Err(ProxyError::invalid(
-            "additional_tools requires one leading prefix and no top-level tools",
-        ));
-    }
-    let prefix = fields(prefix, &["type", "id", "role", "tools"])?;
-    if string(prefix, "role")? != "developer" {
+/// Validate one in-band declaration batch. Keep its position and identity until
+/// the resolved route determines whether the request can use full Responses.
+fn validate_additional_tools<'a>(
+    item: &'a Map<String, Value>,
+    catalog: &mut Catalog<'a>,
+) -> Result<(), ProxyError> {
+    allowed_fields(item, &["type", "id", "role", "tools"])?;
+    if string(item, "role")? != "developer" {
         return Err(ProxyError::invalid(
             "additional_tools requires the developer role",
         ));
     }
-    if let Some(id) = optional_string(prefix, "id")?
-        && (!super::valid_identifier(id)
-            || input
-                .iter()
-                .skip(1)
-                .any(|item| item.get("id").and_then(Value::as_str) == Some(id)))
-    {
-        return Err(ProxyError::invalid("Invalid or duplicate item ID"));
-    }
-    array(
-        prefix
-            .get("tools")
-            .ok_or_else(|| ProxyError::invalid("Missing additional tools"))?,
-    )?;
-    let Some(Value::Array(input)) = body.get_mut("input") else {
-        return Err(ProxyError::invalid("Missing additional tools input"));
-    };
-    let mut prefix = input.remove(0);
-    let tools = prefix
-        .as_object_mut()
-        .and_then(|prefix| prefix.remove("tools"))
+    let tools = item
+        .get("tools")
         .ok_or_else(|| ProxyError::invalid("Missing additional tools"))?;
-    body.insert("tools".into(), tools);
-    Ok(())
+    let tools = array(tools)?;
+    // A split catalog has the same top-level and flattened limits as a single list.
+    catalog.additional_tool_batches += 1;
+    catalog.additional_entries += tools.len();
+    if catalog.additional_entries > MAX_ITEMS {
+        return Err(ProxyError::invalid("Tool catalog exceeds 4096 entries"));
+    }
+    validate_tools(tools, ToolList::Request, catalog)
 }
 
 fn validate_controls(body: &Map<String, Value>) -> Result<(), ProxyError> {
@@ -230,7 +207,7 @@ struct Call<'a> {
     completed: bool,
 }
 
-fn validate_items(items: &[Value]) -> Result<bool, ProxyError> {
+fn validate_items<'a>(items: &'a [Value], catalog: &mut Catalog<'a>) -> Result<bool, ProxyError> {
     let mut item_ids = HashSet::new();
     let mut calls = HashMap::new();
     let mut hosted_search = false;
@@ -247,6 +224,7 @@ fn validate_items(items: &[Value]) -> Result<bool, ProxyError> {
             None => hosted_search |= validate_message(object)?,
             Some(value) => match value.as_str() {
                 Some("message") => hosted_search |= validate_message(object)?,
+                Some("additional_tools") => validate_additional_tools(object, catalog)?,
                 Some("web_search_call") => {
                     allowed_fields(object, &["type", "id", "status", "action"])?;
                     if non_null(object, "action").is_some_and(|action| !valid_action(action)) {
@@ -446,7 +424,11 @@ fn validate_result(
             let tools = item
                 .get("tools")
                 .ok_or_else(|| ProxyError::invalid("Tool search output requires tools"))?;
-            validate_tools(array(tools)?, ToolList::SearchResult)?;
+            validate_tools(
+                array(tools)?,
+                ToolList::SearchResult,
+                &mut Catalog::default(),
+            )?;
         }
         CallKind::Function | CallKind::Custom => {
             let allowed: &[&str] = if kind == CallKind::Function {
@@ -566,10 +548,15 @@ struct Catalog<'a> {
     namespaces: HashSet<&'a str>,
     search: bool,
     hosted_search: bool,
+    additional_tool_batches: usize,
+    additional_entries: usize,
 }
 
-fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyError> {
-    let mut catalog = Catalog::default();
+fn validate_tools<'a>(
+    tools: &'a [Value],
+    list: ToolList,
+    catalog: &mut Catalog<'a>,
+) -> Result<(), ProxyError> {
     for tool in tools {
         let tool = object(tool)?;
         match required_string(tool, "type")? {
@@ -584,7 +571,7 @@ fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyE
                     .get("tools")
                     .ok_or_else(|| ProxyError::invalid("Namespace requires tools"))?;
                 for child in array(children)? {
-                    register_tool(object(child)?, namespace, list, &mut catalog)?;
+                    register_tool(object(child)?, namespace, list, catalog)?;
                 }
             }
             "tool_search" if list == ToolList::Request => {
@@ -611,10 +598,10 @@ fn validate_tools(tools: &[Value], list: ToolList) -> Result<Catalog<'_>, ProxyE
                     "Search result custom tool requires a namespace",
                 ));
             }
-            _ => register_tool(tool, DEFAULT_NAMESPACE, list, &mut catalog)?,
+            _ => register_tool(tool, DEFAULT_NAMESPACE, list, catalog)?,
         }
     }
-    Ok(catalog)
+    Ok(())
 }
 
 fn validate_hosted_search(tool: &Map<String, Value>) -> Result<(), ProxyError> {
@@ -939,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_one_request_scoped_tools_prefix_without_changing_the_catalog() {
+    fn preserves_one_request_scoped_tools_prefix_until_route_selection() {
         let tools = json!([
             {"type":"namespace", "name":"functions", "description":"", "tools":[
                 {"type":"custom", "name":"exec", "description":"Run code", "format":{
@@ -971,19 +958,20 @@ mod tests {
         }))
         .unwrap();
         let native = request.transcript.unwrap();
-        assert_eq!(native.body["tools"], tools);
-        assert_eq!(native.body["input"], history);
+        assert_eq!(native.additional_tool_batches, 1);
+        assert!(native.body.get("tools").is_none());
+        assert_eq!(native.body["input"], Value::Array(input));
         assert_eq!(native.body["reasoning"], reasoning);
         assert!(native.uses_hosted_web_search);
     }
 
     #[test]
-    fn rejects_ambiguous_incremental_or_private_tools_prefixes() {
+    fn rejects_ambiguous_or_private_tools_prefixes() {
         let prefix =
             json!({"type":"additional_tools", "id":"at_fixture", "role":"developer", "tools":[]});
         for input in [
             json!([prefix, prefix]),
-            json!([{"role":"user", "content":"hello"}, prefix]),
+            json!([{"role":"user", "id":"at_fixture", "content":"hello"}, prefix]),
             json!([prefix, {"type":"message", "id":"at_fixture", "role":"user", "content":"hello"}]),
         ] {
             assert!(decode(with_input(input)).is_err());
@@ -1024,6 +1012,62 @@ mod tests {
         let mut invalid = with_input(json!("hello"));
         invalid["reasoning"] = json!({"context":"unknown"});
         assert!(decode(invalid).is_err());
+    }
+
+    fn batch(tools: Value) -> Value {
+        json!({"type":"additional_tools", "role":"developer", "tools":tools})
+    }
+
+    #[test]
+    fn incremental_batches_share_tool_choice_and_conflict_checks() {
+        let function = batch(json!([{"type":"function", "name":"find"}]));
+        let custom = batch(json!([{"type":"custom", "name":"edit"}]));
+        let namespace = batch(json!([{
+            "type":"namespace", "name":"functions", "description":"",
+            "tools":[{"type":"custom", "name":"find"}]
+        }]));
+        let mut body = with_input(json!([function, custom]));
+        for (kind, name) in [("function", "find"), ("custom", "edit")] {
+            body["tool_choice"] = json!({"type":kind, "name":name});
+            assert_eq!(
+                decode(body.clone())
+                    .unwrap()
+                    .transcript
+                    .unwrap()
+                    .additional_tool_batches,
+                2
+            );
+        }
+        body["tool_choice"] = json!({"type":"function", "name":"edit"});
+        assert!(decode(body).is_err());
+        assert!(decode(with_input(json!([function, namespace]))).is_err());
+        for duplicate in [
+            function,
+            namespace,
+            batch(json!([{"type":"web_search"}])),
+            batch(json!([{
+                "type":"tool_search", "execution":"client", "description":"", "parameters":{}
+            }])),
+        ] {
+            let input = json!([duplicate, {"role":"user", "content":"test"}, duplicate]);
+            assert!(decode(with_input(input)).is_err());
+        }
+    }
+
+    #[test]
+    fn incremental_catalog_limits_apply_across_batches_and_namespaces() {
+        let tools: Vec<_> = (0..MAX_ITEMS)
+            .map(|index| json!({"type":"function", "name":format!("f{index}")}))
+            .collect();
+        let flat = batch(json!(tools));
+        let nested = batch(json!([{
+            "type":"namespace", "name":"ns", "description":"", "tools":tools
+        }]));
+        let search = batch(json!([{"type":"web_search"}]));
+        let extra = batch(json!([{"type":"function", "name":"extra"}]));
+        assert!(decode(with_input(json!([flat]))).is_ok());
+        assert!(decode(with_input(json!([flat, search]))).is_err());
+        assert!(decode(with_input(json!([nested, extra]))).is_err());
     }
 
     #[test]

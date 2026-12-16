@@ -5,11 +5,18 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+#[derive(PartialEq, Eq)]
+enum Lifecycle {
+    Initial,
+    Native,
+    Normalized,
+    Terminal,
+}
+
 pub(super) struct Encoder {
     id: String,
     model: String,
-    started: bool,
-    terminal: bool,
+    lifecycle: Lifecycle,
     created_at: u64,
     sequence: u64,
     output: Accumulator,
@@ -20,8 +27,7 @@ impl Encoder {
         Self {
             id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
             model,
-            started: false,
-            terminal: false,
+            lifecycle: Lifecycle::Initial,
             created_at: crate::domain::time::now(),
             sequence: 0,
             output: Accumulator::default(),
@@ -52,7 +58,53 @@ impl StreamEncoder for Encoder {
         if !event.commits_generation() {
             return Ok(Vec::new());
         }
-        if self.terminal || (!self.started && !matches!(event, GenerationEvent::Start { .. })) {
+        if let GenerationEvent::NativeFrame(frame) = event {
+            let mut payload = frame.payload;
+            let name = payload["type"]
+                .as_str()
+                .filter(|name| {
+                    name.starts_with("response.")
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || matches!(b, b'.' | b'_'))
+                })
+                .ok_or_else(|| ProxyError::protocol("Invalid native event name"))?
+                .to_owned();
+            match (&self.lifecycle, name.as_str()) {
+                (Lifecycle::Initial, "response.created") => {
+                    self.id = payload["response"]["id"]
+                        .as_str()
+                        .ok_or_else(|| ProxyError::protocol("Missing native response ID"))?
+                        .into();
+                    self.created_at = payload["response"]["created_at"]
+                        .as_u64()
+                        .unwrap_or(self.created_at);
+                    self.lifecycle = Lifecycle::Native;
+                }
+                (Lifecycle::Native, "response.completed" | "response.incomplete")
+                    if frame.completion.is_some() =>
+                {
+                    self.lifecycle = Lifecycle::Terminal;
+                }
+                (Lifecycle::Native, ty)
+                    if !matches!(
+                        ty,
+                        "response.created" | "response.completed" | "response.incomplete"
+                    ) && frame.completion.is_none() => {}
+                _ => return Err(ProxyError::protocol("Invalid native response lifecycle")),
+            }
+            // Control events are private and terminal-only outputs may add item frames.
+            // Number the public stream, including a possible local response.failed.
+            payload["sequence_number"] = json!(self.sequence);
+            self.sequence += 1;
+            return Ok(vec![(name, payload)]);
+        }
+        let expected = if matches!(event, GenerationEvent::Start { .. }) {
+            Lifecycle::Initial
+        } else {
+            Lifecycle::Normalized
+        };
+        if self.lifecycle != expected {
             return Err(ProxyError::protocol("Invalid response stream lifecycle"));
         }
         let mut frames = Vec::new();
@@ -61,7 +113,7 @@ impl StreamEncoder for Encoder {
                 self.output.accept(event.clone())?;
                 self.id.clone_from(id);
                 self.model.clone_from(model);
-                self.started = true;
+                self.lifecycle = Lifecycle::Normalized;
                 let response = envelope(
                     &self.id,
                     &self.model,
@@ -233,7 +285,7 @@ impl StreamEncoder for Encoder {
                 self.output.accept(event)?;
                 let output = std::mem::take(&mut self.output).finish()?;
                 let response = buffered(output, self.created_at);
-                self.terminal = true;
+                self.lifecycle = Lifecycle::Terminal;
                 frames.push(self.frame(name, json!({"response":response})));
             }
             _ => {
@@ -246,10 +298,10 @@ impl StreamEncoder for Encoder {
     }
 
     fn error(&mut self, error: &ProxyError) -> Frames {
-        if self.terminal {
+        if self.lifecycle == Lifecycle::Terminal {
             return Vec::new();
         }
-        self.terminal = true;
+        self.lifecycle = Lifecycle::Terminal;
         let output = self
             .output
             .blocks()

@@ -470,6 +470,8 @@ pub struct NativeRequest {
     pub body: Map<String, Value>,
     pub encrypted_reasoning: bool,
     pub uses_hosted_web_search: bool,
+    /// Validated in-band catalogs, retained in input order until route selection.
+    pub additional_tool_batches: usize,
 }
 
 impl std::fmt::Debug for NativeRequest {
@@ -525,8 +527,23 @@ impl StopReason {
         )
     }
 }
+/// A validated public native frame. Its payload can contain tool data and signed
+/// replay state; never expose it through diagnostic formatting.
+#[derive(Clone)]
+pub struct NativeFrame {
+    pub(crate) payload: Value,
+    pub(crate) completion: Option<(Usage, StopReason)>,
+}
+
+impl std::fmt::Debug for NativeFrame {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("NativeFrame").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum GenerationEvent {
+    NativeFrame(NativeFrame),
     Start {
         id: String,
         model: String,
@@ -585,6 +602,16 @@ pub enum GenerationEvent {
     Ping,
 }
 impl GenerationEvent {
+    /// Both normalized and native providers report completion to the same
+    /// failover, affinity and request-accounting paths.
+    pub(crate) fn completion(&self) -> Option<(&Usage, &StopReason)> {
+        match self {
+            Self::Finish { usage, reason } => Some((usage, reason)),
+            Self::NativeFrame(frame) => frame.completion.as_ref().map(|(u, r)| (u, r)),
+            _ => None,
+        }
+    }
+
     /// Providers may map handshake metadata to Ping, but all generation events commit.
     pub fn commits_generation(&self) -> bool {
         !matches!(self, Self::Ping | Self::QuotaSnapshot(_))

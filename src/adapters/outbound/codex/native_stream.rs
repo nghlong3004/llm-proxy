@@ -1,4 +1,5 @@
-//! Translate Codex Responses events without flattening native output items.
+//! Validate native item lifecycles while relaying public Responses events.
+mod public;
 use super::reasoning::ReasoningSigner;
 use crate::adapters::responses_search::{valid_action, valid_citation};
 use crate::domain::{
@@ -6,6 +7,7 @@ use crate::domain::{
     *,
 };
 use axum::http::HeaderMap;
+use public::{frame, public_fragment};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -98,8 +100,6 @@ struct Part {
     kind: ItemDeltaKind,
     text: String,
     citations: Vec<UrlCitation>,
-    emitted_citations: usize,
-    announced: bool,
     done: bool,
 }
 
@@ -109,15 +109,13 @@ impl Part {
             kind,
             text: String::new(),
             citations: Vec::new(),
-            emitted_citations: 0,
-            announced: false,
             done: false,
         }
     }
 
-    fn apply<'a>(&mut self, patch: Patch<'a>, budget: &mut Budget) -> Result<&'a str, ProxyError> {
+    fn apply(&mut self, patch: Patch<'_>, budget: &mut Budget) -> Result<(), ProxyError> {
         let suffix = match patch {
-            Patch::Metadata => return Ok(""),
+            Patch::Metadata => return Ok(()),
             Patch::Delta(delta) if !self.done => delta,
             Patch::Delta(_) | Patch::Added(_) if self.done => {
                 return Err(ProxyError::protocol(
@@ -145,7 +143,7 @@ impl Part {
         budget.bytes(suffix.len())?;
         self.text.push_str(suffix);
         self.done |= matches!(patch, Patch::Done(_));
-        Ok(suffix)
+        Ok(())
     }
 }
 
@@ -191,6 +189,7 @@ enum Body {
     Reasoning {
         summary: Vec<Part>,
         encrypted: Option<String>,
+        signature: Option<String>,
     },
     Call {
         kind: InputKind,
@@ -227,7 +226,6 @@ struct Item {
     id: Option<String>,
     body: Body,
     phase: Phase,
-    started: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -349,6 +347,7 @@ impl Item {
             Shape::Reasoning => Body::Reasoning {
                 summary: Vec::new(),
                 encrypted: None,
+                signature: None,
             },
             Shape::Call {
                 kind,
@@ -398,7 +397,6 @@ impl Item {
             id: id.map(str::to_owned),
             body,
             phase: Phase::Open,
-            started: false,
         })
     }
 
@@ -448,23 +446,13 @@ impl Item {
 
     fn observe_metadata(
         &mut self,
-        index: usize,
         shape: Shape<'_>,
         budget: &mut Budget,
-        out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         let mutable = self.phase != Phase::Done;
         match (&mut self.body, shape) {
             (Body::Message { phase, .. }, Shape::Message { phase: next }) => {
-                if append_metadata(phase, next, mutable, budget)?
-                    && self.started
-                    && let Some(phase) = phase
-                {
-                    out.push(GenerationEvent::ItemPhase {
-                        index,
-                        phase: phase.clone(),
-                    });
-                }
+                append_metadata(phase, next, mutable, budget)?;
             }
             (
                 Body::Result {
@@ -484,89 +472,10 @@ impl Item {
         Ok(())
     }
 
-    fn block(&self) -> Option<TranscriptItem> {
-        let id = self.id.clone();
-        Some(match &self.body {
-            Body::Message { phase, .. } => TranscriptItem::Message {
-                id,
-                phase: phase.clone(),
-                parts: Vec::new(),
-            },
-            Body::Reasoning { .. } => TranscriptItem::Reasoning {
-                id,
-                summary: Vec::new(),
-                signature: None,
-            },
-            Body::Call {
-                kind,
-                call_id,
-                name,
-                namespace,
-                ..
-            } => TranscriptItem::Call {
-                item_id: id,
-                call_id: call_id.clone(),
-                name: name.clone(),
-                namespace: namespace.clone(),
-                input: match kind {
-                    InputKind::Function => ToolInput::Function(String::new()),
-                    InputKind::Custom => ToolInput::Custom(String::new()),
-                },
-            },
-            // Results and search calls are snapshots, not delta streams.
-            Body::Result {
-                kind,
-                call_id,
-                name,
-                namespace,
-                output,
-            } => TranscriptItem::Result {
-                item_id: id,
-                call_id: call_id.clone(),
-                custom: *kind == InputKind::Custom,
-                name: name.clone(),
-                namespace: namespace.clone(),
-                output: output.clone()?,
-            },
-            Body::HostedSearch { action, .. } => TranscriptItem::HostedWebSearch {
-                id: id?,
-                action: action.clone(),
-            },
-            Body::Search { call_id, arguments } => TranscriptItem::Extension {
-                id,
-                payload: json!({
-                    "type": "tool_search_call", "call_id": call_id,
-                    "execution": "client", "arguments": arguments.as_ref()?,
-                }),
-            },
-        })
-    }
-
-    fn deferred(&self) -> bool {
-        matches!(
-            self.body,
-            Body::Result { .. } | Body::Search { .. } | Body::HostedSearch { .. }
-        )
-    }
-
-    fn take_start(&mut self, index: usize) -> Option<GenerationEvent> {
-        if self.started {
-            return None;
-        }
-        let block = self.block()?;
-        self.started = true;
-        Some(GenerationEvent::BlockStart {
-            index,
-            block: Content::Item(Box::new(block)),
-        })
-    }
-
     fn part_update(
         &mut self,
-        index: usize,
         fragment: Fragment<'_>,
         budget: &mut Budget,
-        out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         let Fragment { part, kind, .. } = fragment;
         let state = match &mut self.body {
@@ -585,7 +494,7 @@ impl Item {
                 ));
             }
         };
-        emit_part(index, state, fragment, budget, out)
+        apply_fragment(state, fragment, budget)
     }
 }
 
@@ -604,33 +513,21 @@ fn part_state<'a>(
         .ok_or_else(|| ProxyError::protocol("Missing earlier native response part"))
 }
 
-fn emit_part(
-    index: usize,
+fn apply_fragment(
     state: &mut Part,
     fragment: Fragment<'_>,
     budget: &mut Budget,
-    out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
     let Fragment {
-        part,
         kind,
         patch,
         citations,
+        ..
     } = fragment;
     if state.kind != kind {
         return Err(ProxyError::protocol("Native response part type changed"));
     }
-    let suffix = state.apply(patch, budget)?;
-    // Even an empty first event creates a typed part for the buffered and streaming lanes.
-    if !suffix.is_empty() || !state.announced {
-        state.announced = true;
-        out.push(GenerationEvent::ItemDelta {
-            index,
-            part,
-            kind,
-            text: suffix.into(),
-        });
-    }
+    state.apply(patch, budget)?;
     if let Some(citations) = citations {
         let invalid = || ProxyError::protocol("Invalid native URL citation sequence");
         let (earlier, appended) = match citations {
@@ -660,22 +557,16 @@ fn emit_part(
             state.citations.push(citation);
         }
     }
-    // An annotation can refer to text that arrives in a later delta. Do not emit it yet.
-    for citation in &state.citations[state.emitted_citations..] {
-        if citation.end_index > state.text.len() {
-            if state.done {
-                return Err(ProxyError::protocol(
-                    "Native URL citation exceeds its text part",
-                ));
-            }
-            break;
-        }
-        state.emitted_citations += 1;
-        out.push(GenerationEvent::ItemCitation {
-            index,
-            part,
-            citation: citation.clone(),
-        });
+    // Native annotations can precede the text they reference. Validate the final span.
+    if state.done
+        && state
+            .citations
+            .iter()
+            .any(|c| c.end_index > state.text.len())
+    {
+        return Err(ProxyError::protocol(
+            "Native URL citation exceeds its text part",
+        ));
     }
     Ok(())
 }
@@ -716,7 +607,7 @@ struct CallIdentity {
     result: Option<CallKind>,
 }
 
-pub(super) struct NativeTranslator {
+pub(super) struct NativeRelay {
     client_model: String,
     model: String,
     account: String,
@@ -726,7 +617,8 @@ pub(super) struct NativeTranslator {
     include_encrypted: bool,
     allow_hosted_web_search: bool,
     id: Option<String>,
-    started: bool,
+    public_id: Option<String>,
+    created_at: Option<u64>,
     finished: bool,
     budget: Budget,
     items: BTreeMap<usize, Item>,
@@ -734,7 +626,7 @@ pub(super) struct NativeTranslator {
     calls: HashMap<String, CallIdentity>,
 }
 
-impl NativeTranslator {
+impl NativeRelay {
     pub(super) fn new(
         client_model: String,
         model: String,
@@ -754,7 +646,8 @@ impl NativeTranslator {
             include_encrypted,
             allow_hosted_web_search: false,
             id: None,
-            started: false,
+            public_id: None,
+            created_at: None,
             finished: false,
             budget: Budget::default(),
             items: BTreeMap::new(),
@@ -786,27 +679,6 @@ impl NativeTranslator {
             }
         }
         Ok(())
-    }
-
-    fn start(&mut self, out: &mut Vec<GenerationEvent>) {
-        if !self.started {
-            self.started = true;
-            out.push(GenerationEvent::Start {
-                id: self
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::new_v4().simple())),
-                model: self.client_model.clone(),
-                input_tokens: self.estimated_input,
-            });
-        }
-    }
-
-    fn begin_item(&mut self, index: usize, item: &mut Item, out: &mut Vec<GenerationEvent>) {
-        if let Some(start) = item.take_start(index) {
-            self.start(out);
-            out.push(start);
-        }
     }
 
     fn register(&mut self, id: Option<&str>, shape: Shape<'_>) -> Result<(), ProxyError> {
@@ -879,31 +751,41 @@ impl NativeTranslator {
             }
             _ => {}
         }
-        item.observe_metadata(index, shape, &mut self.budget, out)?;
-        if !item.deferred() {
-            self.begin_item(index, &mut item, out);
-        }
-        self.apply_item(index, &mut item, wire, source, phase, out)?;
+        item.observe_metadata(shape, &mut self.budget)?;
+        self.apply_item(&mut item, wire, source, phase)?;
         item.phase = phase;
-        if matches!(shape, Shape::HostedSearch) {
-            // A validated hosted search start is semantic output, even before an action arrives.
-            self.begin_item(index, &mut item, out);
-        }
-        if phase == Phase::Done && old_phase != Phase::Done {
-            self.begin_item(index, &mut item, out);
-            if let Body::Reasoning {
-                encrypted: Some(encrypted),
+        if phase == Phase::Done
+            && old_phase != Phase::Done
+            && let Body::Reasoning {
+                encrypted,
+                signature,
                 ..
-            } = &item.body
-                && let Some(id) = item.id.as_deref()
-                && let Some(signature) =
+            } = &mut item.body
+            && let Some(cipher) = encrypted.take()
+        {
+            self.budget.bytes -= cipher.len();
+            if let Some(id) = item.id.as_deref() {
+                *signature =
                     self.signer
-                        .sign(&self.account, &self.generation, &self.model, id, encrypted)
-            {
-                self.budget.bytes(signature.len())?;
-                out.push(GenerationEvent::Signature { index, signature });
+                        .sign(&self.account, &self.generation, &self.model, id, &cipher);
+                self.budget
+                    .bytes(signature.as_ref().map_or(0, String::len))?;
             }
-            out.push(GenerationEvent::BlockEnd { index });
+        }
+        // Codex CLI consumes calls from output_item.done, even for a provider
+        // that only includes the final item in response.completed. Never repeat it.
+        // Even a partial item commits the attempt, but never present a partial
+        // tool call as executable via output_item.done.
+        self.start(out);
+        if source == Source::Added || (phase == Phase::Done && old_phase != Phase::Done) {
+            let ty = if source == Source::Added {
+                "response.output_item.added"
+            } else {
+                "response.output_item.done"
+            };
+            let mut payload = json!({"type":ty, "output_index":index});
+            payload["item"] = item.public(phase == Phase::Open);
+            out.push(frame(payload));
         }
         self.items.insert(index, item);
         Ok(())
@@ -911,17 +793,14 @@ impl NativeTranslator {
 
     fn apply_item(
         &mut self,
-        index: usize,
         item: &mut Item,
         wire: &Value,
         source: Source,
         phase: Phase,
-        out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         let budget = &mut self.budget;
         match &mut item.body {
             Body::Message { parts, .. } => apply_parts(
-                index,
                 parts,
                 wire,
                 PartSnapshot {
@@ -932,11 +811,13 @@ impl NativeTranslator {
                     allow_citations: self.allow_hosted_web_search,
                 },
                 budget,
-                out,
             )?,
-            Body::Reasoning { summary, encrypted } => {
+            Body::Reasoning {
+                summary,
+                encrypted,
+                signature,
+            } => {
                 apply_parts(
-                    index,
                     summary,
                     wire,
                     PartSnapshot {
@@ -947,28 +828,27 @@ impl NativeTranslator {
                         allow_citations: false,
                     },
                     budget,
-                    out,
                 )?;
                 if self.include_encrypted
                     && let Some(cipher) =
                         optional_string(wire, "encrypted_content")?.filter(|s| !s.is_empty())
                 {
-                    match encrypted {
-                        Some(current) if current != cipher => {
-                            return Err(ProxyError::protocol(
-                                "Native reasoning ciphertext changed",
-                            ));
-                        }
-                        Some(_) => {}
-                        None if item.phase == Phase::Done => {
+                    // Ciphertext is opaque, not an identity check. The first completion
+                    // supersedes the added frame; a later snapshot cannot replace the
+                    // envelope already sent to the client. Identity and summary checks
+                    // above still apply to every snapshot.
+                    if item.phase == Phase::Done {
+                        if signature.is_none() && item.id.is_some() {
                             return Err(ProxyError::protocol(
                                 "Native reasoning ciphertext arrived after completion",
                             ));
                         }
-                        None => {
-                            budget.bytes(cipher.len())?;
-                            *encrypted = Some(cipher.into());
+                    } else if encrypted.as_deref() != Some(cipher) {
+                        if let Some(previous) = encrypted.take() {
+                            budget.bytes -= previous.len();
                         }
+                        budget.bytes(cipher.len())?;
+                        *encrypted = Some(cipher.into());
                     }
                 }
             }
@@ -979,8 +859,7 @@ impl NativeTranslator {
                     optional_string(wire, kind.field())?
                 };
                 if let Some(full) = full {
-                    emit_part(
-                        index,
+                    apply_fragment(
                         input,
                         Fragment {
                             part: 0,
@@ -989,7 +868,6 @@ impl NativeTranslator {
                             citations: None,
                         },
                         budget,
-                        out,
                     )?;
                 }
                 if *kind == InputKind::Function
@@ -1020,24 +898,13 @@ impl NativeTranslator {
                     }
                     budget.bytes(json_retained_bytes(next)?)?;
                     *action = Some(next.clone());
-                    if item.started {
-                        out.push(GenerationEvent::HostedWebSearchAction {
-                            index,
-                            action: next.clone(),
-                        });
-                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn update(
-        &mut self,
-        event: &Value,
-        fragment: Fragment<'_>,
-        out: &mut Vec<GenerationEvent>,
-    ) -> Result<(), ProxyError> {
+    fn update(&mut self, event: &Value, fragment: Fragment<'_>) -> Result<(), ProxyError> {
         let index = event_index(event, "output_index")?;
         let item = self
             .items
@@ -1066,7 +933,7 @@ impl NativeTranslator {
         {
             return Err(ProxyError::protocol("Native delta call namespace changed"));
         }
-        item.part_update(index, fragment, &mut self.budget, out)
+        item.part_update(fragment, &mut self.budget)
     }
 
     fn web_search_progress(
@@ -1101,6 +968,10 @@ impl NativeTranslator {
         out: &mut Vec<GenerationEvent>,
     ) -> Result<(), ProxyError> {
         self.observe_id(response)?;
+        if self.created_at.is_none() {
+            self.created_at = response["created_at"].as_u64();
+        }
+        self.start(out);
         let expected = if incomplete {
             "incomplete"
         } else {
@@ -1142,6 +1013,7 @@ impl NativeTranslator {
             {
                 Some("max_output_tokens") => StopReason::MaxTokens,
                 Some("content_filter") => StopReason::ContentFiltered,
+                Some("model_context_window_exceeded") => StopReason::ModelContextWindowExceeded,
                 _ => StopReason::Incomplete,
             }
         } else {
@@ -1172,28 +1044,29 @@ impl NativeTranslator {
             cached: usage("/usage/input_tokens_details/cached_tokens").unwrap_or_default(),
             reasoning: usage("/usage/output_tokens_details/reasoning_tokens").unwrap_or_default(),
         };
-        self.start(out);
+        let payload = self.terminal_payload(response, &usage, &reason);
         self.finished = true;
-        if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
-            out.push(GenerationEvent::NativeMetadata { end_turn });
-        }
-        out.push(GenerationEvent::Finish { usage, reason });
+        out.push(GenerationEvent::NativeFrame(NativeFrame {
+            payload,
+            completion: Some((usage, reason)),
+        }));
         Ok(())
     }
 
     #[cfg(test)]
     fn accept(&mut self, event: &Value) -> Result<Vec<GenerationEvent>, ProxyError> {
-        self.accept_with_headers(event, &HeaderMap::new())
+        self.accept_with_headers(event.clone(), &HeaderMap::new())
     }
 
     pub(super) fn accept_with_headers(
         &mut self,
-        event: &Value,
+        mut wire: Value,
         headers: &HeaderMap,
     ) -> Result<Vec<GenerationEvent>, ProxyError> {
         if self.finished {
             return Ok(Vec::new());
         }
+        let event = &wire;
         let ty = string(event, "type")?;
         let reports_error = !event.get("error").is_none_or(Value::is_null)
             || !event.pointer("/response/error").is_none_or(Value::is_null);
@@ -1211,7 +1084,11 @@ impl NativeTranslator {
                 out.push(GenerationEvent::QuotaSnapshot(event.clone()));
             }
             "response.created" | "response.in_progress" => {
-                self.observe_id(event.get("response").unwrap_or(&Value::Null))?;
+                let response = event.get("response").unwrap_or(&Value::Null);
+                self.observe_id(response)?;
+                if self.public_id.is_none() && self.created_at.is_none() {
+                    self.created_at = response["created_at"].as_u64();
+                }
                 out.push(GenerationEvent::Ping);
             }
             // The pinned client distinguishes these control notifications from semantic items.
@@ -1219,14 +1096,16 @@ impl NativeTranslator {
             | "response.metadata"
             | "codex.response.metadata"
             | "responsesapi.websocket_timing" => out.push(GenerationEvent::Ping),
-            "response.web_search_call.in_progress" => {
-                self.web_search_progress(event, WebSearchProgress::InProgress)?;
-            }
-            "response.web_search_call.searching" => {
-                self.web_search_progress(event, WebSearchProgress::Searching)?;
-            }
-            "response.web_search_call.completed" => {
-                self.web_search_progress(event, WebSearchProgress::Completed)?;
+            "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed" => {
+                let progress = match ty {
+                    "response.web_search_call.in_progress" => WebSearchProgress::InProgress,
+                    "response.web_search_call.searching" => WebSearchProgress::Searching,
+                    _ => WebSearchProgress::Completed,
+                };
+                self.web_search_progress(event, progress)?;
+                out.push(frame(json!({"type":ty, "item_id":event["item_id"], "output_index":event["output_index"]})));
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let source = if ty == "response.output_item.added" {
@@ -1265,7 +1144,9 @@ impl NativeTranslator {
             _ => {
                 let fragment = event_fragment(ty, event, self.allow_hosted_web_search)?
                     .ok_or_else(|| ProxyError::protocol("Unsupported native response event"))?;
-                self.update(event, fragment, &mut out)?;
+                self.update(event, fragment)?;
+                public_fragment(&mut wire)?;
+                out.push(frame(wire));
             }
         }
         Ok(out)
@@ -1277,14 +1158,14 @@ fn append_metadata(
     next: Option<&str>,
     open: bool,
     budget: &mut Budget,
-) -> Result<bool, ProxyError> {
+) -> Result<(), ProxyError> {
     match (current.as_deref(), next) {
-        (_, None) => Ok(false),
-        (Some(current), Some(next)) if current == next => Ok(false),
+        (_, None) => Ok(()),
+        (Some(current), Some(next)) if current == next => Ok(()),
         (None, Some(next)) if open => {
             budget.bytes(next.len())?;
             *current = Some(next.into());
-            Ok(true)
+            Ok(())
         }
         _ => Err(ProxyError::protocol(
             "Native response item metadata changed",
@@ -1407,12 +1288,10 @@ struct PartSnapshot {
 }
 
 fn apply_parts(
-    index: usize,
     parts: &mut Vec<Part>,
     wire: &Value,
     snapshot: PartSnapshot,
     budget: &mut Budget,
-    out: &mut Vec<GenerationEvent>,
 ) -> Result<(), ProxyError> {
     let PartSnapshot {
         source,
@@ -1451,8 +1330,7 @@ fn apply_parts(
                 "Native citations changed after item completion",
             ));
         }
-        emit_part(
-            index,
+        apply_fragment(
             part,
             Fragment {
                 part: part_index,
@@ -1461,7 +1339,6 @@ fn apply_parts(
                 citations,
             },
             budget,
-            out,
         )?;
     }
     Ok(())
@@ -1647,8 +1524,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn translator(include_encrypted: bool) -> NativeTranslator {
-        NativeTranslator::new(
+    fn payload(event: &GenerationEvent) -> &Value {
+        let GenerationEvent::NativeFrame(frame) = event else {
+            panic!("Expected native frame")
+        };
+        &frame.payload
+    }
+
+    fn translator(include_encrypted: bool) -> NativeRelay {
+        NativeRelay::new(
             "client-model".into(),
             "provider-model".into(),
             "account".into(),
@@ -1674,18 +1558,12 @@ mod tests {
                 "item": { "type": "message", "id": "msg_real", "role": "assistant", "content": [] }
             }))
             .unwrap();
-        let [
-            GenerationEvent::Start { id, model, .. },
-            GenerationEvent::BlockStart { index: 2, block },
-        ] = events.as_slice()
-        else {
-            panic!("Unexpected start sequence: {events:?}");
-        };
-        assert_eq!(id, "resp_real");
-        assert_eq!(model, "client-model");
-        assert!(
-            matches!(block, Content::Item(item) if matches!(&**item, TranscriptItem::Message { id: Some(id), .. } if id == "msg_real"))
-        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(payload(&events[0])["type"], "response.created");
+        assert_eq!(payload(&events[0])["response"]["id"], "resp_real");
+        assert_eq!(payload(&events[1])["response"]["model"], "client-model");
+        assert_eq!(payload(&events[2])["output_index"], 2);
+        assert_eq!(payload(&events[2])["item"]["id"], "msg_real");
     }
 
     #[test]
@@ -1715,15 +1593,29 @@ mod tests {
                 ]
             }
         })).unwrap();
-        assert!(matches!(events.as_slice(), [
-            GenerationEvent::BlockStart { index: 0, .. },
-            GenerationEvent::ItemDelta { index: 0, kind: ItemDeltaKind::Custom, text: input, .. },
-            GenerationEvent::BlockEnd { index: 0 },
-            GenerationEvent::ItemDelta { index: 1, part: 0, kind: ItemDeltaKind::Text, text: suffix },
-            GenerationEvent::ItemDelta { index: 1, part: 1, kind: ItemDeltaKind::Refusal, text: refusal },
-            GenerationEvent::BlockEnd { index: 1 },
-            GenerationEvent::Finish { usage: Usage { input: 12, output: 6, .. }, reason: StopReason::ToolUse },
-        ] if input == "literal input" && suffix == "lo" && refusal == "no"));
+        assert_eq!(events.len(), 3);
+        for (i, event) in events[..2].iter().enumerate() {
+            assert_eq!(payload(event)["type"], "response.output_item.done");
+            assert_eq!(payload(event)["output_index"], i);
+            assert_eq!(
+                payload(event)["item"],
+                payload(&events[2])["response"]["output"][i]
+            );
+        }
+        assert_eq!(payload(&events[0])["item"]["input"], "literal input");
+        assert_eq!(payload(&events[1])["item"]["content"][0]["text"], "hello");
+        assert_eq!(payload(&events[1])["item"]["content"][1]["refusal"], "no");
+        assert!(matches!(
+            events[2].completion(),
+            Some((
+                Usage {
+                    input: 12,
+                    output: 6,
+                    ..
+                },
+                StopReason::ToolUse
+            ))
+        ));
         assert!(t.finished());
     }
 
@@ -1752,8 +1644,11 @@ mod tests {
                     }
                 }))
                 .unwrap();
-            assert!(
-                matches!(events.as_slice(), [GenerationEvent::Finish { reason, .. }] if *reason == expected)
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].completion().unwrap().1, &expected);
+            assert_eq!(
+                payload(&events[0])["response"]["output"][0]["status"],
+                "incomplete"
             );
         }
     }
@@ -1812,6 +1707,112 @@ mod tests {
         })).is_err());
     }
 
+    fn reasoning_item(cipher: &str) -> Value {
+        json!({
+            "type": "reasoning", "id": "rs_fixture", "encrypted_content": cipher,
+            "summary": [{"type": "summary_text", "text": "summary"}]
+        })
+    }
+
+    #[test]
+    fn reasoning_ciphertext_is_signed_once_at_first_completion() {
+        for (added, snapshot) in [("draft", "final"), ("final", "other"), ("draft", "other")] {
+            let mut t = translator(true);
+            let start = t
+                .accept(&json!({
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": reasoning_item(added)
+                }))
+                .unwrap();
+            assert!(
+                payload(start.last().unwrap())["item"]
+                    .get("encrypted_content")
+                    .is_none()
+            );
+            let done = t
+                .accept(&json!({
+                    "type": "response.output_item.done", "output_index": 0,
+                    "item": reasoning_item("final")
+                }))
+                .unwrap();
+            assert_eq!(done.len(), 1);
+            let signature = payload(&done[0])["item"]["encrypted_content"]
+                .as_str()
+                .unwrap();
+            let signer = ReasoningSigner::new([1; 32]);
+            let replay = signer
+                .verify(signature, "account", "generation", "provider-model")
+                .unwrap();
+            assert_eq!(replay.id, "rs_fixture");
+            assert_eq!(replay.encrypted_content, "final");
+            let terminal = t
+                .accept(&json!({
+                    "type": "response.completed",
+                    "response": {"output": [reasoning_item(snapshot)]}
+                }))
+                .unwrap();
+            assert_eq!(terminal.len(), 1);
+            assert_eq!(
+                payload(&terminal[0])["response"]["output"][0]["encrypted_content"],
+                signature
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_ciphertext_uses_the_terminal_snapshot_when_done_is_omitted() {
+        let mut t = translator(true);
+        t.accept(&json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": reasoning_item("draft")
+        }))
+        .unwrap();
+        let terminal = t
+            .accept(&json!({
+                "type": "response.completed", "response": {"output": [reasoning_item("final")]}
+            }))
+            .unwrap();
+        assert_eq!(terminal.len(), 2);
+        let signature = payload(&terminal[0])["item"]["encrypted_content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            payload(&terminal[1])["response"]["output"][0]["encrypted_content"],
+            signature
+        );
+        let replay = ReasoningSigner::new([1; 32])
+            .verify(signature, "account", "generation", "provider-model")
+            .unwrap();
+        assert_eq!(replay.encrypted_content, "final");
+    }
+
+    #[test]
+    fn reasoning_snapshots_still_validate_identity_summary_and_encrypted_type() {
+        for (field, value) in [
+            ("id", json!("rs_other")),
+            (
+                "summary",
+                json!([{"type":"summary_text", "text":"different"}]),
+            ),
+            ("encrypted_content", json!({"unsupported":true})),
+        ] {
+            let mut t = translator(true);
+            t.accept(&json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": reasoning_item("final")
+            }))
+            .unwrap();
+            let mut changed = reasoning_item("other");
+            changed[field] = value;
+            assert!(
+                t.accept(&json!({
+                    "type": "response.completed", "response": {"output": [changed]}
+                }))
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn replay_signature_is_opt_in_and_scoped_to_upstream_identity() {
         let frame = json!({
@@ -1821,17 +1822,9 @@ mod tests {
         });
         let events = translator(true).accept(&frame).unwrap();
         let signer = ReasoningSigner::new([1; 32]);
-        let [
-            ..,
-            GenerationEvent::Signature {
-                index: 0,
-                signature,
-            },
-            GenerationEvent::BlockEnd { index: 0 },
-        ] = events.as_slice()
-        else {
-            panic!("Reasoning item is missing its signature");
-        };
+        let signature = payload(events.last().unwrap())["item"]["encrypted_content"]
+            .as_str()
+            .unwrap();
         assert_ne!(signature, "ciphertext");
         let replay = signer
             .verify(signature, "account", "generation", "provider-model")
@@ -1845,9 +1838,9 @@ mod tests {
         );
         let events = translator(false).accept(&frame).unwrap();
         assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, GenerationEvent::Signature { .. }))
+            payload(events.last().unwrap())["item"]
+                .get("encrypted_content")
+                .is_none()
         );
     }
 
@@ -1896,10 +1889,10 @@ mod tests {
         };
         let mut t = translator(false);
         for (index, expected) in [(0, "left"), (1, "right")] {
-            assert!(t.accept(&call(index, expected)).unwrap().iter().any(|event| matches!(event,
-                GenerationEvent::BlockStart { block: Content::Item(item), .. }
-                    if matches!(item.as_ref(), TranscriptItem::Call { namespace: Some(ns), name, .. }
-                        if ns == expected && name == "lookup"))));
+            let events = t.accept(&call(index, expected)).unwrap();
+            let item = &payload(events.last().unwrap())["item"];
+            assert_eq!(item["namespace"], expected);
+            assert_eq!(item["name"], "lookup");
         }
         assert!(
             t.accept(&json!({
@@ -1949,21 +1942,16 @@ mod tests {
                     "item":{"type":"web_search_call", "id":"ws_fixture", "status":"in_progress"},
                 }))
                 .unwrap();
-            assert!(matches!(started.as_slice(), [
-                GenerationEvent::Start { .. },
-                GenerationEvent::BlockStart { index: 0, block: Content::Item(item) },
-            ] if matches!(item.as_ref(), TranscriptItem::HostedWebSearch { id, action: None } if id == "ws_fixture")));
+            assert!(started[0].commits_generation());
+            assert_eq!(payload(started.last().unwrap())["item"]["id"], "ws_fixture");
             for kind in [
                 "response.web_search_call.searching",
                 "response.web_search_call.completed",
             ] {
-                assert!(
-                    t.accept(&json!({
-                        "type":kind, "output_index":0, "item_id":"ws_fixture",
-                    }))
-                    .unwrap()
-                    .is_empty()
-                );
+                let progress = json!({"type":kind, "output_index":0, "item_id":"ws_fixture"});
+                let events = t.accept(&progress).unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(payload(&events[0]), &progress);
             }
             let item = json!({
                 "type":"web_search_call", "id":"ws_fixture", "status":"completed", "action":action,
@@ -1973,20 +1961,12 @@ mod tests {
                     "type":"response.output_item.done", "output_index":0, "item":item,
                 }))
                 .unwrap();
-            assert!(matches!(done.as_slice(), [
-                GenerationEvent::HostedWebSearchAction { index: 0, action: received },
-                GenerationEvent::BlockEnd { index: 0 },
-            ] if received == &action));
+            assert_eq!(payload(&done[0])["item"], item);
             let finish = t
                 .accept(&json!({"type":"response.completed", "response":{"output":[item]}}))
                 .unwrap();
-            assert!(matches!(
-                finish.as_slice(),
-                [GenerationEvent::Finish {
-                    reason: StopReason::EndTurn,
-                    ..
-                }]
-            ));
+            assert_eq!(finish.len(), 1);
+            assert_eq!(finish[0].completion().unwrap().1, &StopReason::EndTurn);
         }
     }
 
@@ -2012,12 +1992,12 @@ mod tests {
             invalid[field] = value;
             let mut t = translator(false).with_hosted_web_search(true);
             assert!(t.accept(&event(invalid)).is_err());
-            assert!(!t.started);
+            assert!(t.public_id.is_none());
         }
     }
 
     #[test]
-    fn url_citation_waits_for_its_text_and_cannot_change_at_item_completion() {
+    fn url_citation_keeps_native_order_and_cannot_change_at_item_completion() {
         let mut t = translator(false).with_hosted_web_search(true);
         t.accept(&json!({
             "type":"response.output_item.added", "output_index":0,
@@ -2034,20 +2014,15 @@ mod tests {
                 "item_id":"msg", "content_index":0, "annotation_index":0, "annotation":citation,
             }))
             .unwrap();
-        assert!(
-            added
-                .iter()
-                .all(|event| !matches!(event, GenerationEvent::ItemCitation { .. }))
-        );
+        assert_eq!(payload(&added[0])["annotation"], citation);
         let delta = t
             .accept(&json!({
                 "type":"response.output_text.delta", "output_index":0,
                 "item_id":"msg", "content_index":0, "delta":"Source",
             }))
             .unwrap();
-        assert!(
-            matches!(delta.as_slice(), [GenerationEvent::ItemDelta { .. }, GenerationEvent::ItemCitation { citation, .. }] if citation.title == "Source")
-        );
+        assert_eq!(delta.len(), 1);
+        assert_eq!(payload(&delta[0])["delta"], "Source");
         let mut changed = citation;
         changed["title"] = json!("Changed");
         assert!(

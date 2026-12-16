@@ -5,8 +5,8 @@ JSON by default or HTTP server-sent events (SSE) with `stream: true`. This is a
 subset of OpenAI Responses, not the Chat Completions API. It does not expose a
 WebSocket, a Responses compaction endpoint, or stored continuation.
 
-The tested client is **Codex CLI 0.175.0** with its bundled `gpt-5.5` and
-`gpt-6.2-sol` profiles over HTTP, against a synthetic upstream. The latter tests
+The smoke supports **Codex CLI 0.175.0 and 0.178.0** with their bundled `gpt-5.5`
+and `gpt-6.2-sol` profiles over HTTP, against a synthetic upstream. The latter tests
 Code Mode and its `additional_tools` prefix, not live model availability. Local
 tools execute in the CLI. The listener is unauthenticated and loopback-only by
 default; the proxy owns the upstream Codex OAuth credentials.
@@ -18,7 +18,7 @@ subscription account](../reference/cli.md#add-or-renew) in the same state direct
 that the server will use. Merge the
 [proxy example](../config/.local/state/llm-proxy/config.toml.example) into
 `<state-dir>/config.toml`, keeping existing settings. Choose a model your account
-can access and a **non-Lite** route. Run `llm-proxy serve` with the same state
+can access. The example uses full Responses. Run `llm-proxy serve` with the same state
 and restart after config changes. The server's `default_model` does not replace
 an explicit model sent by Codex CLI.
 
@@ -37,22 +37,30 @@ catalog, not a Codex `model_catalog_url`. Increasing client retries can start
 new requests with separate proxy budgets. See the [Codex settings reference](https://developers.openai.com/codex/config-reference/)
 and [pinned config schema](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/config.schema.json).
 
-The `gpt-6.2-sol` profile puts declarations in a leading developer
-`additional_tools` item. The proxy lifts one complete prefix into top-level
-`tools`, preserving namespaces and grammar, and retains `reasoning.context`.
-It still uses the configured full upstream lane. Mixed top-level tools, multiple
-or history-positioned prefixes, incremental catalog changes and private state
-are rejected; this is not general Responses Lite or incremental-state support.
-
 ## Routing
 
 Select an account-supported model in Codex CLI, either with `/model` or the
 client's `model` setting. The CLI sends its selected model ID even if you omit
 `model` from its config. The proxy routes recognized IDs to the same upstream
-ID by default; no alias or identity mapping is needed. Configure
-`responses_lite = false` on the target if it defaults to Lite.
-The [proxy example](../config/.local/state/llm-proxy/config.toml.example) shows
-optional explicit 1:1 mappings and the non-Lite model policies.
+ID by default; no alias or identity mapping is needed. The
+[proxy example](../config/.local/state/llm-proxy/config.toml.example) shows
+optional explicit 1:1 mappings.
+
+Choose the upstream format on the **resolved target** under `[models."MODEL_ID"]`:
+
+- `responses_lite = false` (the example): full Responses accepts ordinary text
+  and top-level `tools`. With the tested `gpt-6.2-sol` profile it lifts one
+  leading developer `additional_tools` catalog into `tools` unchanged.
+- `responses_lite = true`: native Lite requires `additional_tools` and keeps
+  validated batches in their original positions. Use this for a compatible
+  profile that sends declarations during the conversation. The plain `curl`
+  examples below need full Responses.
+
+Both preserve namespaces, custom grammar and `reasoning.context`. Neither
+accepts mixed top-level and in-band catalogs or duplicate tools. If unset,
+[model policy](../reference/configuration.md#model-routing) selects the format;
+client headers do not override it. This setting also affects Messages requests
+routed to the same model.
 
 If you intentionally want to change an ID, use `[aliases]` in startup routing
 or an exact `[model_mappings.<group>]` entry after `llm-proxy use codex` (use the
@@ -68,7 +76,7 @@ See [routing precedence](../reference/configuration.md#model-routing).
 Only opt in if your upstream model and account support the hosted `web_search`
 tool. The example files pair `web_search = "live"` in the **client** with
 `native_web_search = true` on the resolved `gpt-6.2-sol` route in the **proxy**.
-If you use another target, set `native_web_search = true` in its non-Lite model
+If you use another target, set `native_web_search = true` in its model
 table instead. Restart the proxy after edits. In the client, choose `"cached"`
 to request cached search, `"live"` for live access, or `"disabled"` to omit the
 hosted tool.
@@ -114,6 +122,7 @@ a local fixture read, freeform patch, post-patch command and final turn; reasoni
 replay, direct namespaced calls, client tool search with deferred declarations,
 and the direct `gpt-6.2-sol` Code Mode round trip. It does not contact a live
 provider. Add `--code-mode` to also test opt-in Code Mode on `gpt-5.5`.
+Add `--lite` to exercise the GPT-6 Lite route instead of full Responses.
 `--stub-only` checks the CLI against a synthetic wire stub without
 the proxy. The checked-in smoke also exercises an ignored synthetic client bearer.
 
@@ -123,7 +132,7 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | --- | --- |
 | Text, standard function calls, raw `apply_patch`, reasoning replay | Pinned CLI with bundled catalog through release proxy and synthetic SSE backend. Exact raw call/result content asserted; four generation requests with the default profile and four with multi-agent disabled. |
 | Direct namespaces and client-side discovery | Pinned CLI's actual local stdio fixture returned structured text. Two requests for direct namespace and three for search → deferred declaration → namespaced call. Namespaced local-name collisions independently covered by Rust tests. |
-| Code Mode | Direct `gpt-6.2-sol` profile and opt-in `gpt-5.5`: CLI executed a fixed local marker and returned its custom result (two requests per profile). GPT-6 declarations are lifted from `additional_tools` without flattening namespaces; `reasoning.context` is preserved. No execution surface in the proxy. |
+| Code Mode | Direct `gpt-6.2-sol` profile and opt-in `gpt-5.5`: CLI executed a fixed local marker and returned its custom result (two requests per profile). CLI 0.178.0 passed both full and Lite GPT-6 routes, including changing reasoning ciphertext and checking replay on the next turn. No execution surface in the proxy. |
 | Structured schema, phase, `end_turn`, interleaving, and usage | Structural request fixtures and Rust streaming/buffered parity tests. |
 | Failure, bounds, and ownership | Mock pre-commit rejection and dropped SSE with one request each; Rust tests for malformed events, unfinished arguments, size limits, cancellation, credential ownership, recovery, and Anthropic regressions. |
 | Opt-in hosted web search | Pinned CLI through the release proxy and synthetic upstream: cached/live tool options and public search history (two requests per mode). Rust tests verify URL citations in SSE and JSON. An opted-out route rejects search before dispatch. |
@@ -135,7 +144,7 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | --- | --- |
 | Connection refused or wrong route | Check `/health` on the actual port. Use `http://127.0.0.1:PORT/v1` for Codex CLI, not the Anthropic root or a complete endpoint URL. |
 | Unsupported field/tool or WebSocket error | Use the bundled catalog, `web_search = "disabled"`, and `supports_websockets = false`. Submit full transcripts over HTTP. Check the unsupported features below. |
-| Unknown model or capability error | Check both the client catalog and `/v1/models`. Native Responses requires a full (non-Lite) route; it rejects sampling parameters and `max_output_tokens`. |
+| Unknown model or capability error | Check both the client catalog and `/v1/models`. Check the [tool format](#routing) against the configured route. Sampling parameters and `max_output_tokens` are unsupported. |
 | No usable account or auth failure | Use `llm-proxy accounts status codex` with the serving process's state directory (or via Compose). Sign in or renew the proxy account, not the client. |
 | `429` | A confirmed quota error may select another account before output; a generic rate limit does not mark accounts exhausted. Check the error code, optional `Retry-After` and cached status. |
 | Incomplete, interrupted or failed stream | Inspect the terminal event; EOF alone does not indicate success. The proxy does not replay committed output. If `incompatible_reasoning_state` is returned after an account/model change, start a new conversation or resend verified history without the encrypted reasoning field. |
@@ -144,17 +153,20 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 
 | Classification | Accepted fields and policy |
 | --- | --- |
-| Proxy-owned | `model` is routed once; the client-facing model is the requested model. The backend request uses `stream: true` and `store: false`; the client may request buffered JSON. A client `service_tier` must match the route's configured tier (`priority` / `ultrafast`); it cannot enable a new tier. Non-Lite Codex route required. |
+| Proxy-owned | `model` is routed once; the client-facing model is the requested model. The backend request uses `stream: true` and `store: false`; the client may request buffered JSON. A client `service_tier` must match the route's configured tier (`priority` / `ultrafast`); it cannot enable a new tier. |
 | Preserved | `instructions`, recognized `input` item fields, flat and namespaced `tools`, `tool_choice` (`auto`, `none`, `required`, or a matching flat named tool), `parallel_tool_calls`, supported `reasoning`, `text` including JSON schema, and bounded `prompt_cache_key`. String input/content is converted to native message parts. Text and raw custom inputs are not rewritten. |
 | Validated extensions | Namespaces containing function/custom definitions; distinct `(namespace, name)` identities; deferred definitions; client `tool_search` declarations, calls and matching outputs; structured text-only tool results; assistant message phase and terminal `end_turn` when provided. Function arguments remain JSON-encoded strings. |
 | Ownership-bound | Only `reasoning.encrypted_content` is supported in `include`. Its signed proxy envelope is verified against the selected account, generation, canonical model and reasoning item ID before the upstream ciphertext is restored. |
 | Advisory | A bounded `client_metadata` object is accepted and stripped. Validated session/thread hints can derive upstream identity fields and fill a missing cache key, but do not authenticate the caller. |
-| Opt-in hosted tool | `web_search`, public `web_search_call` history/actions and `url_citation` annotations when the non-Lite target permits [hosted web search](#hosted-web-search-optional). |
+| Opt-in hosted tool | `web_search`, public `web_search_call` history/actions and `url_citation` annotations when the target permits [hosted web search](#hosted-web-search-optional). |
 | Unsupported | Additional unrecognized fields/items, private reasoning text, media, sampling, `max_output_tokens`, arbitrary encrypted tool/agent content, compaction items/triggers, `store:true`, and stored continuation. No Responses WebSocket or `/v1/responses/compact` endpoint. |
 
 The proxy validates stream item lifecycle, indexes, IDs, deltas and terminal
-snapshots; it sends canonical Responses SSE rather than relaying raw bytes. Known
-handshake/quota/transport control events are not forwarded as semantic data.
+snapshots. It relays supported native deltas, parts and search progress without
+converting them to Messages blocks. The proxy filters private fields, numbers
+public frames and supplies missing final items from validated snapshots. Buffered
+JSON uses the same terminal response as SSE. Quota and transport controls stay
+internal.
 Unsupported semantic output produces a protocol error instead of being dropped.
 Limits remain 32 MiB upload and re-encoded body, 30 s upload, 8 MiB upstream SSE
 frame, 16 MiB retained output, 4,096 output indexes/items, 1 MiB tool input, and
@@ -186,10 +198,13 @@ merge sessions. The process retains up to 1,024 bindings with a 30-minute slidin
 expiry. Manual account changes invalidate old affinity.
 
 Encrypted reasoning is checked independently of affinity against the selected
-account, generation, canonical model and reasoning item ID. A matching signed
-envelope can survive restart because its signing key persists privately. A
-mismatch requires resending without encrypted reasoning or starting a new turn
-without that history.
+account, generation, canonical model and reasoning item ID. The proxy signs the
+reasoning item once, at its first completion. A later response snapshot may
+repeat the same item with different ciphertext, but cannot replace the signed
+value. Changes to the item ID or completed summary remain protocol errors.
+A matching envelope can survive restart because its signing key persists
+privately. An identity mismatch requires resending without encrypted reasoning
+or starting a fresh conversation.
 
 Request and attempt logs contain timing, route, outcome and terminal usage, not
 prompts, tool payloads, credentials or reasoning envelopes. See
