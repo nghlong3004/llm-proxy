@@ -23,13 +23,16 @@ docker compose build
 python3 -I scripts/check-docker.py
 python3 -I scripts/check-auto-review.py
 python3 -I scripts/check-resources.py --seconds 180 --workers 8
+python3 -I scripts/check-codex-live-harness.py
 ```
 
-Smoke scripts use disposable state and synthetic upstreams. The classifier check
+Smoke scripts above use disposable state and synthetic upstreams. The classifier check
 verifies fail-closed behavior. Resource measurements cover the sampled interval.
 Exit 2 means blocked or inconclusive. Use real accounts only with authorization.
 The [Codex Responses smoke](inbounds/codex-cli.md#isolated-reproduction) additionally
 requires the pinned Codex CLI and a loopback-only network namespace.
+The separate [live Codex smoke](inbounds/codex-cli.md#authorized-live-reproduction)
+requires `--allow-live` and prior authorization; it spends real account quota.
 
 ## Provenance
 

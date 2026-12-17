@@ -126,6 +126,36 @@ Add `--lite` to exercise the GPT-6 Lite route instead of full Responses.
 `--stub-only` checks the CLI against a synthetic wire stub without
 the proxy. The checked-in smoke also exercises an ignored synthetic client bearer.
 
+### Authorized live reproduction
+
+Only run this after authorizing real inference and quota use:
+
+```sh
+cargo build --release --locked --example codex-live-gateway
+python3 -I scripts/check-codex-live.py --allow-live \
+  --state-dir "$HOME/.local/state/llm-proxy" --model MODEL_ID
+```
+
+The helper starts a separate random loopback listener using the existing account
+store. It does not restart the service, copy credentials, or save routing changes;
+normal credential refresh and quota bookkeeping still persist. CLI files, MCP
+fixture and edited files are disposable. It tests JSON/SSE, repeated namespace
+groups, tool loops, discovery, Code Mode, search and optional encrypted replay.
+`--client-config PATH` copies boolean feature flags only. `--client-model ID`
+selects a different CLI catalog profile mapped to `--model` in this test host.
+`--lane lite` selects a test-only Lite route. Exit 2 means blocked: unavailable
+models, missing upstream reasoning, or exhausted quota are not passing tests.
+After quota exhaustion, remaining cases are skipped without more inference.
+
+Live full-lane verification on CLI 0.178.0 covered text, repeated namespaces,
+shell/patch, MCP invocation, deferred discovery, Code Mode and hosted search.
+Conventional function/custom tools and hosted search used the `gpt-5.5` client
+catalog routed to the available GPT-6 model. The direct GPT-6 Code Mode profile
+completed tool/MCP loops but did not emit hosted-search items. Upstream returned
+no encrypted reasoning for the replay probe; live encrypted replay remains
+unverified. A later run exhausted quota, so live Lite was not executed. Synthetic
+Full/Lite replay and failure tests remain separate evidence.
+
 ### Verified protocol cases
 
 | Case | Evidence |
@@ -155,7 +185,7 @@ the proxy. The checked-in smoke also exercises an ignored synthetic client beare
 | --- | --- |
 | Proxy-owned | `model` is routed once; the client-facing model is the requested model. The backend request uses `stream: true` and `store: false`; the client may request buffered JSON. A client `service_tier` must match the route's configured tier (`priority` / `ultrafast`); it cannot enable a new tier. |
 | Preserved | `instructions`, recognized `input` item fields, flat and namespaced `tools`, `tool_choice` (`auto`, `none`, `required`, or a matching flat named tool), `parallel_tool_calls`, supported `reasoning`, `text` including JSON schema, and bounded `prompt_cache_key`. String input/content is converted to native message parts. Text and raw custom inputs are not rewritten. |
-| Validated extensions | Namespaces containing function/custom definitions; distinct `(namespace, name)` identities; deferred definitions; client `tool_search` declarations, calls and matching outputs; structured text-only tool results; assistant message phase and terminal `end_turn` when provided. Function arguments remain JSON-encoded strings. |
+| Validated extensions | Namespace groups may repeat with disjoint function/custom declarations; duplicate `(namespace, name)` tools are rejected. Deferred definitions, client `tool_search` declarations/calls/matching outputs, structured text-only tool results, assistant message phase and terminal `end_turn` are preserved. Function arguments remain JSON-encoded strings. |
 | Ownership-bound | Only `reasoning.encrypted_content` is supported in `include`. Its signed proxy envelope is verified against the selected account, generation, canonical model and reasoning item ID before the upstream ciphertext is restored. |
 | Advisory | A bounded `client_metadata` object is accepted and stripped. Validated session/thread hints can derive upstream identity fields and fill a missing cache key, but do not authenticate the caller. |
 | Opt-in hosted tool | `web_search`, public `web_search_call` history/actions and `url_citation` annotations when the target permits [hosted web search](#hosted-web-search-optional). |

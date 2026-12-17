@@ -545,7 +545,6 @@ enum ToolList {
 #[derive(Default)]
 struct Catalog<'a> {
     tools: HashMap<(&'a str, &'a str), CallKind>,
-    namespaces: HashSet<&'a str>,
     search: bool,
     hosted_search: bool,
     additional_tool_batches: usize,
@@ -564,9 +563,9 @@ fn validate_tools<'a>(
                 allowed_fields(tool, &["type", "name", "description", "tools"])?;
                 let namespace = tool_name(tool)?;
                 string(tool, "description")?;
-                if !catalog.namespaces.insert(namespace) {
-                    return Err(ProxyError::invalid("Conflicting tool namespaces"));
-                }
+                // A namespace is a grouping, not a declaration identity. Codex
+                // can extend it in another group or incremental batch. Check
+                // each (namespace, tool name) below, without merging wire JSON.
                 let children = tool
                     .get("tools")
                     .ok_or_else(|| ProxyError::invalid("Namespace requires tools"))?;
@@ -1016,6 +1015,26 @@ mod tests {
 
     fn batch(tools: Value) -> Value {
         json!({"type":"additional_tools", "role":"developer", "tools":tools})
+    }
+
+    #[test]
+    fn namespace_containers_can_repeat_for_disjoint_tool_declarations() {
+        let first = json!({"type":"namespace", "name":"functions", "description":"First",
+            "tools":[{"type":"function", "name":"read", "parameters":{"type":"object"}}]});
+        let second = json!({"type":"namespace", "name":"functions", "description":"Second",
+            "tools":[{"type":"custom", "name":"patch", "format":{"type":"text"}}]});
+        for body in [
+            json!({"model":"fixture", "input":"test", "tools":[first, second]}),
+            with_input(json!([batch(json!([first, second]))])),
+            with_input(
+                json!([batch(json!([first])), {"role":"user","content":"test"}, batch(json!([second]))]),
+            ),
+        ] {
+            let expected = body.clone();
+            let native = decode(body).unwrap().transcript.unwrap();
+            assert_eq!(native.body["input"], expected["input"]);
+            assert_eq!(native.body.get("tools"), expected.get("tools"));
+        }
     }
 
     #[test]

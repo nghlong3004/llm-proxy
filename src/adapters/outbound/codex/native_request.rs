@@ -228,6 +228,9 @@ mod tests {
             {"type":"namespace", "name":"functions", "description":"", "tools":[
                 {"type":"custom", "name":"exec", "format":{"type":"text"}}
             ]},
+            {"type":"namespace", "name":"functions", "description":"Discovered tools", "tools":[
+                {"type":"function", "name":"wait", "parameters":{"type":"object"}}
+            ]},
             {"type":"web_search", "external_web_access":false}
         ]);
         let reasoning = json!({"effort":"low", "context":"all_turns"});
