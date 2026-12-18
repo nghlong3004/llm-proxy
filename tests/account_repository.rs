@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 #[test]
 fn filesystem_repository_selection_still_validates_credentials_before_projecting_snapshot() {
     use llm_proxy::{
-        accounts::Store, domain::account::SelectionError,
+        adapters::outbound::accounts::Store, domain::account::SelectionError,
         ports::account_repository::InferenceAccountRepository,
     };
     let directory = tempfile::tempdir().unwrap();
@@ -116,21 +116,22 @@ async fn login_reserves_repository_owned_ticket_before_polling_authentication() 
     let repository = Commands::default();
     let calls = repository.0.clone();
     let authentication_calls = calls.clone();
-    let account = account_commands::login(repository, "synthetic".into(), async move {
-        assert_eq!(*authentication_calls.lock().unwrap(), ["begin"]);
-        authentication_calls.lock().unwrap().push("authenticate");
-        Ok(Credential {
-            access_token: "synthetic-access".into(),
-            refresh_token: "synthetic-refresh".into(),
-            id_token: None,
-            expires_at: u64::MAX,
-            subject: "synthetic-subject".into(),
-            account_id: "synthetic-workspace".into(),
-            generation: "synthetic-generation".into(),
+    let account =
+        account_commands::login(repository, "codex".into(), "synthetic".into(), async move {
+            assert_eq!(*authentication_calls.lock().unwrap(), ["begin"]);
+            authentication_calls.lock().unwrap().push("authenticate");
+            Ok(Credential {
+                access_token: "synthetic-access".into(),
+                refresh_token: "synthetic-refresh".into(),
+                id_token: None,
+                expires_at: u64::MAX,
+                subject: "synthetic-subject".into(),
+                account_id: "synthetic-workspace".into(),
+                generation: "synthetic-generation".into(),
+            })
         })
-    })
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     assert_eq!(account.name, "synthetic");
     assert_eq!(*calls.lock().unwrap(), ["begin", "authenticate", "finish"]);
 }
@@ -139,7 +140,7 @@ async fn login_reserves_repository_owned_ticket_before_polling_authentication() 
 async fn invalid_login_name_does_not_begin_repository_operation_or_poll_authentication() {
     let repository = Commands::default();
     let calls = repository.0.clone();
-    let result = account_commands::login(repository, " ".into(), async {
+    let result = account_commands::login(repository, "codex".into(), " ".into(), async {
         panic!("invalid name must fail before authentication is polled")
     })
     .await;

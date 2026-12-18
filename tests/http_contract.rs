@@ -9,10 +9,13 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use llm_proxy::{
-    accounts::{AccountStatus, Credential, Store},
+    adapters::outbound::accounts::Store,
+    adapters::outbound::codex::auth::{AuthClient, RefreshError},
     adapters::outbound::codex::client::Codex,
-    authentication::AuthClient,
+    adapters::outbound::codex::config::CodexConfig,
     config::Config,
+    config::Providers,
+    domain::account::{AccountStatus, Credential},
     domain::*,
     ports::llm_provider::Provider,
 };
@@ -33,6 +36,23 @@ fn credential(user: &str, expires_at: u64) -> Credential {
         generation: String::new(),
     }
 }
+
+#[tokio::test]
+async fn codex_rejects_other_providers_even_when_their_credentials_are_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let other = store
+        .login_for("legacy", "other", credential("other", u64::MAX))
+        .unwrap();
+    let auth = AuthClient::with_issuer("http://127.0.0.1:1".into()).unwrap();
+    let result = auth.refresh(&store, &other.id, None).await;
+    assert!(matches!(result, Err(RefreshError::Other(_))));
+    assert_eq!(
+        store.list().unwrap().accounts[0].status,
+        AccountStatus::Available
+    );
+}
+
 async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -173,7 +193,7 @@ async fn registry_shutdown_drains_cancelled_rotation_and_closes_refresh_admissio
     let auth = AuthClient::with_issuer(url).unwrap();
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(
-        Codex::with_auth(store.clone(), Arc::new(Config::default()), auth.clone()).unwrap(),
+        Codex::with_auth(store.clone(), Default::default(), auth.clone()).unwrap(),
     ));
     let caller = {
         let auth = auth.clone();
@@ -218,7 +238,6 @@ async fn registry_shutdown_drains_cancelled_rotation_and_closes_refresh_admissio
 #[tokio::test]
 #[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
 async fn rotation_finishing_after_relogin_or_removal_never_overwrites_or_resurrects() {
-    use llm_proxy::authentication::RefreshError;
     for remove in [false, true] {
         let state = PausedRefresh::default();
         let (url, server) = serve(
@@ -320,18 +339,28 @@ async fn http_sse_transport_headers_and_fragmented_utf8_follow_the_native_contra
     let a = store.login("a", credential("a", u64::MAX)).unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
-        codex_endpoint: format!("{url}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("{url}/responses"),
+                ..Default::default()
+            },
+        },
         ..Default::default()
     };
-    let provider = Codex::new(store, Arc::new(config.clone())).unwrap();
+    let provider = Codex::new(store, config.providers.codex.clone()).unwrap();
     use llm_proxy::ports::protocol_adapter::ProtocolAdapter;
-    let request = llm_proxy::adapters::inbound::http::anthropic::Anthropic
+    let request = llm_proxy::adapters::inbound::http::anthropic::Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"hello"}]}))
         .unwrap();
     let events = provider
         .generate(
             Arc::new(request.clone()),
-            Arc::new(config.resolve_route(&request.model, None).unwrap()),
+            Arc::new(
+                config
+                    .routing()
+                    .resolve_route(&request.model, None)
+                    .unwrap(),
+            ),
             a.identity(),
             RequestContext {
                 request_id: "request".into(),
@@ -391,7 +420,7 @@ async fn refresh_revocation_marks_only_the_rejected_account() {
         store
             .select_at(
                 &std::collections::HashSet::new(),
-                llm_proxy::accounts::now()
+                llm_proxy::domain::time::now()
             )
             .unwrap()
             .account
@@ -446,12 +475,17 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
     let b = store.login("b", credential("b", u64::MAX)).unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
-        codex_endpoint: format!("{upstream_url}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("{upstream_url}/responses"),
+                ..Default::default()
+            },
+        },
         ..Default::default()
     };
     let mut registry = ProviderRegistry::default();
     registry.register(Arc::new(
-        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
     ));
     let (proxy_url, proxy_server) = serve(router(llm_proxy::bootstrap::http_state(
         store.clone(),
@@ -529,18 +563,28 @@ async fn messages_http_requests_use_full_responses_contract() {
         let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
         let config = Config {
             aliases: [("sonnet".into(), fixture["model"].as_str().unwrap().into())].into(),
-            codex_endpoint: format!("{url}/responses"),
+            providers: Providers {
+                codex: CodexConfig {
+                    endpoint: format!("{url}/responses"),
+                    ..Default::default()
+                },
+            },
             ..Default::default()
         };
-        let provider = Codex::new(store, Arc::new(config.clone())).unwrap();
+        let provider = Codex::new(store, config.providers.codex.clone()).unwrap();
         use llm_proxy::ports::protocol_adapter::ProtocolAdapter;
-        let request = llm_proxy::adapters::inbound::http::anthropic::Anthropic
+        let request = llm_proxy::adapters::inbound::http::anthropic::Messages
             .decode(fixture["input"].clone())
             .unwrap();
         let events = provider
             .generate(
                 Arc::new(request.clone()),
-                Arc::new(config.resolve_route(&request.model, None).unwrap()),
+                Arc::new(
+                    config
+                        .routing()
+                        .resolve_route(&request.model, None)
+                        .unwrap(),
+                ),
                 account.identity(),
                 RequestContext {
                     request_id: "contract-request".into(),
@@ -574,14 +618,19 @@ async fn corrupt_selected_credential_is_storage_failure_not_reselection_or_trans
         aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         ..Default::default()
     };
-    let provider = Codex::new(store, Arc::new(config.clone())).unwrap();
-    let request = llm_proxy::adapters::inbound::http::anthropic::Anthropic
+    let provider = Codex::new(store, config.providers.codex.clone()).unwrap();
+    let request = llm_proxy::adapters::inbound::http::anthropic::Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"synthetic"}]}))
         .unwrap();
     let error = match provider
         .generate(
             Arc::new(request.clone()),
-            Arc::new(config.resolve_route(&request.model, None).unwrap()),
+            Arc::new(
+                config
+                    .routing()
+                    .resolve_route(&request.model, None)
+                    .unwrap(),
+            ),
             account.identity(),
             RequestContext {
                 request_id: "corrupt".into(),
@@ -623,22 +672,32 @@ async fn selected_removed_or_replaced_account_is_not_transport_or_refreshed() {
         }
         let config = Config {
             aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
-            codex_endpoint: format!("{url}/responses"),
+            providers: Providers {
+                codex: CodexConfig {
+                    endpoint: format!("{url}/responses"),
+                    ..Default::default()
+                },
+            },
             ..Default::default()
         };
         let provider = Codex::with_auth(
             store,
-            Arc::new(config.clone()),
+            config.providers.codex.clone(),
             AuthClient::with_issuer(url.clone()).unwrap(),
         )
         .unwrap();
-        let request = llm_proxy::adapters::inbound::http::anthropic::Anthropic
+        let request = llm_proxy::adapters::inbound::http::anthropic::Messages
             .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"synthetic"}]}))
             .unwrap();
         let error = match provider
             .generate(
                 Arc::new(request.clone()),
-                Arc::new(config.resolve_route(&request.model, None).unwrap()),
+                Arc::new(
+                    config
+                        .routing()
+                        .resolve_route(&request.model, None)
+                        .unwrap(),
+                ),
                 selected.identity(),
                 RequestContext {
                     request_id: "mutation".into(),
@@ -671,18 +730,28 @@ async fn native_validation_failure_preserves_status_and_safe_parameter_without_b
     let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
-        codex_endpoint: format!("{url}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("{url}/responses"),
+                ..Default::default()
+            },
+        },
         ..Default::default()
     };
-    let provider = Codex::new(store, Arc::new(config.clone())).unwrap();
+    let provider = Codex::new(store, config.providers.codex.clone()).unwrap();
     use llm_proxy::ports::protocol_adapter::ProtocolAdapter;
-    let request = llm_proxy::adapters::inbound::http::anthropic::Anthropic
+    let request = llm_proxy::adapters::inbound::http::anthropic::Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"synthetic"}]}))
         .unwrap();
     let error = match provider
         .generate(
             Arc::new(request.clone()),
-            Arc::new(config.resolve_route(&request.model, None).unwrap()),
+            Arc::new(
+                config
+                    .routing()
+                    .resolve_route(&request.model, None)
+                    .unwrap(),
+            ),
             account.identity(),
             RequestContext {
                 request_id: "contract-request".into(),
@@ -750,7 +819,12 @@ async fn definite_401_refresh_resend_spends_the_same_http_request_budget() {
             .login("synthetic", credential("synthetic", u64::MAX))
             .unwrap();
         let config = Config {
-            codex_endpoint: format!("{url}/responses"),
+            providers: Providers {
+                codex: CodexConfig {
+                    endpoint: format!("{url}/responses"),
+                    ..Default::default()
+                },
+            },
             recovery: llm_proxy::config::RecoveryConfig {
                 max_inference_dispatches: max_sends,
                 ..Default::default()
@@ -761,7 +835,7 @@ async fn definite_401_refresh_resend_spends_the_same_http_request_budget() {
         providers.register(Arc::new(
             Codex::with_auth(
                 store.clone(),
-                Arc::new(config.clone()),
+                config.providers.codex.clone(),
                 AuthClient::with_issuer(url).unwrap(),
             )
             .unwrap(),
@@ -814,14 +888,19 @@ async fn malformed_sse_after_semantic_output_stays_postcommit_even_in_one_chunk(
         .login("synthetic", credential("synthetic", u64::MAX))
         .unwrap();
     let config = Config {
-        codex_endpoint: format!("{url}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("{url}/responses"),
+                ..Default::default()
+            },
+        },
         ..Default::default()
     };
     let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
     providers.register(Arc::new(
         Codex::with_auth(
             store.clone(),
-            Arc::new(config.clone()),
+            config.providers.codex.clone(),
             AuthClient::with_issuer(url).unwrap(),
         )
         .unwrap(),
@@ -944,10 +1023,10 @@ async fn native_relay_rotates_only_before_output_and_returns_the_same_public_jso
         store.login("a", credential("a", u64::MAX)).unwrap();
         store.login("b", credential("b", u64::MAX)).unwrap();
         let mut config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
-        config.codex_endpoint = format!("{url}/responses");
+        config.providers.codex.endpoint = format!("{url}/responses");
         let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
         providers.register(Arc::new(
-            Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+            Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
         ));
         let app = llm_proxy::adapters::inbound::http::router(llm_proxy::bootstrap::http_state(
             store, config, providers,
@@ -1089,12 +1168,17 @@ async fn websocket_warmup_and_continuation_are_local_to_one_connection_and_model
     );
     let (origin, upstream_server) = serve(upstream).await;
     let config = Config {
-        codex_endpoint: format!("{origin}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("{origin}/responses"),
+                ..Default::default()
+            },
+        },
         ..Config::default()
     };
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(
-        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
     ));
     let state = bootstrap::http_state(store, config, providers);
     let (url, server) = serve(router(state.clone())).await;
@@ -1189,7 +1273,12 @@ async fn idle_websocket_answers_pings_and_reconnects_only_for_full_input() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
-        codex_endpoint: format!("http://{}/responses", listener.local_addr().unwrap()),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("http://{}/responses", listener.local_addr().unwrap()),
+                ..Default::default()
+            },
+        },
         ..Config::default()
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1197,7 +1286,7 @@ async fn idle_websocket_answers_pings_and_reconnects_only_for_full_input() {
     store.login("a", credential("a", u64::MAX)).unwrap();
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(
-        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
     ));
     let (url, server) = serve(router(bootstrap::http_state(store, config, providers))).await;
     let endpoint = format!("{}/v1/responses", url.replace("http://", "ws://"));

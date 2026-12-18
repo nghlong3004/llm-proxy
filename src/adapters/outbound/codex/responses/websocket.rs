@@ -338,7 +338,7 @@ fn handshake_error(error: Error) -> ProxyError {
                 response.status().as_u16(),
                 &body,
                 response.headers(),
-                crate::accounts::now(),
+                crate::domain::time::now(),
             )
             .unwrap_or_else(|| ProxyError::protocol("Codex rejected the WebSocket upgrade"))
         }

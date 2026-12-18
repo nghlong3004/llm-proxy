@@ -4,7 +4,6 @@ use super::{
     session_affinity::{Observation, SelectedAccount, SelectedAffinity},
 };
 use crate::{
-    config::RecoveryConfig,
     domain::error::{FailureKind, ProxyError},
     domain::*,
     domain::{account::AccountSnapshot, time::now},
@@ -19,6 +18,53 @@ use tokio::{
     sync::watch,
     time::{Instant, Sleep},
 };
+
+/// Hard request bounds, separate from any per-provider timeout or idle limits.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecoveryConfig {
+    pub max_account_selections: usize,
+    pub max_inference_dispatches: usize,
+    pub pre_output_timeout_seconds: u64,
+}
+
+impl RecoveryConfig {
+    const MAX_SELECTIONS: usize = 64;
+    const MAX_DISPATCHES: usize = 128;
+    const MAX_TIMEOUT_SECONDS: u64 = 3600;
+
+    pub fn validate(self) -> anyhow::Result<()> {
+        if !(1..=Self::MAX_SELECTIONS).contains(&self.max_account_selections) {
+            anyhow::bail!(
+                "recovery.max_account_selections must be 1–{}",
+                Self::MAX_SELECTIONS
+            );
+        }
+        if !(1..=Self::MAX_DISPATCHES).contains(&self.max_inference_dispatches) {
+            anyhow::bail!(
+                "recovery.max_inference_dispatches must be 1–{}",
+                Self::MAX_DISPATCHES
+            );
+        }
+        if !(1..=Self::MAX_TIMEOUT_SECONDS).contains(&self.pre_output_timeout_seconds) {
+            anyhow::bail!(
+                "recovery.pre_output_timeout_seconds must be 1–{}",
+                Self::MAX_TIMEOUT_SECONDS
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            max_account_selections: Self::MAX_SELECTIONS,
+            max_inference_dispatches: Self::MAX_DISPATCHES,
+            pre_output_timeout_seconds: 300,
+        }
+    }
+}
 
 pub(super) struct RecoveryBudget {
     pub(super) deadline: Instant,
@@ -337,7 +383,6 @@ impl<'a> AttemptLog<'a> {
             request_id = self.request_id,
             account_id = self.account_id,
             provider = self.route.provider,
-            routed_model = self.route.model,
             request_purpose = self.purpose.as_str(),
             selection = self.selection,
             attempt_dispatches = dispatches - self.dispatches_before,

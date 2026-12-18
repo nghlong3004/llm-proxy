@@ -2,19 +2,16 @@
 mod status;
 mod usage;
 use crate::{
-    accounts::{AccountStatus, now},
     application::account_commands,
-    authentication::claude_web::MAX_SESSION_BYTES,
     bootstrap,
-    config::CLAUDE_WEB_PROVIDER,
-    domain::account::AccountSelector,
+    domain::{
+        account::{AccountSelector, AccountStatus},
+        time::now,
+    },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::{
-    io::{IsTerminal, Read},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version, about = "Local coding-agent proxy for Codex")]
@@ -53,7 +50,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum AccountsCommand {
-    /// Add or renew a Codex, Antigravity (agy) or Claude Web account.
+    /// Add or renew a Codex account.
     Add(AddArgs),
     /// Xem trạng thái, quota và lịch reset của account.
     Status(StatusArgs),
@@ -61,12 +58,7 @@ enum AccountsCommand {
     ResetQuota(ResetQuotaArgs),
     /// Legacy Codex login; use accounts add codex instead.
     #[command(hide = true)]
-    Login {
-        #[arg(long, value_name = "ACCOUNT_NAME")]
-        name: String,
-        #[arg(long, value_enum, default_value = "browser", value_name = "METHOD")]
-        login_method: LoginMethod,
-    },
+    Login(LoginArgs),
     /// Legacy account listing; use accounts status for usage information.
     #[command(hide = true)]
     List {
@@ -122,16 +114,17 @@ struct StatusArgs {
 }
 #[derive(Args)]
 struct AddArgs {
-    #[arg(value_parser = login_provider)]
+    #[arg(value_parser = ["codex"])]
     provider: String,
+    #[command(flatten)]
+    login: LoginArgs,
+}
+#[derive(Args)]
+struct LoginArgs {
     #[arg(long, value_name = "ACCOUNT_NAME")]
     name: String,
-    /// OAuth method for Codex or AGY. Claude Web reads a sessionKey from stdin.
-    #[arg(long, value_enum, value_name = "METHOD")]
-    login_method: Option<LoginMethod>,
-    /// Select a Claude Web organization UUID. The default chat organization has the most capabilities.
-    #[arg(long, value_name = "UUID")]
-    organization: Option<uuid::Uuid>,
+    #[arg(long, value_enum, default_value = "browser", value_name = "METHOD")]
+    login_method: LoginMethod,
 }
 #[derive(Args)]
 struct ResetQuotaArgs {
@@ -154,35 +147,6 @@ enum LoginMethod {
 enum OutputFormat {
     Table,
     Json,
-}
-
-fn login_provider(value: &str) -> std::result::Result<String, String> {
-    if matches!(value, "codex" | "agy" | CLAUDE_WEB_PROVIDER) {
-        Ok(value.to_owned())
-    } else {
-        Err("Unsupported login provider; available: codex, agy, claude-web".into())
-    }
-}
-
-fn read_session() -> Result<String> {
-    let stdin = std::io::stdin();
-    ensure!(
-        !stdin.is_terminal(),
-        "Pipe the Claude Web sessionKey to stdin"
-    );
-    let mut session = String::new();
-    // Allow the cookie name and a trailing CRLF in addition to the session value.
-    let limit = MAX_SESSION_BYTES + "sessionKey=".len() + 2;
-    stdin
-        .lock()
-        .take((limit + 1) as u64)
-        .read_to_string(&mut session)
-        .context("Cannot read Claude Web sessionKey from stdin")?;
-    ensure!(
-        session.len() <= limit,
-        "Claude Web sessionKey exceeds size limit"
-    );
-    Ok(session)
 }
 
 fn account_id(value: &str) -> std::result::Result<String, String> {
@@ -238,37 +202,12 @@ pub async fn run() -> Result<()> {
                 }
             }
         }
-        Command::Login(AddArgs {
-            provider,
-            name,
-            login_method,
-            organization,
-        })
+        Command::Login(AddArgs { login, .. })
         | Command::Accounts {
-            command:
-                AccountsCommand::Add(AddArgs {
-                    provider,
-                    name,
-                    login_method,
-                    organization,
-                }),
+            command: AccountsCommand::Add(AddArgs { login, .. }) | AccountsCommand::Login(login),
         } => {
-            let store = store.await?;
-            let account = if provider == CLAUDE_WEB_PROVIDER {
-                ensure!(
-                    login_method.is_none(),
-                    "Claude Web reads a sessionKey from stdin without --login-method"
-                );
-                let session = tokio::task::spawn_blocking(read_session).await??;
-                bootstrap::login_claude_web(store, name, session, organization).await?
-            } else {
-                ensure!(
-                    organization.is_none(),
-                    "--organization is only supported for Claude Web"
-                );
-                let method = login_method.unwrap_or(LoginMethod::Browser).into();
-                bootstrap::login_provider(store, provider, name, method).await?
-            };
+            let account =
+                bootstrap::login(store.await?, login.name, login.login_method.into()).await?;
             println!(
                 "Signed in: {} ({})",
                 usage::terminal(&account.name),
@@ -302,21 +241,18 @@ pub async fn run() -> Result<()> {
             }
         }
         Command::Accounts {
-            command: AccountsCommand::Login { name, login_method },
-        } => {
-            let account = bootstrap::login(store.await?, name, login_method.into()).await?;
-            println!(
-                "Signed in: {} ({})",
-                usage::terminal(&account.name),
-                usage::terminal(&account.id)
-            );
-        }
-        Command::Accounts {
             command: AccountsCommand::List { output_format },
         } => {
             let registry = bootstrap::list_accounts(store.await?).await?;
             if matches!(output_format, OutputFormat::Json) {
-                println!("{}", usage::legacy_json(&registry)?);
+                let json = usage::legacy_json(
+                    registry.version,
+                    &registry.active,
+                    &registry.accounts,
+                    registry.operation_sequence,
+                    &registry.identity_operations,
+                )?;
+                println!("{json}");
             } else if registry.accounts.is_empty() {
                 println!("No accounts. Run: llm-proxy accounts add codex --name personal");
             } else {

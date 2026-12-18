@@ -1,7 +1,6 @@
 //! Inbound HTTP adapter: parsing, admission, delivery and cancellation ownership.
 pub mod anthropic;
-pub mod responses;
-mod websocket;
+pub mod openai;
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 use crate::{
@@ -20,7 +19,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -30,24 +29,24 @@ use tokio::sync::Semaphore;
 #[derive(Clone)]
 pub struct AppState {
     pub application: Application,
-    pub protocol: Arc<dyn ProtocolAdapter>,
-    responses: Option<Arc<dyn ProtocolAdapter>>,
+    pub messages: Arc<dyn ProtocolAdapter>,
+    pub responses: Arc<dyn ProtocolAdapter>,
     permits: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
 }
 impl AppState {
-    pub fn new(application: Application, protocol: Arc<dyn ProtocolAdapter>) -> Self {
+    pub fn new(
+        application: Application,
+        messages: Arc<dyn ProtocolAdapter>,
+        responses: Arc<dyn ProtocolAdapter>,
+    ) -> Self {
         Self {
             application,
-            protocol,
-            responses: None,
+            messages,
+            responses,
             permits: Arc::new(Semaphore::new(32)),
             sockets: Arc::new(Semaphore::new(8)),
         }
-    }
-    pub fn with_responses(mut self, protocol: Arc<dyn ProtocolAdapter>) -> Self {
-        self.responses = Some(protocol);
-        self
     }
     pub fn shutdown(&self) {
         self.application.shutdown();
@@ -55,12 +54,8 @@ impl AppState {
 }
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/v1/messages", post(messages))
-        .route(
-            "/v1/responses",
-            post(responses_handler).get(websocket::upgrade),
-        )
-        .route("/v1/messages/count_tokens", post(count_tokens))
+        .merge(anthropic::routes())
+        .merge(openai::routes())
         .route("/v1/models", get(models))
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -95,18 +90,6 @@ impl Wire {
     }
 }
 
-async fn messages(State(state): State<AppState>, request: Request) -> Response {
-    let protocol = state.protocol.clone();
-    generation(state, request, protocol, Wire::Messages).await
-}
-
-async fn responses_handler(State(state): State<AppState>, request: Request) -> Response {
-    let Some(protocol) = state.responses.clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    generation(state, request, protocol, Wire::Responses).await
-}
-
 fn request_log(id: &str, route: &'static str, headers: &axum::http::HeaderMap) -> RequestLog {
     let mut log = RequestLog::for_route(id.to_owned(), route);
     let product = headers
@@ -134,17 +117,19 @@ fn request_log(id: &str, route: &'static str, headers: &axum::http::HeaderMap) -
     log
 }
 
-fn log_model(config: &crate::config::Config, body: &Value) -> Option<String> {
+fn log_model(
+    config: &crate::application::request_routing::ConfiguredRequestRoutingPolicy,
+    body: &Value,
+) -> Option<String> {
     let model = body.get("model")?.as_str()?;
     config.diagnostic_model(model).map(str::to_owned)
 }
 
-async fn generation(
-    state: AppState,
-    request: Request,
-    protocol: Arc<dyn ProtocolAdapter>,
-    wire: Wire,
-) -> Response {
+async fn generation(state: AppState, request: Request, wire: Wire) -> Response {
+    let protocol = match wire {
+        Wire::Messages => state.messages.clone(),
+        Wire::Responses => state.responses.clone(),
+    };
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut log = Some(request_log(&request_id, wire.name(), request.headers()));
     let response = match generate_response(
@@ -228,18 +213,18 @@ async fn generate_response(
     trace.stage = "request_body";
     let session_id = wire.session(request.headers());
     let request = if wire == Wire::Responses {
-        read_responses(
+        openai::read_responses(
             request,
             adapter.clone(),
             permit.clone(),
-            state.application.config.clone(),
+            state.application.routing.clone(),
             trace,
         )
         .await?
     } else {
         let body = read_json(&state, request).await?;
         trace.stage = "request_translation";
-        trace.model = log_model(&state.application.config, &body);
+        trace.model = log_model(&state.application.routing, &body);
         decode_request(adapter.as_ref(), body)?
     };
     trace.stage = "generation_preflight";
@@ -283,7 +268,9 @@ async fn generate_response(
         let body = async_stream::stream! {
             if let Some((frames, terminal)) = initial {
                 let finished = terminal.is_some();
-                if let Some((usage, reason)) = terminal { log.finish(&usage, &reason); }
+                if let Some((usage, reason)) = terminal {
+                    log.finish(&usage, &reason);
+                }
                 for (name, value) in frames {
                     yield Ok::<Bytes, Infallible>(sse_frame(&name, &value));
                 }
@@ -291,7 +278,8 @@ async fn generate_response(
             }
             let period = Duration::from_secs(15);
             let first = if wire == Wire::Messages { Duration::ZERO } else { period };
-            let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
+            let start = tokio::time::Instant::now() + first;
+            let mut heartbeat = tokio::time::interval_at(start, period);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let event = tokio::select! {
@@ -316,7 +304,9 @@ async fn generate_response(
                 match encoded {
                     Ok((frames, terminal)) => {
                         let finished = terminal.is_some();
-                        if let Some((usage, reason)) = terminal { log.finish(&usage, &reason); }
+                        if let Some((usage, reason)) = terminal {
+                            log.finish(&usage, &reason);
+                        }
                         for (name, value) in frames { yield Ok(sse_frame(&name, &value)); }
                         if finished { break; }
                     }
@@ -384,100 +374,9 @@ async fn generate_response(
     Ok(retain_admission(response, permit))
 }
 
-async fn read_responses(
-    request: Request,
-    adapter: Arc<dyn ProtocolAdapter>,
-    permit: WorkPermit,
-    config: Arc<crate::config::Config>,
-    log: &mut RequestLog,
-) -> Result<GenerationRequest, ProxyError> {
-    if request
-        .headers()
-        .get_all("content-encoding")
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|s| s.eq_ignore_ascii_case("identity"))
-        })
-    {
-        return Err(ProxyError::new(
-            415,
-            FailureKind::InvalidRequest,
-            "Only identity content encoding is supported",
-        )
-        .with_code("unsupported_content_encoding"));
-    }
-    if !request
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err(ProxyError::new(
-            415,
-            FailureKind::InvalidRequest,
-            "Expected application/json",
-        )
-        .describe("Expected Content-Type application/json")
-        .at("content-type"));
-    }
-    let bytes = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &()))
-        .await
-        .map_err(|_| {
-            ProxyError::new(408, FailureKind::InvalidRequest, "Request body timeout")
-                .with_code("request_body_timeout")
-        })?
-        .map_err(|error| body_error(error.status()))?;
-    let (model, decoded) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let value = serde_json::from_slice(&bytes).map_err(|_| {
-            ProxyError::validation("Expected a valid application/json request body")
-        })?;
-        let model = log_model(&config, &value);
-        Ok::<_, ProxyError>((model, decode_request(adapter.as_ref(), value)))
-    })
-    .await
-    .map_err(|_| ProxyError::protocol("Request decoding task failed"))??;
-    log.model = model;
-    log.stage = "request_translation";
-    decoded
-}
-
 fn sse_frame(name: &str, value: &Value) -> Bytes {
     // JSON string escaping ensures that payload newlines remain inside one SSE data field.
     Bytes::from(format!("event: {name}\ndata: {value}\n\n"))
-}
-
-async fn count_tokens(State(state): State<AppState>, request: Request) -> Response {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let mut log = request_log(&request_id, "anthropic_count_tokens", request.headers());
-    let response = match token_count(&state, request, &mut log).await {
-        Ok(count) => {
-            log.counted(count);
-            Json(json!({"input_tokens":count})).into_response()
-        }
-        Err(error) => {
-            log.fail(&error);
-            error_response(state.protocol.as_ref(), error)
-        }
-    };
-    tag_response(response, &request_id)
-}
-async fn token_count(
-    state: &AppState,
-    request: Request,
-    log: &mut RequestLog,
-) -> Result<u64, ProxyError> {
-    let permit = admit(state)?;
-    log.stage = "request_body";
-    let value = read_json(state, request).await?;
-    log.stage = "request_translation";
-    log.model = log_model(&state.application.config, &value);
-    let request = decode_request(state.protocol.as_ref(), value)?;
-    log.stage = "token_count";
-    state.application.count_tokens(request, permit).await
 }
 
 fn decode_request(
@@ -492,7 +391,7 @@ fn decode_request(
 async fn models(State(state): State<AppState>) -> Json<Value> {
     let models = state
         .application
-        .config
+        .routing
         .catalog()
         .into_iter()
         .map(|id| json!({ "id": id, "object": "model", "created": 0, "owned_by": "llm-proxy" }))
@@ -502,7 +401,7 @@ async fn models(State(state): State<AppState>) -> Json<Value> {
 async fn health(State(state): State<AppState>) -> Response {
     match state.application.health().await {
         Ok(status) => Json(status).into_response(),
-        Err(error) => error_response(state.protocol.as_ref(), error),
+        Err(error) => error_response(state.messages.as_ref(), error),
     }
 }
 fn json_error(error: JsonRejection) -> ProxyError {

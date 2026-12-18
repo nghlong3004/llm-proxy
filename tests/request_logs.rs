@@ -1,8 +1,8 @@
 //! Exercise the production JSONL formatter through the actual HTTP handlers.
 use axum::{body::Body, http::Request};
 use llm_proxy::{
-    accounts::Store, adapters::inbound::http::router, bootstrap, config::Config, logging,
-    ports::llm_provider::ProviderRegistry,
+    adapters::inbound::http::router, adapters::outbound::accounts::Store, bootstrap,
+    config::Config, logging, ports::llm_provider::ProviderRegistry,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -70,6 +70,8 @@ async fn validation_reports_schema_paths_once_without_echoing_request_values() {
     drop(guard);
     let text = std::fs::read_to_string(dir.path().join("logs/proxy.jsonl")).unwrap();
     assert!(!text.contains("SECRET"));
+    // A syntactically valid direct ID is not trusted diagnostic metadata.
+    assert!(!text.contains("gpt-6.2-sol"));
     let records: Vec<Value> = text
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())

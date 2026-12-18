@@ -162,7 +162,7 @@ fn prepare_item(
 mod tests {
     use super::*;
     use crate::{
-        adapters::inbound::http::responses::Responses, config::Config,
+        adapters::inbound::http::openai::Responses, config::Config,
         ports::protocol_adapter::ProtocolAdapter,
     };
 
@@ -183,7 +183,10 @@ mod tests {
             "text":{"format":{"type":"text"}}, "include":[]
         });
         let request = request(value.clone());
-        let route = Config::default().resolve_route("gpt-5.5", None).unwrap();
+        let route = Config::default()
+            .routing()
+            .resolve_route("gpt-5.5", None)
+            .unwrap();
         let actual = prepare(
             &request,
             &route,
@@ -227,7 +230,10 @@ mod tests {
             }
         }));
         let config: Config = toml::from_str("[models.fixture-model]").unwrap();
-        let route = config.resolve_route("fixture-model", None).unwrap();
+        let route = config
+            .routing()
+            .resolve_route("fixture-model", None)
+            .unwrap();
         assert!(uses_lite(request.transcript.as_ref().unwrap()));
         let body = prepare(
             &request,
@@ -255,7 +261,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let route = config.resolve_route("client", None).unwrap();
+        let route = config.routing().resolve_route("client", None).unwrap();
         let signer = ReasoningSigner::new([7; 32]);
         let signed = signer
             .sign("a", "g", "target", "rs_fixture", "opaque")
@@ -299,7 +305,7 @@ mod tests {
             json!({"type":"additional_tools", "role":"developer","tools":[{"type":"future_tool"}]});
         let message = json!({"type":"message","role":"user","content":[{"type":"future_content"}]});
         for model in ["full", "lite"] {
-            let route = config.resolve_route(model, None).unwrap();
+            let route = config.routing().resolve_route(model, None).unwrap();
             for input in [json!([message, first]), json!([first, message, first])] {
                 let value = json!({"model":model,"input":input,"stream":true,"store":false,
                     "future_field":{"flag":true},"max_output_tokens":800});
@@ -333,7 +339,7 @@ mod tests {
             if let Some(tier) = explicit {
                 input["service_tier"] = json!(tier);
             }
-            let route = config.resolve_route(model, None).unwrap();
+            let route = config.routing().resolve_route(model, None).unwrap();
             let body = prepare(&request(input), &route, "a", "g", &signer, None).unwrap();
             assert_eq!(body.get("service_tier"), expected.map(Value::from).as_ref());
             assert_eq!(body["model"], "gpt-5.5");
@@ -344,7 +350,7 @@ mod tests {
     #[test]
     fn hosted_search_and_history_need_no_model_policy() {
         let config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
-        let route = config.resolve_route("client", None).unwrap();
+        let route = config.routing().resolve_route("client", None).unwrap();
         let signer = ReasoningSigner::new([0; 32]);
         for access in [false, true] {
             let tools = json!([{"type":"web_search", "external_web_access": access}]);
@@ -366,8 +372,8 @@ mod tests {
             .sign("a", "g", "gpt-5.5", "rs_fixture", "opaque fixture")
             .unwrap();
         let default = Config::default();
-        let route = default.resolve_route("gpt-5.5", None).unwrap();
-        let other = default.resolve_route("gpt-5.4", None).unwrap();
+        let route = default.routing().resolve_route("gpt-5.5", None).unwrap();
+        let other = default.routing().resolve_route("gpt-5.4", None).unwrap();
         let value = |id: &str, signature: &str| {
             json!({"model":"gpt-5.5", "input":[
                 {"type":"reasoning","id":id,"summary":[],"content":null,"encrypted_content":signature}

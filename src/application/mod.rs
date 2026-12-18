@@ -1,12 +1,12 @@
 //! Transport-independent use cases; concrete implementations enter only through ports.
 pub mod account_commands;
 mod account_failover;
+pub use account_failover::RecoveryConfig;
 pub mod account_usage;
 pub mod request_routing;
 mod session_affinity;
 
 use crate::{
-    config::Config,
     domain::{
         EventStream, GenerationEvent, GenerationRequest, RequestContext, RequestPurpose,
         account::AccountStatus, error::ProxyError, time::now,
@@ -27,7 +27,8 @@ pub type WorkPermit = Arc<OwnedSemaphorePermit>;
 #[derive(Clone)]
 pub struct Application {
     pub store: Arc<dyn InferenceAccountRepository>,
-    pub config: Arc<Config>,
+    pub routing: Arc<ConfiguredRequestRoutingPolicy>,
+    recovery: RecoveryConfig,
     pub providers: ProviderRegistry,
     pub request_policy: Arc<dyn RequestRoutingPolicy>,
     token_estimator: Arc<dyn TokenEstimator>,
@@ -45,18 +46,19 @@ pub struct HealthStatus {
 impl Application {
     pub fn new<R: InferenceAccountRepository + 'static>(
         store: R,
-        config: Config,
+        routing: ConfiguredRequestRoutingPolicy,
+        recovery: RecoveryConfig,
         providers: ProviderRegistry,
         token_estimator: Arc<dyn TokenEstimator>,
     ) -> Self {
-        let config = Arc::new(config);
-        let request_policy = Arc::new(ConfiguredRequestRoutingPolicy::new(config.clone()));
+        let routing = Arc::new(routing);
         let (shutdown, _) = watch::channel(false);
         Self {
             store: Arc::new(store),
-            config,
+            request_policy: routing.clone(),
+            routing,
+            recovery,
             providers,
-            request_policy,
             token_estimator,
             shutdown,
             session_affinity: Arc::default(),
@@ -77,8 +79,8 @@ impl Application {
         mut context: RequestContext,
         permit: WorkPermit,
     ) -> Result<EventStream, ProxyError> {
-        let budget = account_failover::RecoveryBudget::new(self.config.recovery);
-        self.config
+        let budget = account_failover::RecoveryBudget::new(self.recovery);
+        self.routing
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
         let route = Arc::new(self.request_policy.route(&request)?);
@@ -88,8 +90,8 @@ impl Application {
         tracing::debug!(
             request_id = %context.request_id,
             request_purpose = request.purpose.as_str(),
-            requested_model = self.config.diagnostic_model(&requested_model),
-            routed_model = %route.model,
+            requested_model = self.routing.diagnostic_model(&requested_model),
+            routed_model = self.routing.diagnostic_model(&route.model),
             provider = %route.provider,
             event = "request_route_selected"
         );
@@ -158,7 +160,7 @@ impl Application {
         request: GenerationRequest,
         permit: WorkPermit,
     ) -> Result<u64, ProxyError> {
-        self.config
+        self.routing
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
         let estimator = self.token_estimator.clone();
@@ -170,7 +172,7 @@ impl Application {
         .map_err(|_| ProxyError::protocol("Token estimator failed"))
     }
     pub async fn health(&self) -> Result<HealthStatus, ProxyError> {
-        let provider = self.config.default_provider.clone();
+        let provider = self.routing.default_provider.clone();
         let store = self.store.clone();
         let registry = tokio::task::spawn_blocking(move || store.list())
             .await

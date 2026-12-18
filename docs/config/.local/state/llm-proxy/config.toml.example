@@ -2,6 +2,11 @@ listen_address = "127.0.0.1"
 listen_port = 18765
 log_level = "info"
 
+# Optional. Only override with trusted URLs; these receive account credentials.
+[providers.codex]
+endpoint = "https://chatgpt.com/backend-api/codex/responses"
+account_endpoint = "https://chatgpt.com/backend-api"
+
 [aliases]
 haiku = "gpt-6-luna"
 sonnet = "gpt-6.2-sol"

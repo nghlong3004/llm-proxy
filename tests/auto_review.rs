@@ -6,11 +6,11 @@ use axum::{
 use futures_util::{StreamExt, future::BoxFuture};
 use http_body_util::BodyExt;
 use llm_proxy::{
-    accounts::{Credential, Store},
-    adapters::inbound::http::anthropic::Anthropic,
+    adapters::inbound::http::anthropic::Messages,
     adapters::inbound::http::{AppState, router},
-    application::request_routing::ConfiguredRequestRoutingPolicy,
+    adapters::outbound::accounts::Store,
     config::{AutoReviewConfig, Config},
+    domain::account::Credential,
     domain::{error::ProxyError, *},
     ports::llm_provider::{Provider, ProviderRegistry},
     ports::protocol_adapter::ProtocolAdapter,
@@ -195,8 +195,8 @@ fn omitted_review_model_defaults_to_luna_without_changing_conversation() {
         let config: Config = toml::from_str(input).unwrap();
         config.validate().unwrap();
         assert_eq!(config.auto_review.model.as_deref(), Some("gpt-6-luna"));
-        let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-        let mut request = Anthropic.decode(payload(false)).unwrap();
+        let policy = config.routing();
+        let mut request = Messages.decode(payload(false)).unwrap();
         assert_eq!(policy.route(&request).unwrap().model, "gpt-6.1-sol");
         request.purpose = RequestPurpose::ActionReview;
         assert_eq!(policy.route(&request).unwrap().model, "gpt-6-luna");
@@ -220,8 +220,8 @@ fn configured_policy_inherits_each_override_independently_and_keeps_model_tiers(
                 ..Default::default()
             };
             config.validate().unwrap();
-            let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-            let mut request = Anthropic.decode(payload(false)).unwrap();
+            let policy = config.routing();
+            let mut request = Messages.decode(payload(false)).unwrap();
             let conversation = policy.route(&request).unwrap();
             assert_eq!(conversation.provider, "codex");
             assert_eq!(conversation.model, "gpt-6.1-sol");
@@ -313,7 +313,7 @@ impl Provider for QuotaThenReview {
                 Err(ProxyError::new(
                     429,
                     llm_proxy::domain::error::FailureKind::Quota {
-                        reset_at: llm_proxy::accounts::now() + 60,
+                        reset_at: llm_proxy::domain::time::now() + 60,
                     },
                     "synthetic quota",
                 ))

@@ -6,15 +6,7 @@ use crate::{
 use anyhow::Result;
 use std::{future::Future, sync::Arc};
 
-pub async fn login<R, F>(store: R, name: String, authenticate: F) -> Result<AccountSnapshot>
-where
-    R: AccountCommandRepository + 'static,
-    F: Future<Output = Result<Credential>>,
-{
-    login_for(store, "codex".into(), name, authenticate).await
-}
-
-pub async fn login_for<R, F>(
+pub async fn login<R, F>(
     store: R,
     provider: String,
     name: String,

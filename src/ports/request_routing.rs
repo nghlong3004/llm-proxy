@@ -1,6 +1,15 @@
 //! Per-request routing contract, independent of transport and concrete providers.
 use crate::domain::{GenerationRequest, error::ProxyError};
 
+/// Pure provider rules supplied at startup, without an account or network client.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelRules {
+    pub provider: &'static str,
+    pub accepts: fn(&str) -> bool,
+    pub base_model: fn(&str) -> &str,
+    pub resolve: fn(&str, Option<&str>) -> RequestRoute,
+}
+
 /// Immutable destination and resolved provider options retained across account failover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRoute {

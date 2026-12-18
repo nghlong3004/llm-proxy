@@ -1,18 +1,18 @@
 //! Shared Codex authentication, dispatch budgets, recovery and transport.
 use super::{
+    auth::{AuthClient, RefreshError},
+    config::CodexConfig,
     messages::{request, search, stream::Translator},
     quota,
     reasoning::ReasoningSigner,
     responses::{request as native_request, stream::NativeRelay, websocket},
-    sse::Decoder,
 };
-use crate::adapters::outbound::sse::Frame;
+use crate::adapters::outbound::http::{Frame, SseDecoder, encode_bounded, read_bounded};
 use crate::{
-    accounts::{Credential, Store, now},
-    authentication::{AuthClient, RefreshError},
-    config::Config,
-    domain::account::AccountIdentity,
+    adapters::outbound::accounts::Store,
+    domain::account::{AccountIdentity, Credential},
     domain::error::{FailureKind, ProxyError},
+    domain::time::now,
     domain::*,
     ports::llm_provider::{DispatchBudget, Provider},
     ports::request_routing::{RequestRoute, RouteOptions},
@@ -32,7 +32,7 @@ enum InferenceBody {
 #[derive(Clone)]
 pub struct Codex {
     store: Store,
-    config: Arc<Config>,
+    config: CodexConfig,
     auth: AuthClient,
     http: reqwest::Client,
     signer: ReasoningSigner,
@@ -40,11 +40,12 @@ pub struct Codex {
     socket: Option<websocket::Session>,
 }
 impl Codex {
-    pub fn new(store: Store, config: Arc<Config>) -> anyhow::Result<Self> {
+    pub fn new(store: Store, config: CodexConfig) -> anyhow::Result<Self> {
         Self::with_auth(store, config, AuthClient::new()?)
     }
     /// Supply an OAuth client explicitly for integration tests or another issuer.
-    pub fn with_auth(store: Store, config: Arc<Config>, auth: AuthClient) -> anyhow::Result<Self> {
+    pub fn with_auth(store: Store, config: CodexConfig, auth: AuthClient) -> anyhow::Result<Self> {
+        crate::adapters::outbound::http::validate_endpoint(&config.endpoint)?;
         let signer = ReasoningSigner::new(store.reasoning_key()?);
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
@@ -158,14 +159,13 @@ impl Codex {
                         .pointer("/reasoning/effort")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let encoded = super::super::http::encode_bounded(&value, 32 * 1024 * 1024)
-                        .ok_or_else(|| {
-                            ProxyError::new(
-                                413,
-                                FailureKind::InvalidRequest,
-                                "Encoded upstream request exceeds 32 MiB",
-                            )
-                        })?;
+                    let encoded = encode_bounded(&value, 32 * 1024 * 1024).ok_or_else(|| {
+                        ProxyError::new(
+                            413,
+                            FailureKind::InvalidRequest,
+                            "Encoded upstream request exceeds 32 MiB",
+                        )
+                    })?;
                     Ok::<_, ProxyError>((
                         Bytes::from(encoded),
                         effort,
@@ -242,23 +242,20 @@ impl Codex {
             format!(
                 "{}/alpha/search",
                 self.config
-                    .codex_endpoint
+                    .endpoint
                     .trim_end_matches('/')
                     .strip_suffix("/responses")
-                    .unwrap_or(self.config.codex_endpoint.trim_end_matches('/'))
+                    .unwrap_or(self.config.endpoint.trim_end_matches('/'))
             )
         } else {
-            self.config.codex_endpoint.clone()
+            self.config.endpoint.clone()
         };
         tracing::info!(
             request_id = %context.request_id,
             account_id = %account.id,
             provider = "codex",
-            routed_model = %route.model,
-            requested_model = self.config.diagnostic_model(&request.model),
             endpoint = if query.is_some() { "search" } else { "responses" },
             request_purpose = request.purpose.as_str(),
-            model = %actual_model,
             reasoning_effort = effort.as_deref().filter(|s| s.parse::<ReasoningEffort>().is_ok()),
             transport = if self.socket.is_some() { "websocket" } else { "http" },
             responses_lite = lite,
@@ -405,7 +402,7 @@ impl Codex {
         let mut first_byte = true;
         let body_wait_started = std::time::Instant::now();
         let request_id = context.request_id;
-        let mut decoder = Decoder::default();
+        let mut decoder = SseDecoder::default();
         let mut stream = response.bytes_stream();
         Ok(async_stream::try_stream! {
             while let Some(chunk) = tokio::time::timeout(Duration::from_secs(300), stream.next())
@@ -603,7 +600,6 @@ pub fn headers(
     }
     Ok(headers)
 }
-pub use crate::adapters::outbound::http::read_bounded;
 
 #[cfg(test)]
 mod tests {
@@ -627,11 +623,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let config = Arc::new(Config {
-            aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
-            codex_endpoint: "http://127.0.0.1:1/responses".into(),
+        let config = CodexConfig {
+            endpoint: "http://127.0.0.1:1/responses".into(),
             ..Default::default()
-        });
+        };
         let auth = AuthClient::with_issuer("http://127.0.0.1:1".into()).unwrap();
         (
             directory,
@@ -641,7 +636,7 @@ mod tests {
     }
     fn request() -> Arc<GenerationRequest> {
         Arc::new(
-            crate::adapters::inbound::http::anthropic::Anthropic
+            crate::adapters::inbound::http::anthropic::Messages
                 .decode(serde_json::json!({
                     "model": "sonnet", "messages": [{"role":"user", "content":"synthetic"}],
                 }))
@@ -667,7 +662,7 @@ mod tests {
             .clone()
             .generate(
                 request(),
-                Arc::new(provider.config.resolve_route("sonnet", None).unwrap()),
+                Arc::new((super::super::models::RULES.resolve)("gpt-5.5", None)),
                 account,
                 context(),
             )
@@ -693,7 +688,7 @@ mod tests {
             started_rx.await.unwrap();
             let mut pending = Box::pin(provider.clone().generate(
                 request(),
-                Arc::new(provider.config.resolve_route("sonnet", None).unwrap()),
+                Arc::new((super::super::models::RULES.resolve)("gpt-5.5", None)),
                 account,
                 context(),
             ));

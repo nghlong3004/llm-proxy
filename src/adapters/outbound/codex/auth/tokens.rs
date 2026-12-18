@@ -1,5 +1,5 @@
 //! Decode trusted OAuth responses into proxy-owned account identities.
-use crate::accounts::{Credential, now};
+use crate::domain::{account::Credential, time::now};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;

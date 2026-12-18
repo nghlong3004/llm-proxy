@@ -218,7 +218,8 @@ def main():
                 "account_id": account["workspace"], "generation": generation,
             }),
             state / "config.toml": (
-                f'codex_endpoint = "http://127.0.0.1:{upstream.server_port}/responses"\n'
+                '[providers.codex]\n'
+                f'endpoint = "http://127.0.0.1:{upstream.server_port}/responses"\n'
                 '[aliases]\nsonnet = "gpt-5.5"\n'
             ),
         }

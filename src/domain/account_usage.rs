@@ -90,7 +90,7 @@ pub enum UsageError {
     ProviderMismatch,
     #[error("Cannot read or persist account state")]
     Storage,
-    #[error("Invalid account-service configuration; check codex_account_endpoint")]
+    #[error("Invalid account-service configuration; check providers.codex.account_endpoint")]
     Configuration,
     #[error("Account was removed or its login changed; run status again")]
     AccountChanged,

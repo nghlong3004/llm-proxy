@@ -1,10 +1,11 @@
 //! Codex-specific OAuth endpoints, grants and browser/device sign-in.
 use super::{
+    AuthClient, RefreshError,
     callback::{Callback, oauth_callback},
-    oauth::{AuthClient, Flavor, RefreshError, read_json},
+    read_json,
     tokens::{Tokens, credential_from_tokens},
 };
-use crate::accounts::Credential;
+use crate::domain::account::Credential;
 use anyhow::{Context, Result, bail};
 use axum::{Router, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,10 +21,6 @@ const REDIRECT: &str = "http://localhost:1455/auth/callback";
 impl AuthClient {
     pub fn new() -> Result<Self> {
         Self::with_issuer(ISSUER.into())
-    }
-    pub fn with_issuer(issuer: String) -> Result<Self> {
-        crate::config::validate_endpoint(&issuer)?;
-        Self::with_flavor(issuer, Flavor::Codex)
     }
     async fn tokens(&self, form: &[(&str, &str)]) -> Result<Tokens> {
         let response = self
@@ -72,9 +69,6 @@ impl AuthClient {
     }
 
     pub async fn browser_login(&self) -> Result<Credential> {
-        if !matches!(self.flavor, Flavor::Codex) {
-            bail!("Use AGY browser login for this OAuth client");
-        }
         let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -123,7 +117,9 @@ impl AuthClient {
                 .spawn();
         }
         let code = tokio::select! {
-            code = tokio::time::timeout(Duration::from_secs(300), rx) => code.context("OAuth login timed out")?.context("OAuth callback closed")?,
+            code = tokio::time::timeout(Duration::from_secs(300), rx) => {
+                code.context("OAuth login timed out")?.context("OAuth callback closed")?
+            }
             _ = tokio::signal::ctrl_c() => Err("Login cancelled".into()),
         };
         let _ = stop_tx.send(());
@@ -141,9 +137,6 @@ impl AuthClient {
         credential_from_tokens(tokens, None)
     }
     pub async fn device_login(&self) -> Result<Credential> {
-        if !matches!(self.flavor, Flavor::Codex) {
-            bail!("AGY device login is not supported; use browser login");
-        }
         #[derive(Deserialize)]
         struct Device {
             device_auth_id: String,
@@ -184,7 +177,10 @@ impl AuthClient {
             .clamp(1, 60);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         loop {
-            tokio::select! { _ = tokio::time::sleep(Duration::from_secs(interval + 3)) => {}, _ = tokio::signal::ctrl_c() => bail!("Login cancelled") }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(interval + 3)) => {},
+                _ = tokio::signal::ctrl_c() => bail!("Login cancelled"),
+            }
             if tokio::time::Instant::now() >= deadline {
                 bail!("Device login timed out");
             }

@@ -8,9 +8,10 @@ use axum::{
     routing::any,
 };
 use llm_proxy::{
-    accounts::{Account, Credential, Store},
+    adapters::outbound::accounts::Store,
     adapters::outbound::codex::account_usage::CodexAccountUsage,
-    authentication::AuthClient,
+    adapters::outbound::codex::auth::AuthClient,
+    domain::account::{AccountSnapshot as Account, Credential},
     domain::account_usage::{Metric, ResetOutcome, UsageError},
     ports::account_usage::AccountUsageProvider,
 };

@@ -1,5 +1,5 @@
 use llm_proxy::{
-    adapters::inbound::http::anthropic::Anthropic,
+    adapters::inbound::http::anthropic::Messages,
     adapters::outbound::codex::{messages::request::translate, reasoning::ReasoningSigner},
     config::Config,
     domain::{Content, RequestPurpose},
@@ -32,12 +32,12 @@ fn action_review_classifies_exact_system_prefix_in_string_or_any_text_block() {
                     value["tools"] = tools;
                 }
                 assert_eq!(
-                    Anthropic.request_purpose(&value),
+                    Messages.request_purpose(&value),
                     RequestPurpose::ActionReview,
                     "system prefix should classify: {value}"
                 );
                 assert_eq!(
-                    Anthropic.decode(value).unwrap().purpose,
+                    Messages.decode(value).unwrap().purpose,
                     RequestPurpose::Conversation,
                     "decoding alone must not classify, including for token counting"
                 );
@@ -65,7 +65,7 @@ fn action_review_does_not_scan_substrings_history_or_non_text_system_blocks() {
         json!({"messages":[{"role":"system","content":ACTION_REVIEW_PREFIX}]}),
     ] {
         assert_eq!(
-            Anthropic.request_purpose(&value),
+            Messages.request_purpose(&value),
             RequestPurpose::Conversation
         );
     }
@@ -100,12 +100,12 @@ fn action_review_rejects_streaming_and_tools_including_malformed_values() {
             let mut value = json!({"model":"sonnet","system":ACTION_REVIEW_PREFIX,"messages":[{"role":"user","content":"Action"}]});
             value[field] = invalid;
             assert_eq!(
-                Anthropic.request_purpose(&value),
+                Messages.request_purpose(&value),
                 RequestPurpose::Conversation
             );
             if value[field] != json!(true) && !value[field].is_array() {
                 assert!(
-                    Anthropic.decode(value).is_err(),
+                    Messages.decode(value).is_err(),
                     "malformed {field} must still fail decoding"
                 );
             }
@@ -118,7 +118,7 @@ fn conversation_replays_signed_reasoning_but_action_review_keeps_only_summary() 
     let signer = ReasoningSigner::new([4; 32]);
     let config = Config::default();
     for model_id in ["gpt-5.5", "gpt-6.1-sol"] {
-        let model = config.resolve_route(model_id, None).unwrap();
+        let model = config.routing().resolve_route(model_id, None).unwrap();
         let signature = signer
             .sign("a", "gen1", model_id, "rs_1", "encrypted")
             .unwrap();
@@ -129,11 +129,11 @@ fn conversation_replays_signed_reasoning_but_action_review_keeps_only_summary() 
                 {"role":"user","content":"Review this action"}
             ]
         });
-        let mut request = Anthropic.decode(value.clone()).unwrap();
+        let mut request = Messages.decode(value.clone()).unwrap();
         assert_eq!(request.purpose, RequestPurpose::Conversation);
         let conversation = translate(&request, &model, "a", "gen1", &signer, None).unwrap();
         assert!(conversation["input"].as_array().unwrap().iter().any(|item| item["type"] == "reasoning" && item["encrypted_content"] == "encrypted"));
-        request.purpose = Anthropic.request_purpose(&value);
+        request.purpose = Messages.request_purpose(&value);
         assert_eq!(request.purpose, RequestPurpose::ActionReview);
         let review = translate(&request, &model, "a", "gen1", &signer, None).unwrap();
         assert!(
@@ -161,7 +161,7 @@ fn conversation_replays_signed_reasoning_but_action_review_keeps_only_summary() 
 
 #[test]
 fn anthropic_tools_and_images_become_native_codex_input() {
-    let request = Anthropic.decode(json!({"model":"sonnet", "system":"Be careful", "tools":[{"name":"Read","input_schema":{"type":"object","properties":{}}}], "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"path":"a.png"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"image"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]}]}]})).unwrap();
+    let request = Messages.decode(json!({"model":"sonnet", "system":"Be careful", "tools":[{"name":"Read","input_schema":{"type":"object","properties":{}}}], "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"path":"a.png"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"image"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]}]}]})).unwrap();
     assert!(matches!(
         request.messages[0].content[0],
         Content::ToolCall { .. }
@@ -170,7 +170,7 @@ fn anthropic_tools_and_images_become_native_codex_input() {
         aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         ..Default::default()
     };
-    let model = config.resolve_route("sonnet", None).unwrap();
+    let model = config.routing().resolve_route("sonnet", None).unwrap();
     let value = translate(
         &request,
         &model,
@@ -188,7 +188,7 @@ fn anthropic_tools_and_images_become_native_codex_input() {
 #[test]
 fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes() {
     for model_id in ["gpt-5.5", "gpt-6.1-sol"] {
-        let request = Anthropic.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Earlier context about Rust"},{"role":"assistant","content":"Which release?"},{"role":"user","content":"Find its latest release"}]})).unwrap();
+        let request = Messages.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Earlier context about Rust"},{"role":"assistant","content":"Which release?"},{"role":"user","content":"Find its latest release"}]})).unwrap();
         assert!(llm_proxy::adapters::outbound::codex::messages::search::query(&request).is_none());
         let config = Config {
             aliases: [("sonnet".into(), model_id.into())].into(),
@@ -196,7 +196,7 @@ fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes()
         };
         let native = translate(
             &request,
-            &config.resolve_route("sonnet", None).unwrap(),
+            &config.routing().resolve_route("sonnet", None).unwrap(),
             "a",
             "g",
             &ReasoningSigner::new([0; 32]),
@@ -212,7 +212,7 @@ fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes()
 
 #[test]
 fn dedicated_search_marker_keeps_the_direct_search_bridge() {
-    let mut request = Anthropic.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Perform a web search for the query: Rust releases"}]})).unwrap();
+    let mut request = Messages.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Perform a web search for the query: Rust releases"}]})).unwrap();
     assert_eq!(
         llm_proxy::adapters::outbound::codex::messages::search::query(&request).as_deref(),
         Some("Rust releases")
@@ -226,7 +226,7 @@ fn dedicated_search_marker_keeps_the_direct_search_bridge() {
 
 #[test]
 fn direct_search_checks_query_and_structured_results_before_copying() {
-    let request = Anthropic
+    let request = Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"search"}]}))
         .unwrap();
     assert!(
@@ -247,7 +247,7 @@ fn direct_search_checks_query_and_structured_results_before_copying() {
 
 #[test]
 fn direct_search_preserves_normal_hosted_results_and_text() {
-    let request = Anthropic
+    let request = Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"search"}]}))
         .unwrap();
     let events = llm_proxy::adapters::outbound::codex::messages::search::events(json!({"output":"answer [source](https://example.com)","results":[{"url":"https://example.com","title":"Source"}]}), &request, "q", 1).unwrap();
@@ -292,14 +292,14 @@ fn reasoning_replays_only_for_same_account_generation_and_model() {
 }
 #[test]
 fn messages_use_full_responses_even_on_gpt6() {
-    let request = Anthropic.decode(json!({"model":"sonnet","system":"instructions","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]})).unwrap();
+    let request = Messages.decode(json!({"model":"sonnet","system":"instructions","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]})).unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         ..Default::default()
     };
     let value = translate(
         &request,
-        &config.resolve_route("sonnet", None).unwrap(),
+        &config.routing().resolve_route("sonnet", None).unwrap(),
         "a",
         "g",
         &ReasoningSigner::new([0; 32]),
@@ -316,7 +316,7 @@ fn messages_use_full_responses_even_on_gpt6() {
 #[test]
 fn claude_code_system_messages_keep_their_position_as_codex_developer_instructions() {
     for model_id in ["gpt-5.5", "gpt-6.1-sol"] {
-        let request = Anthropic.decode(json!({
+        let request = Messages.decode(json!({
             "model": "claude-sonnet-5-5", "system": "global instructions",
             "messages": [
                 {"role":"user","content":"first user turn"},
@@ -332,7 +332,10 @@ fn claude_code_system_messages_keep_their_position_as_codex_developer_instructio
         };
         let value = translate(
             &request,
-            &config.resolve_route(&request.model, None).unwrap(),
+            &config
+                .routing()
+                .resolve_route(&request.model, None)
+                .unwrap(),
             "a",
             "g",
             &ReasoningSigner::new([0; 32]),
@@ -359,13 +362,13 @@ fn claude_code_system_messages_keep_their_position_as_codex_developer_instructio
 
 #[test]
 fn system_messages_reject_tool_calls_and_unknown_roles_remain_invalid() {
-    let error = Anthropic.decode(json!({"model":"sonnet","messages":[{"role":"system","content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}]})).unwrap_err();
+    let error = Messages.decode(json!({"model":"sonnet","messages":[{"role":"system","content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}]})).unwrap_err();
     assert_eq!(
         error.message,
         "System message content must contain only text"
     );
     assert!(
-        Anthropic
+        Messages
             .decode(json!({"model":"sonnet","messages":[{"role":"unknown","content":"hello"}]}))
             .is_err()
     );
@@ -378,7 +381,7 @@ fn ordinary_claude_context_instructions_do_not_downgrade_requested_reasoning() {
         ..Default::default()
     };
     for effort in ["medium", "high"] {
-        let request = Anthropic.decode(json!({
+        let request = Messages.decode(json!({
             "model":"sonnet",
             "system":"Manage the context window. Automatic compaction may summarize earlier conversation.",
             "output_config":{"effort":effort},
@@ -387,7 +390,7 @@ fn ordinary_claude_context_instructions_do_not_downgrade_requested_reasoning() {
         assert!(!request.compact);
         let native = translate(
             &request,
-            &config.resolve_route("sonnet", None).unwrap(),
+            &config.routing().resolve_route("sonnet", None).unwrap(),
             "a",
             "g",
             &ReasoningSigner::new([0; 32]),
@@ -421,14 +424,14 @@ fn actual_compaction_markers_keep_the_low_reasoning_fast_path() {
             json!({}),
         ),
     ] {
-        let request = Anthropic
+        let request = Messages
             .decode(json!({"model":"sonnet","system":system,"metadata":metadata,
             "output_config":{"effort":"high"},"messages":[{"role":"user","content":user}]}))
             .unwrap();
         assert!(request.compact);
         let native = translate(
             &request,
-            &config.resolve_route("sonnet", None).unwrap(),
+            &config.routing().resolve_route("sonnet", None).unwrap(),
             "a",
             "g",
             &ReasoningSigner::new([0; 32]),
@@ -443,16 +446,16 @@ fn actual_compaction_markers_keep_the_low_reasoning_fast_path() {
 fn effort_omission_is_distinct_from_medium_and_primary_field_has_precedence() {
     use llm_proxy::domain::ReasoningEffort;
     let base = json!({"model":"sonnet","messages":[{"role":"user","content":"synthetic"}]});
-    assert_eq!(Anthropic.decode(base.clone()).unwrap().effort, None);
+    assert_eq!(Messages.decode(base.clone()).unwrap().effort, None);
     let mut explicit = base.clone();
     explicit["reasoning_effort"] = json!("medium");
     assert_eq!(
-        Anthropic.decode(explicit.clone()).unwrap().effort,
+        Messages.decode(explicit.clone()).unwrap().effort,
         Some(ReasoningEffort::Medium)
     );
     explicit["output_config"] = json!({"effort":"high"});
     assert_eq!(
-        Anthropic.decode(explicit).unwrap().effort,
+        Messages.decode(explicit).unwrap().effort,
         Some(ReasoningEffort::High)
     );
     for invalid in [
@@ -472,7 +475,7 @@ fn effort_omission_is_distinct_from_medium_and_primary_field_has_precedence() {
                 request["reasoning_effort"] = invalid.clone();
             }
             assert_eq!(
-                Anthropic.decode(request).unwrap_err().code,
+                Messages.decode(request).unwrap_err().code,
                 "invalid_reasoning_effort"
             );
         }
@@ -496,8 +499,11 @@ fn claude_tool_search_references_preserve_names_only_in_tool_results() {
             ]}
         ]
     });
-    let request = Anthropic.decode(body.clone()).unwrap();
-    let route = Config::default().resolve_route("gpt-5.5", None).unwrap();
+    let request = Messages.decode(body.clone()).unwrap();
+    let route = Config::default()
+        .routing()
+        .resolve_route("gpt-5.5", None)
+        .unwrap();
     let value = translate(
         &request,
         &route,
@@ -522,6 +528,6 @@ fn claude_tool_search_references_preserve_names_only_in_tool_results() {
     assert!(lines.next().is_none());
     for invalid in [json!(null), json!(""), json!("\n"), json!("x".repeat(257))] {
         body["messages"][1]["content"][0]["content"][1]["tool_name"] = invalid;
-        assert!(Anthropic.decode(body.clone()).is_err());
+        assert!(Messages.decode(body.clone()).is_err());
     }
 }

@@ -6,8 +6,8 @@
    `~/.codex/config.toml` or `$CODEX_HOME/config.toml`. Use
    `http://127.0.0.1:18765/v1` and keep the listener on loopback.
 3. Start `codex` and select a model your account supports. The example uses
-   `gpt-6.3-astra`, registered as an [alias target](../reference/configuration.md#model-routing)
-   in the proxy example.
+   `gpt-6.3-astra`. [Versioned GPT IDs](../reference/configuration.md#model-routing)
+   work directly, even without an alias in the proxy config.
 
 The example enables WebSocket and live hosted search. Set `web_search` to
 `"cached"`, `"live"` or `"disabled"` in the [client configuration](https://developers.openai.com/codex/config-reference/).

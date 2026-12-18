@@ -1,7 +1,7 @@
 //! Exercise application use cases without any transport or concrete LLM adapter.
 use futures_util::{StreamExt, future::BoxFuture};
 use llm_proxy::{
-    accounts::Store,
+    adapters::outbound::accounts::Store,
     application::Application,
     config::{AutoReviewConfig, Config, ModelPolicy},
     domain::{
@@ -205,7 +205,8 @@ async fn inference_and_token_counting_keep_the_full_tool_result() {
         };
         let app = Application::new(
             MemoryAccounts::new(None),
-            config,
+            config.routing(),
+            config.recovery,
             providers,
             Arc::new(ResultLengthEstimator),
         );
@@ -249,7 +250,9 @@ async fn inference_and_token_counting_keep_the_full_tool_result() {
 async fn count_endpoint_keeps_review_history_even_without_current_tool_declarations() {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
-    use llm_proxy::adapters::inbound::http::{AppState, anthropic::Anthropic, router};
+    use llm_proxy::adapters::inbound::http::{
+        AppState, anthropic::Messages, openai::Responses, router,
+    };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -259,11 +262,12 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
     };
     let app = Application::new(
         MemoryAccounts::new(None),
-        config,
+        config.routing(),
+        config.recovery,
         ProviderRegistry::default(),
         Arc::new(ResultLengthEstimator),
     );
-    let api = router(AppState::new(app, Arc::new(Anthropic)));
+    let api = router(AppState::new(app, Arc::new(Messages), Arc::new(Responses)));
     let raw = format!(
         "running 20 tests\n{}\ntest result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
         (0..20)
@@ -314,7 +318,8 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
     let estimates = Arc::new(AtomicUsize::new(0));
     let app = Application::new(
         store,
-        config,
+        config.routing(),
+        config.recovery,
         providers,
         Arc::new(FixedEstimator(estimates.clone())),
     );
@@ -387,13 +392,15 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     let seen = Arc::new(Mutex::new(vec![]));
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(FakeProvider(seen.clone())));
+    let config = Config {
+        default_provider: "fake".into(),
+        aliases: [("sonnet".into(), "main-model".into())].into(),
+        ..Config::default()
+    };
     let app = Application::new(
         MemoryAccounts::new(Some(gate)),
-        Config {
-            default_provider: "fake".into(),
-            aliases: [("sonnet".into(), "main-model".into())].into(),
-            ..Config::default()
-        },
+        config.routing(),
+        config.recovery,
         providers,
         Arc::new(FixedEstimator(Arc::new(AtomicUsize::new(0)))),
     );
@@ -442,7 +449,7 @@ async fn account_login_does_not_poll_authentication_before_name_validation_or_ti
         anyhow::bail!("synthetic authentication failure")
     };
     assert!(
-        account_commands::login(store.clone(), " ".into(), authentication)
+        account_commands::login(store.clone(), "codex".into(), " ".into(), authentication)
             .await
             .is_err()
     );
@@ -454,9 +461,14 @@ async fn account_login_does_not_poll_authentication_before_name_validation_or_ti
         anyhow::bail!("synthetic authentication failure")
     };
     assert!(
-        account_commands::login(store.clone(), "synthetic".into(), authentication)
-            .await
-            .is_err()
+        account_commands::login(
+            store.clone(),
+            "codex".into(),
+            "synthetic".into(),
+            authentication
+        )
+        .await
+        .is_err()
     );
     assert!(store.list().unwrap().accounts.is_empty());
 }
@@ -538,14 +550,16 @@ async fn recovery_test_stream(
         calls: calls.clone(),
         dropped: dropped.clone(),
     }));
+    let config = Config {
+        default_provider: "fake".into(),
+        aliases: [("sonnet".into(), "main-model".into())].into(),
+        recovery,
+        ..Default::default()
+    };
     let app = Application::new(
         MemoryAccounts::new(None),
-        Config {
-            default_provider: "fake".into(),
-            aliases: [("sonnet".into(), "main-model".into())].into(),
-            recovery,
-            ..Default::default()
-        },
+        config.routing(),
+        config.recovery,
         providers,
         Arc::new(FixedEstimator(Arc::new(AtomicUsize::new(0)))),
     );

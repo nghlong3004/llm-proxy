@@ -1,5 +1,5 @@
 //! Sequential Responses creates, with provider sessions scoped to the client socket.
-use super::{
+use super::super::{
     AppState, MAX_BODY, Wire, admit, decode_request, log_model, request_log, valid_identifier,
 };
 use crate::{
@@ -27,9 +27,6 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(adapter) = state.responses.clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     // This local CLI listener has no client authentication. Reject browser origins.
     if headers.contains_key("origin") {
         return StatusCode::FORBIDDEN.into_response();
@@ -50,7 +47,7 @@ pub(super) async fn upgrade(
             let _slot = slot;
             tokio::select! {
                 _ = state.application.cancelled() => {}
-                _ = serve(socket, &state, adapter, metadata, session_id) => {}
+                _ = serve(socket, &state, metadata, session_id) => {}
             }
         })
 }
@@ -58,7 +55,6 @@ pub(super) async fn upgrade(
 async fn serve(
     socket: WebSocket,
     state: &AppState,
-    adapter: Arc<dyn ProtocolAdapter>,
     headers: HeaderMap,
     session_id: Option<String>,
 ) {
@@ -76,7 +72,14 @@ async fn serve(
             session_id: session_id.clone(),
         };
         let result = {
-            let turn = turn(state, adapter.clone(), context, &mut log, &mut writer, text);
+            let turn = turn(
+                state,
+                state.responses.clone(),
+                context,
+                &mut log,
+                &mut writer,
+                text,
+            );
             tokio::pin!(turn);
             loop {
                 tokio::select! {
@@ -93,7 +96,7 @@ async fn serve(
             Ok(()) => {}
             Err(error) => {
                 log.fail(&error);
-                let mut frame = adapter.encode_error(&error);
+                let mut frame = state.responses.encode_error(&error);
                 frame["type"] = json!("error");
                 // Codex CLI 0.179 falls back to POST on a retryable socket
                 // error even after output and with both retry limits at zero.
@@ -175,7 +178,7 @@ async fn turn(
 ) -> Result<(), ProxyError> {
     let permit = admit(state)?;
     log.stage = "request_translation";
-    let config = state.application.config.clone();
+    let config = state.application.routing.clone();
     let decoder = adapter.clone();
     let job = permit.clone();
     let (model, decoded) = tokio::task::spawn_blocking(move || {
