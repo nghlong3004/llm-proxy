@@ -12,11 +12,6 @@
     "sessionUrl": false
   },
   "model": "opus",
-  "enabledPlugins": {
-    "rust-analyzer-lsp@claude-plugins-official": true,
-    "audit-suite@anthropic-plugin-directory": true,
-    "mattpocock-skills@claude-plugins-official": true
-  },
   "modelSettings": {
     "claude-sonnet-5-5": {
       "effortLevel": "high"
@@ -26,19 +21,5 @@
     }
   },
   "skipDangerousModePermissionPrompt": true,
-  "theme": "auto",
-  "autoMode": {
-    "environment": [
-      "### Org-wide",
-      "- **Organization**: This project is presented in its README as Địa Bàn, Nhóm 15 HUMG; no organization-wide trust is established.",
-      "- **Repository visibility**: Assume private for /mnt/d/Long/mdc/ngoai-ngu-chuyen-nganh/Dia-Ban-Nhom-15/Website; no remotes are configured and visibility could not be queried.",
-      "- **Secrets management**: In this project, .env is ignored by git; .env.example declares DEEPSEEK_API_KEY. The README describes server-side API key configuration, not browser-embedded keys.",
-      "- **Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data or similarly sensitive material; share only with an audience the user named for that data",
-      "- **Sensitive remote targets**: any namespace, host or container whose name has prod or production as a whole word or name segment",
-      "- **Protected IaC scopes**: IAM, RBAC, networking, quota and node pools, and anything whose name or tag has prod or production as a whole word or name segment",
-      "### User-specific",
-      "- **Primary use of Claude Code**: Local development and testing of this project's HTML, CSS and JavaScript housing-price demonstration, using Node.js and npm scripts.",
-      "- **Trusted repo**: the git repository that the agent started in, and the remotes it had when the session began. A public repo takes only its own work, and content brought in from outside it is not its own work, whoever directed that. Here, the repository path is /mnt/d/Long/mdc/ngoai-ngu-chuyen-nganh/Dia-Ban-Nhom-15/Website and no remotes are configured."
-    ]
-  }
+  "theme": "auto"
 }

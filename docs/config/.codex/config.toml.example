@@ -28,28 +28,13 @@ base_url = "http://127.0.0.1:18765/v1"
 wire_api = "responses"
 supports_websockets = true
 requires_openai_auth = false
-# ==================================================
-# MULTI-AGENT
-# ==================================================
-
-[agents]
-max_concurrent_threads_per_session = 4
-default_subagent_model = "gpt-6.2-sol"
-default_subagent_reasoning_effort = "medium"
 
 # ==================================================
 # TERMINAL UI
 # ==================================================
 
 [tui]
-screen_reader_detection_done = true
 pet = "custom:my-pet"
-max_conversation_width = 120
-mouse_scroll_speed = 2.0
-
-[tui.model_availability_nux]
-"gpt-6.1-sol" = 4
-"gpt-6.2-sol" = 4
 
 # ==================================================
 # FEATURES
@@ -117,6 +102,3 @@ tui_extensions_statusline = true
 apps = true
 plugins = true
 remote_plugin = true
-
-[projects."/home/nghlong3004/projects/llm-proxy"]
-trust_level = "trusted"
