@@ -4,7 +4,6 @@ mod account_failover;
 pub mod account_usage;
 pub mod request_routing;
 mod session_affinity;
-mod tool_output;
 
 use crate::{
     config::Config,
@@ -33,7 +32,6 @@ pub struct Application {
     pub request_policy: Arc<dyn RequestRoutingPolicy>,
     token_estimator: Arc<dyn TokenEstimator>,
     shutdown: watch::Sender<bool>,
-    selected_provider: watch::Sender<Option<String>>,
     session_affinity: Arc<session_affinity::Cache>,
 }
 #[derive(serde::Serialize)]
@@ -61,18 +59,17 @@ impl Application {
             request_policy,
             token_estimator,
             shutdown,
-            selected_provider: watch::channel(None).0,
             session_affinity: Arc::default(),
         }
-    }
-    pub fn select_provider(&self, provider: &str) -> Result<(), ProxyError> {
-        self.providers.get(provider)?;
-        self.selected_provider.send_replace(Some(provider.into()));
-        Ok(())
     }
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
     }
+    pub(crate) async fn cancelled(&self) {
+        let mut shutdown = self.shutdown.subscribe();
+        let _ = shutdown.wait_for(|value| *value).await;
+    }
+
     /// Complete preflight before returning a lazy stream, preserving pre-SSE errors.
     pub async fn generate(
         &self,
@@ -84,23 +81,14 @@ impl Application {
         self.config
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
-        let selected = self.selected_provider.borrow().clone();
-        let route = Arc::new(match selected {
-            Some(provider) => self
-                .config
-                .resolve_selected_route(&request.model, &provider)
-                .map_err(|error| {
-                    ProxyError::invalid(error.to_string()).with_code("unmapped_provider_model")
-                })?,
-            None => self.request_policy.route(&request)?,
-        });
+        let route = Arc::new(self.request_policy.route(&request)?);
         let provider = self.providers.get(&route.provider)?;
         provider.validate_request(&request, &route)?;
         let requested_model = request.model.clone();
         tracing::debug!(
             request_id = %context.request_id,
             request_purpose = request.purpose.as_str(),
-            requested_model = %requested_model,
+            requested_model = self.config.diagnostic_model(&requested_model),
             routed_model = %route.model,
             provider = %route.provider,
             event = "request_route_selected"
@@ -123,25 +111,24 @@ impl Application {
         let store = self.store.clone();
         let provider_name = route.provider.clone();
         let preparation_permit = permit.clone();
-        let compaction = self.config.tool_result_compaction;
         let prepare = async move {
             tokio::task::spawn_blocking(move || {
                 let _permit = preparation_permit;
                 let observation = affinity_key.and_then(|key| cache.observe(key, Instant::now()));
-                let account = session_affinity::SelectedAccount::select(
+                session_affinity::SelectedAccount::select(
                     store.as_ref(),
                     &provider_name,
                     &HashSet::new(),
                     observation,
-                )?;
-                Ok::<_, ProxyError>((account, tool_output::prepare(request, compaction)))
+                )
             })
             .await
             .map_err(|_| ProxyError::storage())?
+            .map_err(ProxyError::from)
         };
         let deadline = tokio::time::sleep_until(budget.deadline);
         tokio::pin!(deadline);
-        let (account, request) =
+        let account =
             account_failover::await_step(prepare, &mut shutdown, deadline, false).await??;
         Ok(account_failover::generate(
             self.clone(),
@@ -175,20 +162,15 @@ impl Application {
             .recognize_model(&request.model)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
         let estimator = self.token_estimator.clone();
-        let compaction = self.config.tool_result_compaction;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            estimator.estimate(&tool_output::prepare(request, compaction))
+            estimator.estimate(&request)
         })
         .await
         .map_err(|_| ProxyError::protocol("Token estimator failed"))
     }
     pub async fn health(&self) -> Result<HealthStatus, ProxyError> {
-        let provider = self
-            .selected_provider
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| self.config.default_provider.clone());
+        let provider = self.config.default_provider.clone();
         let store = self.store.clone();
         let registry = tokio::task::spawn_blocking(move || store.list())
             .await

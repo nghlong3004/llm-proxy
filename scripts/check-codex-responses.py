@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run Codex CLI 0.175.0 or 0.178.0 against a proxy and synthetic Responses backend.
+"""Run Codex CLI 0.175.0, 0.178.0 or 0.179.0 against a proxy and synthetic Responses backend.
 
     unshare -Urn sh -c 'ip link set lo up && exec python3 -I scripts/check-codex-responses.py'
 
 Use --stub-only to test the CLI's wire contract without a built proxy, --binary
-for a different build, or --code-mode for an additional opt-in custom-tool test.
+for a different build, --websocket to exercise the WebSocket on both hops (requires websockets 15),
+or --code-mode for an additional opt-in custom-tool test.
 The script requires a loopback-only network namespace.
 No production settings, credentials, provider, or repository worktree are used.
 """
@@ -22,7 +23,6 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
@@ -112,7 +112,7 @@ def install_account(state):
     }))
 
 
-def configure_client(codex_home, base, scenario):
+def configure_client(codex_home, base, scenario, websocket=False):
     # Use the pinned CLI's built-in model catalog in every scenario.
     features = {
         "tools_agent_disabled": "[features]\nmulti_agent = false\n",
@@ -150,7 +150,7 @@ base_url = "{base}"
 env_key = "CODEX_SYNTHETIC_TOKEN"
 wire_api = "responses"
 requires_openai_auth = false
-supports_websockets = false
+supports_websockets = {str(websocket).lower()}
 request_max_retries = 0
 stream_max_retries = 0
 stream_idle_timeout_ms = 5000
@@ -276,7 +276,7 @@ def stop(process):
         process.wait(timeout=5)
 
 
-def run(binary, codex, timeout, code_mode, lite):
+def run(binary, codex, timeout, code_mode, websocket):
     sessions, failures = [], []
     observed = {"scenario": "tools", "attempts": 0}
     auth = CLIENT_TOKEN if binary is None else UPSTREAM_TOKEN
@@ -300,8 +300,6 @@ def run(binary, codex, timeout, code_mode, lite):
 
         def do_POST(self):
             try:
-                index = observed["attempts"]
-                observed["attempts"] += 1
                 require(not self.path.endswith("/compact"), "unexpected_native_compaction_endpoint")
                 require(self.path == expected_path, "unexpected_upstream_path")
                 require(not self.headers.get("upgrade"), "unexpected_websocket_upgrade")
@@ -309,76 +307,10 @@ def run(binary, codex, timeout, code_mode, lite):
                 length = int(self.headers.get("content-length", 0))
                 require(0 < length <= MAX_BODY, "invalid_mock_body_size")
                 body = json.loads(self.rfile.read(length))
-                scenario = observed["scenario"]
-                expected_model = GPT6_MODEL if scenario.startswith("gpt6_") else MODEL
-                require(body.get("model") == expected_model and body.get("stream") is True
-                        and body.get("store") is False, "wrong_model_or_mode")
-                require(not any(item["type"] == "compaction_trigger" for item in body["input"]),
-                        "unexpected_native_compaction_trigger")
-                session = self.headers.get("session-id")
-                require(session and self.headers.get("x-codex-window-id") == f"{session}:0", "missing_session_headers")
-                require(body.get("prompt_cache_key") == session, "cache_key_disagrees_with_session")
-                require(self.headers.get("thread-id") == session, "missing_codex_thread_header")
-                if binary is not None:
-                    require("x-codex-turn-metadata" not in self.headers, "client_turn_metadata_leaked")
-                    require("x-codex-beta-features" not in self.headers, "codex_beta_features_leaked")
-                    selector = self.headers.get("x-openai-internal-codex-responses-lite")
-                    expected_lite = lite and scenario.startswith("gpt6_")
-                    require(selector == ("true" if expected_lite else None), "wrong_lite_selector")
-                    require("client_metadata" not in body, "client_metadata_leaked")
-                if scenario.startswith("gpt6_"):
-                    prefixes = [item for item in body["input"] if item["type"] == "additional_tools"]
-                    if binary is None or lite:
-                        require(len(prefixes) == 1 and body["input"][0] is prefixes[0]
-                                and prefixes[0]["role"] == "developer" and "tools" not in body,
-                                "unexpected_gpt6_tool_prefix")
-                        body["tools"] = prefixes[0]["tools"]
-                    else:
-                        require(not prefixes and "tools" in body, "gpt6_tools_not_normalized")
-                    require(body.get("reasoning", {}).get("context") == "all_turns",
-                            "gpt6_reasoning_context_changed")
-                if scenario == "http_error":
+                events = self.events(body)
+                if events is None:
                     self.reply(503, {"error": {"message": "Synthetic upstream unavailable"}})
                     return
-                if scenario == "dropped_stream":
-                    events = fixture_events(3)[:3]
-                elif scenario == "raw_compaction_probe":
-                    output = [item for item in body["input"] if item["type"] == "function_call_output"]
-                    require(len(output) == 1 and output[0].get("output") == COMPACTABLE, "native_tool_output_compacted")
-                    events = fixture_events(3)
-                elif scenario in ("hosted_cached", "hosted_live"):
-                    search = [tool for tool in body["tools"] if tool["type"] == "web_search"]
-                    require(search == [{"type": "web_search", "external_web_access": scenario == "hosted_live",
-                                        "search_content_types": ["text", "image"]}],
-                            "hosted_search_mode_changed")
-                    require(index < 2, "unexpected_hosted_search_retry")
-                    if index == 1:
-                        history = [item for item in body["input"] if item["type"] == "web_search_call"]
-                        require(history == [WEB_SEARCH_CALL], "hosted_search_history_changed")
-                    sessions.append(session)
-                    events = hosted_search_events(index)
-                elif scenario in ("tool_search", "direct_namespace"):
-                    search = scenario == "tool_search"
-                    self.check_namespace(body, index, search)
-                    sessions.append(session)
-                    events = namespace_events(index, search)
-                elif scenario in ("code_mode", "gpt6_code_mode"):
-                    self.check_code_mode(body, index)
-                    sessions.append(session)
-                    if scenario == "gpt6_code_mode":
-                        replay = [{key: item.get(key) for key in REASONING} for item in body["input"]
-                                  if item["type"] == "reasoning"]
-                        require(replay == ([REASONING] if index else []), "code_mode_reasoning_replay_changed")
-                    events = code_mode_events(index, scenario == "gpt6_code_mode")
-                else:
-                    # 0.178.0 still declares Tool Search with multi_agent disabled.
-                    search = scenario != "tools_agent_disabled" or version == "codex-cli 0.178.0"
-                    self.check_tools(body, index, search)
-                    sessions.append(session)
-                    events = fixture_events(index)
-                for event in events:
-                    if "response" in event:
-                        event["response"]["model"] = expected_model
                 stream = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
                 self.reply(200, stream, "text/event-stream")
             except ValueError as error:
@@ -387,6 +319,83 @@ def run(binary, codex, timeout, code_mode, lite):
                 self.reply(500, {"error": {"message": "Mock assertion failed"}})
             except (KeyError, TypeError, OSError) as error:
                 failures.append(type(error).__name__)
+
+        def events(self, body):
+            index = observed["attempts"]
+            observed["attempts"] += 1
+            scenario = observed["scenario"]
+            expected_model = GPT6_MODEL if scenario.startswith("gpt6_") else MODEL
+            require(body.get("model") == expected_model and body.get("stream") is True
+                    and body.get("store") is False, "wrong_model_or_mode")
+            require(not any(item["type"] == "compaction_trigger" for item in body["input"]),
+                    "unexpected_native_compaction_trigger")
+            session = self.headers.get("session-id")
+            require(session and self.headers.get("x-codex-window-id") == f"{session}:0", "missing_session_headers")
+            require(body.get("prompt_cache_key") == session, "cache_key_disagrees_with_session")
+            require(self.headers.get("thread-id") == session, "missing_codex_thread_header")
+            if binary is not None:
+                require("x-codex-turn-metadata" not in self.headers, "client_turn_metadata_leaked")
+                require("x-codex-beta-features" not in self.headers, "codex_beta_features_leaked")
+                selector = self.headers.get("x-openai-internal-codex-responses-lite")
+                expected_lite = scenario.startswith("gpt6_")
+                require(selector == ("true" if expected_lite else None), "wrong_lite_selector")
+                require("client_metadata" not in body, "client_metadata_leaked")
+            if scenario.startswith("gpt6_"):
+                prefixes = [item for item in body["input"] if item["type"] == "additional_tools"]
+                require(len(prefixes) == 1 and body["input"][0] is prefixes[0]
+                        and prefixes[0]["role"] == "developer" and "tools" not in body,
+                        "unexpected_gpt6_tool_prefix")
+                body["tools"] = prefixes[0]["tools"]
+                require(body.get("reasoning", {}).get("context") == "all_turns",
+                        "gpt6_reasoning_context_changed")
+            if scenario in ("tools", "tools_agent_disabled", "raw_compaction_probe"):
+                require(not any(t.get("type") == "web_search" for t in body.get("tools", [])),
+                        "unexpected_hosted_search")
+            if scenario == "http_error":
+                return None
+            if scenario == "dropped_stream":
+                events = fixture_events(3)[:3]
+            elif scenario == "raw_compaction_probe":
+                require(body.get("future_option") == {"version": 2}, "unknown_option_dropped")
+                require(body["input"][-1] == {"type": "future_item", "extension": [1, 2]}, "unknown_item_changed")
+                require(not self.headers.get("cookie"), "client_cookie_leaked")
+                output = [item for item in body["input"] if item["type"] == "function_call_output"]
+                require(len(output) == 1 and output[0].get("output") == COMPACTABLE, "native_tool_output_compacted")
+                events = fixture_events(3)
+            elif scenario in ("hosted_cached", "hosted_live"):
+                search = [tool for tool in body["tools"] if tool["type"] == "web_search"]
+                require(search == [{"type": "web_search", "external_web_access": scenario == "hosted_live",
+                                    "search_content_types": ["text", "image"]}],
+                        "hosted_search_mode_changed")
+                require(index < 2, "unexpected_hosted_search_retry")
+                if index == 1:
+                    history = [item for item in body["input"] if item["type"] == "web_search_call"]
+                    require(history == [WEB_SEARCH_CALL], "hosted_search_history_changed")
+                sessions.append(session)
+                events = hosted_search_events(index)
+            elif scenario in ("tool_search", "direct_namespace"):
+                search = scenario == "tool_search"
+                self.check_namespace(body, index, search)
+                sessions.append(session)
+                events = namespace_events(index, search)
+            elif scenario in ("code_mode", "gpt6_code_mode"):
+                self.check_code_mode(body, index)
+                sessions.append(session)
+                if scenario == "gpt6_code_mode":
+                    replay = [{key: item.get(key) for key in REASONING} for item in body["input"]
+                              if item["type"] == "reasoning"]
+                    require(replay == ([REASONING] if index else []), "code_mode_reasoning_replay_changed")
+                events = code_mode_events(index, scenario == "gpt6_code_mode")
+            else:
+                # 0.178.0 and 0.179.0 still declare Tool Search with multi_agent disabled.
+                search = scenario != "tools_agent_disabled" or version in ("codex-cli 0.178.0", "codex-cli 0.179.0")
+                self.check_tools(body, index, search)
+                sessions.append(session)
+                events = fixture_events(index)
+            for event in events:
+                if "response" in event:
+                    event["response"]["model"] = expected_model
+            return events
 
         def check_search_declaration(self, tools, expected):
             search = [tool for tool in tools if tool["type"] == "tool_search"]
@@ -492,6 +501,50 @@ def run(binary, codex, timeout, code_mode, lite):
             for item, (kind, call_id, marker) in zip(results, types_and_markers):
                 require(item["type"] == kind and item["call_id"] == call_id and marker in item["output"], "wrong_tool_result")
 
+    class SocketMock(Mock):
+        def __init__(self, connection):
+            from websockets.exceptions import ConnectionClosed
+            self.headers = connection.request.headers
+            try:
+                require(connection.request.path == expected_path, "unexpected_socket_path")
+                require(self.headers.get("authorization") == f"Bearer {auth}", "wrong_socket_credential")
+                require(self.headers.get("openai-beta") == "responses_websockets=2026-02-06", "wrong_socket_beta")
+                previous, history, tools = None, [], None
+                for message in connection:
+                    body = json.loads(message)
+                    require(body["type"] == "response.create", "wrong_socket_event")
+                    if "previous_response_id" in body:
+                        require(previous and body["previous_response_id"] == previous, "stale_socket_history")
+                        # Only the mock backend reconstructs history for the shared fixture checks.
+                        body["input"] = history + body["input"]
+                        if tools is not None:
+                            body.setdefault("tools", tools)
+                    if body.get("generate") is False:
+                        previous = "resp_warmup"
+                        history, tools = body["input"], body.get("tools")
+                        for kind in ("created", "completed"):
+                            connection.send(json.dumps({"type": f"response.{kind}",
+                                                        "response": {"id": previous, "output": []}}))
+                        continue
+                    tools = body.get("tools")
+                    events = self.events(body)
+                    if events is None:
+                        connection.send(json.dumps({"type": "error", "status": 503, "error": {"type": "server_error"}}))
+                        return
+                    history = list(body["input"])
+                    for event in events:
+                        connection.send(json.dumps(event))
+                        if event["type"] == "response.output_item.done":
+                            history.append(event["item"])
+                    if observed["scenario"] == "dropped_stream":
+                        return
+                    previous = events[-1]["response"]["id"]
+            except ConnectionClosed:
+                # Client disconnect cancels the provider connection immediately.
+                return
+            except (ValueError, KeyError, TypeError) as error:
+                failures.append(str(error) if type(error) is ValueError else type(error).__name__)
+
     with tempfile.TemporaryDirectory(prefix="llm-proxy-codex-responses-") as folder:
         root = Path(folder)
         state, home, work, codex_home = [root / name for name in ("state", "home", "work", "codex")]
@@ -503,11 +556,16 @@ def run(binary, codex, timeout, code_mode, lite):
         fixture.write_text("before\n", encoding="utf-8")
         proxy = None
         attempts = {}
-        with ThreadingHTTPServer(("127.0.0.1", 0), Mock) as mock:
+        if websocket:
+            from websockets.sync.server import serve
+            backend = serve(SocketMock, "127.0.0.1", 0, max_size=MAX_BODY)
+        else:
+            backend = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        with backend as mock:
             server_thread = threading.Thread(target=mock.serve_forever, daemon=True)
             server_thread.start()
             try:
-                base = f"http://127.0.0.1:{mock.server_port}"
+                base = f"http://127.0.0.1:{mock.socket.getsockname()[1]}"
                 if binary is not None:
                     install_account(state)
                     private_write(state / "config.toml", f'''default_model = "{MODEL}"
@@ -515,17 +573,6 @@ default_provider = "codex"
 listen_address = "127.0.0.1"
 codex_endpoint = "{base}/responses"
 codex_account_endpoint = "{base}"
-
-[tool_result_compaction]
-enabled = true
-
-[models."{MODEL}"]
-responses_lite = false
-native_web_search = true
-
-[models."{GPT6_MODEL}"]
-responses_lite = {str(lite).lower()}
-native_web_search = true
 ''')
                     with socket.socket() as probe:
                         probe.bind(("127.0.0.1", 0))
@@ -549,7 +596,7 @@ native_web_search = true
                 environment.update({"CODEX_HOME": str(codex_home), "CODEX_SYNTHETIC_TOKEN": CLIENT_TOKEN})
                 version = subprocess.run([str(codex), "--version"], cwd=work, env=environment,
                                          capture_output=True, text=True, timeout=5, check=True).stdout.strip()
-                require(version in ("codex-cli 0.175.0", "codex-cli 0.178.0"), "unsupported_codex_client_version")
+                require(version in ("codex-cli 0.175.0", "codex-cli 0.178.0", "codex-cli 0.179.0"), "unsupported_codex_client_version")
                 command = [str(codex), "exec", "--strict-config", "--ephemeral", "--sandbox", "workspace-write",
                            "--json", "-C", str(work)]
                 tool_prompt = "Read fixture.txt, replace before with after, and verify by reading it again."
@@ -569,7 +616,7 @@ native_web_search = true
                 for scenario in (*workflows, "http_error", "dropped_stream"):
                     observed.update(scenario=scenario, attempts=0)
                     sessions.clear()
-                    configure_client(codex_home, base + "/v1", scenario)
+                    configure_client(codex_home, base + "/v1", scenario, websocket)
                     fixture.write_text("before\n", encoding="utf-8")
                     features = ["--enable", "code_mode"] if scenario == "code_mode" else []
                     client = subprocess.Popen([*command, *features, prompts.get(scenario, tool_prompt)], cwd=work,
@@ -604,36 +651,43 @@ native_web_search = true
                     else:
                         require(client.returncode != 0 and observed["attempts"] == 1, scenario + "_was_not_terminal")
                 if binary is not None:
-                    observed.update(scenario="hosted_search_disabled", attempts=0)
-                    request = Request(base + "/v1/responses", data=json.dumps({
-                        "model": "gpt-5.4", "input": "Synthetic disabled-route test.",
-                        "tools": [{"type": "web_search", "external_web_access": False}],
-                    }).encode(), headers={"content-type": "application/json"})
-                    try:
-                        with HTTP.open(request, timeout=timeout):
-                            require(False, "disabled_search_route_accepted")
-                    except HTTPError as error:
-                        with error:
-                            code = json.loads(error.read(MAX_BODY))["error"]["code"]
-                        require(error.code == 400 and code == "unsupported_model_capability",
-                                "wrong_disabled_search_route_error")
-                    require(not failures and observed["attempts"] == 0, "disabled_search_dispatched")
-                    attempts["hosted_search_disabled"] = observed["attempts"]
+                    if websocket:
+                        # A CLI fallback to HTTP must not count as WebSocket coverage.
+                        records = (state / "logs/proxy.jsonl").read_text().splitlines()
+                        completed = sum(1 for record in map(json.loads, records)
+                                        if record.get("fields", {}).get("route") == "openai_responses_ws"
+                                        and record["fields"].get("event") == "request_completed")
+                        require(completed == sum(workflows.values()), "websocket_turn_count_mismatch")
                     observed.update(scenario="raw_compaction_probe", attempts=0)
-                    # This tool history is data only; neither the smoke nor the proxy runs Cargo.
-                    request = Request(base + "/v1/responses", data=json.dumps({
+                    # The command in this synthetic history is never executed.
+                    body = {
                         "model": MODEL, "stream": True, "store": False,
+                        "future_option": {"version": 2},
                         "input": [
                             {"type": "function_call", "name": "Bash", "call_id": "call_compaction",
                              "arguments": '{"command":"cargo test"}'},
                             {"type": "function_call_output", "call_id": "call_compaction", "output": COMPACTABLE},
+                            {"type": "future_item", "extension": [1, 2]},
                         ],
-                    }).encode(), headers={"content-type": "application/json", "session-id": "compaction-fixture",
-                                  "authorization": "Bearer synthetic-not-upstream",
-                                  "cookie": "synthetic=not-upstream",
-                                  "x-codex-beta-features": "synthetic-unsupported"})
-                    with HTTP.open(request, timeout=timeout) as reply:
-                        require(MARKER.encode() in reply.read(MAX_BODY), "compaction_probe_incomplete")
+                    }
+                    headers = {"session-id": "compaction-fixture", "authorization": "Bearer synthetic-not-upstream",
+                               "cookie": "synthetic=not-upstream", "x-codex-beta-features": "synthetic-unsupported"}
+                    if websocket:
+                        from websockets.sync.client import connect
+                        uri = base.replace("http://", "ws://") + "/v1/responses"
+                        with connect(uri, additional_headers=headers, proxy=None, open_timeout=timeout) as client:
+                            client.send(json.dumps({"type": "response.create", **body}))
+                            for _ in range(32):
+                                frame = json.loads(client.recv(timeout=timeout))
+                                if frame["type"] in ("response.completed", "error"):
+                                    break
+                            require(frame["type"] == "response.completed" and MARKER in json.dumps(frame),
+                                    "socket_compaction_probe_incomplete")
+                    else:
+                        headers["content-type"] = "application/json"
+                        request = Request(base + "/v1/responses", data=json.dumps(body).encode(), headers=headers)
+                        with HTTP.open(request, timeout=timeout) as reply:
+                            require(MARKER.encode() in reply.read(MAX_BODY), "compaction_probe_incomplete")
                     require(not failures and observed["attempts"] == 1, "compaction_probe_failed")
                     attempts["raw_compaction_probe"] = observed["attempts"]
             finally:
@@ -641,7 +695,7 @@ native_web_search = true
                 mock.shutdown()
                 server_thread.join(timeout=5)
     print(json.dumps({"result": "PASS", "client": version, "mode": "stub" if binary is None else "proxy",
-                      "attempts": attempts, "gpt6_proxy_lite": lite, "live_upstream_verified": False}))
+                      "attempts": attempts, "websocket": websocket, "live_upstream_verified": False}))
     return 0
 
 
@@ -650,12 +704,12 @@ def main():
     parser.add_argument("--codex", type=Path, default=shutil.which("codex"))
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/llm-proxy")
     parser.add_argument("--stub-only", action="store_true")
-    parser.add_argument("--lite", action="store_true", help="Route the GPT-6 profile through native Lite")
+    parser.add_argument("--websocket", action="store_true", help="Run WebSocket on both hops (Python websockets 15)")
     parser.add_argument("--code-mode", action="store_true", help="Also test the pinned CLI’s experimental Code Mode")
     parser.add_argument("--timeout", type=int, metavar="SECONDS", default=20)
     args = parser.parse_args()
-    if args.stub_only and args.lite:
-        parser.error("--lite selects a proxy route; omit --stub-only")
+    if args.stub_only and args.websocket:
+        parser.error("--websocket requires the proxy")
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
     blockers = {
@@ -668,7 +722,13 @@ def main():
             print(json.dumps({"result": "BLOCKED", "reason": reason}))
             return 2
     try:
-        return run(None if args.stub_only else args.binary.resolve(), args.codex.resolve(), args.timeout, args.code_mode, args.lite)
+        return run(None if args.stub_only else args.binary.resolve(), args.codex.resolve(),
+                   args.timeout, args.code_mode, args.websocket)
+    except ModuleNotFoundError as error:
+        if args.websocket and error.name.startswith("websockets"):
+            print(json.dumps({"result": "BLOCKED", "reason": "install_websockets_15_for_socket_smoke"}))
+            return 2
+        raise
     except (KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
         reason = str(error) if type(error) is ValueError else type(error).__name__
         print(json.dumps({"result": "FAIL", "reason": reason}))

@@ -488,12 +488,12 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
 
 #[tokio::test]
 #[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
-async fn lite_http_request_must_match_the_real_raine_translator_contract() {
+async fn messages_http_requests_use_full_responses_contract() {
     let fixtures: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/codex/raine-contract.json")).unwrap();
     for fixture in fixtures
         .into_iter()
-        .filter(|fixture| fixture["lite"] == true)
+        .filter(|fixture| fixture["lite"] == false)
     {
         async fn upstream(
             State(expected): State<Value>,
@@ -504,12 +504,9 @@ async fn lite_http_request_must_match_the_real_raine_translator_contract() {
                 body, expected["expected"],
                 "native request differs from reference translator"
             );
-            for name in [
-                "originator",
-                "x-codex-beta-features",
-                "x-codex-window-id",
-                "x-openai-internal-codex-responses-lite",
-            ] {
+            assert!(!headers.contains_key("x-openai-internal-codex-responses-lite"));
+            assert_eq!(headers["originator"], "llm-proxy");
+            for name in ["x-codex-beta-features", "x-codex-window-id"] {
                 assert_eq!(
                     headers[name].to_str().unwrap(),
                     expected["expected_headers"][name].as_str().unwrap(),
@@ -531,7 +528,7 @@ async fn lite_http_request_must_match_the_real_raine_translator_contract() {
         let store = Store::open(dir.path()).unwrap();
         let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
         let config = Config {
-            default_model: Some("gpt-6.1-sol".into()),
+            default_model: Some(fixture["model"].as_str().unwrap().into()),
             codex_endpoint: format!("{url}/responses"),
             ..Default::default()
         };
@@ -946,9 +943,7 @@ async fn native_relay_rotates_only_before_output_and_returns_the_same_public_jso
         let store = Store::open(dir.path()).unwrap();
         store.login("a", credential("a", u64::MAX)).unwrap();
         store.login("b", credential("b", u64::MAX)).unwrap();
-        let mut config: Config =
-            toml::from_str("[aliases]\nclient = 'target'\n[models.target]\nresponses_lite = false")
-                .unwrap();
+        let mut config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
         config.codex_endpoint = format!("{url}/responses");
         let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
         providers.register(Arc::new(
@@ -1021,5 +1016,160 @@ async fn native_relay_rotates_only_before_output_and_returns_the_same_public_jso
             );
         }
     }
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires loopback sockets"]
+async fn websocket_warmup_and_continuation_are_local_to_one_connection_and_model() {
+    use futures_util::{SinkExt, StreamExt};
+    use llm_proxy::{
+        adapters::inbound::http::router, bootstrap, ports::llm_provider::ProviderRegistry,
+    };
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Error, Message, client::IntoClientRequest},
+    };
+
+    type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+    async fn read(socket: &mut Socket) -> Value {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    async fn send(socket: &mut Socket, body: &Value) {
+        socket.send(Message::text(body.to_string())).await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.login("a", credential("a", u64::MAX)).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let opens = calls.clone();
+    let upstream = Router::new().route(
+        "/responses",
+        axum::routing::get(
+            move |headers: HeaderMap, upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                assert_eq!(headers["authorization"], "Bearer access-a");
+                assert_eq!(headers["openai-beta"], "responses_websockets=2026-02-06");
+                assert_eq!(headers["x-openai-internal-codex-responses-lite"], "true");
+                assert_eq!(opens.fetch_add(1, Ordering::SeqCst), 0);
+                upgrade.on_upgrade(|mut socket| async move {
+                    for index in 0..2 {
+                        let wire = socket.recv().await.unwrap().unwrap();
+                        let body: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
+                        assert_eq!(body["type"], "response.create");
+                        assert_eq!(body["model"], "gpt-5.5");
+                        assert_eq!(body["generate"], index != 0);
+                        assert!(body.get("client_metadata").is_none());
+                        if index == 1 {
+                            assert_eq!(body["previous_response_id"], "resp_0");
+                            assert_eq!(
+                                body["input"],
+                                json!([{"type":"future_output","raw":"delta"}])
+                            );
+                            assert_eq!(body["future_option"], json!({"version":2}));
+                        }
+                        for ty in ["response.created", "response.completed"] {
+                            let reply = json!({
+                                "type":ty,
+                                "response":{"id":format!("resp_{index}"),"output":[]}
+                            });
+                            socket
+                                .send(axum::extract::ws::Message::Text(reply.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                })
+            },
+        ),
+    );
+    let (origin, upstream_server) = serve(upstream).await;
+    let config = Config {
+        codex_endpoint: format!("{origin}/responses"),
+        ..Config::default()
+    };
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(
+        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+    ));
+    let state = bootstrap::http_state(store, config, providers);
+    let (url, server) = serve(router(state.clone())).await;
+    let endpoint = format!("{}/v1/responses", url.replace("http://", "ws://"));
+    let mut browser = endpoint.as_str().into_client_request().unwrap();
+    browser
+        .headers_mut()
+        .insert("origin", "https://example.invalid".parse().unwrap());
+    assert!(matches!(connect_async(browser).await, Err(Error::Http(r)) if r.status() == 403));
+
+    let mut client = endpoint.as_str().into_client_request().unwrap();
+    client
+        .headers_mut()
+        .insert("authorization", "Bearer client-secret".parse().unwrap());
+    let (mut first, _) = connect_async(client).await.unwrap();
+    let (mut second, _) = connect_async(&endpoint).await.unwrap();
+    let mut body = json!({
+        "type":"response.create", "model":"gpt-5.5", "generate":false, "input":[],
+        "client_metadata":{
+            "ws_request_header_x_openai_internal_codex_responses_lite":"true",
+            "ws_request_header_authorization":"untrusted"
+        }
+    });
+    send(&mut first, &body).await;
+    let start = read(&mut first).await;
+    assert_eq!(start["type"], "response.created");
+    assert_eq!(read(&mut first).await["type"], "response.in_progress");
+    let done = read(&mut first).await;
+    assert_eq!(done["response"]["id"], "resp_0");
+    assert_eq!(done["type"], "response.completed");
+    assert_eq!(done["response"]["id"], start["response"]["id"]);
+    body["previous_response_id"] = done["response"]["id"].clone();
+    body["input"] = json!([{"type":"future_output","raw":"delta"}]);
+    body["future_option"] = json!({"version":2});
+    body["generate"] = json!(true);
+    body["client_metadata"] = Value::Null;
+    send(&mut second, &body).await;
+    let error = read(&mut second).await;
+    assert_eq!(error["error"]["code"], "previous_response_not_found");
+    assert!(error["request_id"].is_string());
+
+    send(&mut first, &body).await;
+    assert_eq!(read(&mut first).await["type"], "response.created");
+    assert_eq!(read(&mut first).await["type"], "response.in_progress");
+    let next = read(&mut first).await;
+    assert_eq!(next["response"]["id"], "resp_1");
+    assert_ne!(next["response"]["id"], done["response"]["id"]);
+    body["previous_response_id"] = next["response"]["id"].clone();
+    body["model"] = json!("gpt-5.4");
+    send(&mut first, &body).await;
+    assert_eq!(
+        read(&mut first).await["error"]["code"],
+        "previous_response_not_found"
+    );
+
+    for invalid in [
+        json!({"type":"response.create","model":"gpt-5.5","generate":false,"input":[],"store":true}),
+        json!({"type":"response.create","model":"gpt-5.5","stream":false,"input":[]}),
+        json!({"type":"response.create","model":"gpt-5.5","input":[],"previous_response_id":false}),
+        json!({"type":"unsupported"}),
+    ] {
+        send(&mut second, &invalid).await;
+        let error = read(&mut second).await;
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["error"]["status"], 400);
+    }
+    state.shutdown();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), first.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        closed,
+        None | Some(Err(_) | Ok(Message::Close(_)))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    upstream_server.abort();
     server.abort();
 }

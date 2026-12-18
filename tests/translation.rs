@@ -1,6 +1,6 @@
 use llm_proxy::{
     adapters::inbound::http::anthropic::Anthropic,
-    adapters::outbound::codex::{reasoning::ReasoningSigner, request::translate},
+    adapters::outbound::codex::{messages::request::translate, reasoning::ReasoningSigner},
     config::Config,
     domain::{Content, RequestPurpose},
     ports::protocol_adapter::ProtocolAdapter,
@@ -143,18 +143,15 @@ fn conversation_replays_signed_reasoning_but_action_review_keeps_only_summary() 
                 .iter()
                 .all(|item| item["type"] != "reasoning")
         );
-        let offset = usize::from(
-            matches!(&model.options, llm_proxy::ports::request_routing::RouteOptions::Codex(options) if options.responses_lite),
-        );
         assert_eq!(
-            review["input"][offset]["content"],
+            review["input"][0]["content"],
             json!([
                 {"type":"output_text","text":"Prior reasoning summary:\nPortable reasoning summary"},
                 {"type":"output_text","text":"Earlier reply"}
             ])
         );
         assert_eq!(
-            review["input"][offset + 1],
+            review["input"][1],
             json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Review this action"}]})
         );
         assert_eq!(review["reasoning"], conversation["reasoning"]);
@@ -192,7 +189,7 @@ fn anthropic_tools_and_images_become_native_codex_input() {
 fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes() {
     for model_id in ["gpt-5.5", "gpt-6.1-sol"] {
         let request = Anthropic.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Earlier context about Rust"},{"role":"assistant","content":"Which release?"},{"role":"user","content":"Find its latest release"}]})).unwrap();
-        assert!(llm_proxy::adapters::outbound::codex::search::query(&request).is_none());
+        assert!(llm_proxy::adapters::outbound::codex::messages::search::query(&request).is_none());
         let config = Config {
             default_model: Some(model_id.into()),
             ..Default::default()
@@ -217,14 +214,14 @@ fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes()
 fn dedicated_search_marker_keeps_the_direct_search_bridge() {
     let mut request = Anthropic.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Perform a web search for the query: Rust releases"}]})).unwrap();
     assert_eq!(
-        llm_proxy::adapters::outbound::codex::search::query(&request).as_deref(),
+        llm_proxy::adapters::outbound::codex::messages::search::query(&request).as_deref(),
         Some("Rust releases")
     );
     request.messages.push(llm_proxy::domain::Message {
         role: llm_proxy::domain::Role::User,
         content: vec![Content::Text("Follow up using earlier context".into())],
     });
-    assert!(llm_proxy::adapters::outbound::codex::search::query(&request).is_none());
+    assert!(llm_proxy::adapters::outbound::codex::messages::search::query(&request).is_none());
 }
 
 #[test]
@@ -233,7 +230,7 @@ fn direct_search_checks_query_and_structured_results_before_copying() {
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"search"}]}))
         .unwrap();
     assert!(
-        llm_proxy::adapters::outbound::codex::search::events(
+        llm_proxy::adapters::outbound::codex::messages::search::events(
             json!({"output":"answer"}),
             &request,
             &"x".repeat(16 * 1024 * 1024 + 1),
@@ -243,7 +240,8 @@ fn direct_search_checks_query_and_structured_results_before_copying() {
     );
     let response = json!({"output":"answer","results":[{"url":"https://example.com","title":"x".repeat(16 * 1024 * 1024 + 1)}]});
     assert!(
-        llm_proxy::adapters::outbound::codex::search::events(response, &request, "q", 1).is_err()
+        llm_proxy::adapters::outbound::codex::messages::search::events(response, &request, "q", 1)
+            .is_err()
     );
 }
 
@@ -252,7 +250,7 @@ fn direct_search_preserves_normal_hosted_results_and_text() {
     let request = Anthropic
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"search"}]}))
         .unwrap();
-    let events = llm_proxy::adapters::outbound::codex::search::events(json!({"output":"answer [source](https://example.com)","results":[{"url":"https://example.com","title":"Source"}]}), &request, "q", 1).unwrap();
+    let events = llm_proxy::adapters::outbound::codex::messages::search::events(json!({"output":"answer [source](https://example.com)","results":[{"url":"https://example.com","title":"Source"}]}), &request, "q", 1).unwrap();
     let mut accumulator = llm_proxy::domain::accumulator::Accumulator::default();
     for event in events {
         accumulator.accept(event).unwrap();
@@ -293,7 +291,7 @@ fn reasoning_replays_only_for_same_account_generation_and_model() {
     );
 }
 #[test]
-fn lite_lane_moves_tools_and_instructions_without_parallel_calls() {
+fn messages_use_full_responses_even_on_gpt6() {
     let request = Anthropic.decode(json!({"model":"sonnet","system":"instructions","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]})).unwrap();
     let config = Config {
         default_model: Some("gpt-6.1-sol".into()),
@@ -308,14 +306,16 @@ fn lite_lane_moves_tools_and_instructions_without_parallel_calls() {
         None,
     )
     .unwrap();
-    assert_eq!(value["parallel_tool_calls"], false);
-    assert_eq!(value["input"][0]["type"], "additional_tools");
-    assert_eq!(value["input"][1]["role"], "developer");
+    assert_eq!(value["parallel_tool_calls"], true);
+    assert_eq!(value["tools"][0]["name"], "Bash");
+    assert_eq!(value["instructions"], "instructions");
+    assert_eq!(value["input"][0]["role"], "user");
+    assert!(value.get("client_metadata").is_none());
 }
 
 #[test]
 fn claude_code_system_messages_keep_their_position_as_codex_developer_instructions() {
-    for (model_id, lite) in [("gpt-5.5", false), ("gpt-6.1-sol", true)] {
+    for model_id in ["gpt-5.5", "gpt-6.1-sol"] {
         let request = Anthropic.decode(json!({
             "model": "claude-sonnet-5-5", "system": "global instructions",
             "messages": [
@@ -339,9 +339,9 @@ fn claude_code_system_messages_keep_their_position_as_codex_developer_instructio
             None,
         )
         .unwrap();
-        let offset = usize::from(lite);
+        assert_eq!(value["instructions"], "global instructions");
         let input = value["input"].as_array().unwrap();
-        let roles: Vec<_> = input[offset..]
+        let roles: Vec<_> = input
             .iter()
             .map(|item| item["role"].as_str().unwrap())
             .collect();
@@ -350,10 +350,10 @@ fn claude_code_system_messages_keep_their_position_as_codex_developer_instructio
             ["user", "developer", "assistant", "developer", "user"]
         );
         assert_eq!(
-            input[offset + 1]["content"][0],
+            input[1]["content"][0],
             json!({"type":"input_text","text":"in-turn instruction"})
         );
-        assert_eq!(input[offset + 3]["content"][0]["text"], "later instruction");
+        assert_eq!(input[3]["content"][0]["text"], "later instruction");
     }
 }
 
@@ -476,5 +476,52 @@ fn effort_omission_is_distinct_from_medium_and_primary_field_has_precedence() {
                 "invalid_reasoning_effort"
             );
         }
+    }
+}
+
+#[test]
+fn claude_tool_search_references_preserve_names_only_in_tool_results() {
+    let mut body = json!({
+        "model": "sonnet",
+        "messages": [
+            {"role":"assistant", "content":[
+                {"type":"tool_use", "id":"t1", "name":"ToolSearch", "input":{}}
+            ]},
+            {"role":"user", "content":[
+                {"type":"tool_result", "tool_use_id":"t1", "content":[
+                    {"type":"text", "text":"Found"},
+                    {"type":"tool_reference", "tool_name":"mcp__fixture__echo", "extra":"private"},
+                    {"type":"tool_reference", "tool_name":"Read"}
+                ]}
+            ]}
+        ]
+    });
+    let request = Anthropic.decode(body.clone()).unwrap();
+    let route = Config::default().resolve_route("gpt-5.5", None).unwrap();
+    let value = translate(
+        &request,
+        &route,
+        "a",
+        "generation",
+        &ReasoningSigner::new([1; 32]),
+        None,
+    )
+    .unwrap();
+    let result = &value["input"][1];
+    assert_eq!(result["type"], "function_call_output");
+    assert_eq!(result["call_id"], "t1");
+    let mut lines = result["output"].as_str().unwrap().lines();
+    assert_eq!(lines.next(), Some("Found"));
+    for name in ["mcp__fixture__echo", "Read"] {
+        let reference: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            reference,
+            json!({"type":"tool_reference", "tool_name":name})
+        );
+    }
+    assert!(lines.next().is_none());
+    for invalid in [json!(null), json!(""), json!("\n"), json!("x".repeat(257))] {
+        body["messages"][1]["content"][0]["content"][1]["tool_name"] = invalid;
+        assert!(Anthropic.decode(body.clone()).is_err());
     }
 }

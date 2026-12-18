@@ -2,19 +2,18 @@
 name = "llm-proxy"
 version = "0.2.0"
 edition = "2024"
-default-run = "llm-proxy"
 rust-version = "1.100"
 description = "Local Anthropic Messages and Responses proxy with Codex account routing"
-license = "MIT AND Apache-2.0"
+license = "MIT"
 publish = false
 
 [dependencies]
 anyhow = "1"
 async-stream = "0.3"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 hmac = "0.13"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "stream", "rustls", "http2"] }
@@ -24,10 +23,12 @@ sha2 = "0.11"
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "fs", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 tracing-appender = "0.2"
+tracing-serde = "0.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 

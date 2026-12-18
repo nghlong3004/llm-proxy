@@ -1,6 +1,9 @@
 //! Inbound HTTP adapter: parsing, admission, delivery and cancellation ownership.
 pub mod anthropic;
 pub mod responses;
+mod websocket;
+
+const MAX_BODY: usize = 32 * 1024 * 1024;
 use crate::{
     application::{Application, WorkPermit},
     domain::{
@@ -30,6 +33,7 @@ pub struct AppState {
     pub protocol: Arc<dyn ProtocolAdapter>,
     responses: Option<Arc<dyn ProtocolAdapter>>,
     permits: Arc<Semaphore>,
+    sockets: Arc<Semaphore>,
 }
 impl AppState {
     pub fn new(application: Application, protocol: Arc<dyn ProtocolAdapter>) -> Self {
@@ -38,6 +42,7 @@ impl AppState {
             protocol,
             responses: None,
             permits: Arc::new(Semaphore::new(32)),
+            sockets: Arc::new(Semaphore::new(8)),
         }
     }
     pub fn with_responses(mut self, protocol: Arc<dyn ProtocolAdapter>) -> Self {
@@ -51,11 +56,14 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
-        .route("/v1/responses", post(responses_handler))
+        .route(
+            "/v1/responses",
+            post(responses_handler).get(websocket::upgrade),
+        )
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/models", get(models))
         .route("/health", get(health))
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +89,7 @@ impl Wire {
             headers
                 .get(name)
                 .and_then(|v| v.to_str().ok())
-                .filter(|id| responses::valid_identifier(id))
+                .filter(|id| valid_identifier(id))
                 .map(str::to_owned)
         })
     }
@@ -99,6 +107,38 @@ async fn responses_handler(State(state): State<AppState>, request: Request) -> R
     generation(state, request, protocol, Wire::Responses).await
 }
 
+fn request_log(id: &str, route: &'static str, headers: &axum::http::HeaderMap) -> RequestLog {
+    let mut log = RequestLog::for_route(id.to_owned(), route);
+    let product = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_ascii_whitespace().next())
+        .and_then(|v| v.split_once('/'));
+    let (name, version) = match product {
+        Some(("claude-cli" | "claude-code", version)) => ("claude_code", version),
+        Some(("codex_exec" | "codex_tui" | "codex_cli_rs" | "codex-cli" | "codex", version)) => {
+            ("codex_cli", version)
+        }
+        _ if headers.contains_key("x-claude-code-session-id") => ("claude_code", ""),
+        _ => ("unknown", ""),
+    };
+    log.client = name;
+    if version.len() <= 24
+        && version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        log.client_version = Some(version.to_owned());
+    }
+    log
+}
+
+fn log_model(config: &crate::config::Config, body: &Value) -> Option<String> {
+    let model = body.get("model")?.as_str()?;
+    config.diagnostic_model(model).map(str::to_owned)
+}
+
 async fn generation(
     state: AppState,
     request: Request,
@@ -106,7 +146,7 @@ async fn generation(
     wire: Wire,
 ) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
-    let mut log = Some(RequestLog::for_route(request_id.clone(), wire.name()));
+    let mut log = Some(request_log(&request_id, wire.name(), request.headers()));
     let response = match generate_response(
         state,
         request,
@@ -146,6 +186,7 @@ fn admit(state: &AppState) -> Result<WorkPermit, ProxyError> {
                 FailureKind::NoAccounts,
                 "Proxy concurrency limit reached; retry shortly",
             )
+            .describe("Proxy concurrency limit reached. Retry shortly")
         })
 }
 async fn read_json(state: &AppState, request: Request) -> Result<Value, ProxyError> {
@@ -180,13 +221,28 @@ async fn generate_response(
     adapter: Arc<dyn ProtocolAdapter>,
     wire: Wire,
 ) -> Result<Response, ProxyError> {
+    let trace = log
+        .as_mut()
+        .ok_or_else(|| ProxyError::protocol("Missing request trace"))?;
     let permit = admit(&state)?;
+    trace.stage = "request_body";
     let session_id = wire.session(request.headers());
     let request = if wire == Wire::Responses {
-        read_responses(request, adapter.clone(), permit.clone()).await?
+        read_responses(
+            request,
+            adapter.clone(),
+            permit.clone(),
+            state.application.config.clone(),
+            trace,
+        )
+        .await?
     } else {
-        decode_request(adapter.as_ref(), read_json(&state, request).await?)?
+        let body = read_json(&state, request).await?;
+        trace.stage = "request_translation";
+        trace.model = log_model(&state.application.config, &body);
+        decode_request(adapter.as_ref(), body)?
     };
+    trace.stage = "generation_preflight";
     let stream = request.stream;
     let mut encoder = stream.then(|| adapter.clone().stream_encoder(&request));
     let context = RequestContext {
@@ -197,6 +253,7 @@ async fn generate_response(
         .application
         .generate(request, context, permit.clone())
         .await?;
+    trace.stage = "inference";
     let response = if let Some(mut encoder) = encoder.take() {
         let mut initial = None;
         if wire == Wire::Responses {
@@ -331,6 +388,8 @@ async fn read_responses(
     request: Request,
     adapter: Arc<dyn ProtocolAdapter>,
     permit: WorkPermit,
+    config: Arc<crate::config::Config>,
+    log: &mut RequestLog,
 ) -> Result<GenerationRequest, ProxyError> {
     if request
         .headers()
@@ -360,7 +419,9 @@ async fn read_responses(
             415,
             FailureKind::InvalidRequest,
             "Expected application/json",
-        ));
+        )
+        .describe("Expected Content-Type application/json")
+        .at("content-type"));
     }
     let bytes = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &()))
         .await
@@ -369,14 +430,19 @@ async fn read_responses(
                 .with_code("request_body_timeout")
         })?
         .map_err(|error| body_error(error.status()))?;
-    tokio::task::spawn_blocking(move || {
+    let (model, decoded) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|_| ProxyError::invalid("Expected a valid application/json request body"))?;
-        decode_request(adapter.as_ref(), value)
+        let value = serde_json::from_slice(&bytes).map_err(|_| {
+            ProxyError::validation("Expected a valid application/json request body")
+        })?;
+        let model = log_model(&config, &value);
+        Ok::<_, ProxyError>((model, decode_request(adapter.as_ref(), value)))
     })
     .await
-    .map_err(|_| ProxyError::protocol("Request decoding task failed"))?
+    .map_err(|_| ProxyError::protocol("Request decoding task failed"))??;
+    log.model = model;
+    log.stage = "request_translation";
+    decoded
 }
 
 fn sse_frame(name: &str, value: &Value) -> Bytes {
@@ -386,18 +452,32 @@ fn sse_frame(name: &str, value: &Value) -> Bytes {
 
 async fn count_tokens(State(state): State<AppState>, request: Request) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
-    let response = match token_count(&state, request).await {
-        Ok(response) => response.into_response(),
-        Err(error) => error_response(state.protocol.as_ref(), error),
+    let mut log = request_log(&request_id, "anthropic_count_tokens", request.headers());
+    let response = match token_count(&state, request, &mut log).await {
+        Ok(count) => {
+            log.counted(count);
+            Json(json!({"input_tokens":count})).into_response()
+        }
+        Err(error) => {
+            log.fail(&error);
+            error_response(state.protocol.as_ref(), error)
+        }
     };
     tag_response(response, &request_id)
 }
-async fn token_count(state: &AppState, request: Request) -> Result<Json<Value>, ProxyError> {
+async fn token_count(
+    state: &AppState,
+    request: Request,
+    log: &mut RequestLog,
+) -> Result<u64, ProxyError> {
     let permit = admit(state)?;
+    log.stage = "request_body";
     let value = read_json(state, request).await?;
+    log.stage = "request_translation";
+    log.model = log_model(&state.application.config, &value);
     let request = decode_request(state.protocol.as_ref(), value)?;
-    let count = state.application.count_tokens(request, permit).await?;
-    Ok(Json(json!({"input_tokens":count})))
+    log.stage = "token_count";
+    state.application.count_tokens(request, permit).await
 }
 
 fn decode_request(
@@ -435,8 +515,13 @@ fn body_error(status: StatusCode) -> ProxyError {
             FailureKind::InvalidRequest,
             "Request body exceeds 32 MiB",
         )
-    } else {
+        .describe("Request body exceeds 32 MiB")
+    } else if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
         ProxyError::invalid("Expected a valid application/json request body")
+            .describe("Expected Content-Type application/json")
+            .at("content-type")
+    } else {
+        ProxyError::validation("Expected a valid application/json request body")
     }
 }
 fn error_response(protocol: &dyn ProtocolAdapter, error: ProxyError) -> Response {
@@ -449,4 +534,11 @@ fn error_response(protocol: &dyn ProtocolAdapter, error: ProxyError) -> Response
         response.headers_mut().insert("retry-after", value);
     }
     response
+}
+
+fn valid_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }

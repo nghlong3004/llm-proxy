@@ -115,10 +115,10 @@ struct Seen {
     purpose: RequestPurpose,
     tool_result: Option<String>,
 }
-struct FakeProvider(Arc<Mutex<Vec<Seen>>>, &'static str);
+struct FakeProvider(Arc<Mutex<Vec<Seen>>>);
 impl Provider for FakeProvider {
     fn name(&self) -> &'static str {
-        self.1
+        "fake"
     }
     fn generate(
         &self,
@@ -127,8 +127,8 @@ impl Provider for FakeProvider {
         account: AccountIdentity,
         context: RequestContext,
     ) -> BoxFuture<'static, Result<EventStream, ProxyError>> {
-        assert_eq!(account.provider, self.1);
-        assert_eq!(route.provider, self.1);
+        assert_eq!(account.provider, self.name());
+        assert_eq!(route.provider, self.name());
         self.0.lock().unwrap().push(Seen {
             model: route.model.clone(),
             session: context.session_id,
@@ -187,28 +187,20 @@ impl TokenEstimator for ResultLengthEstimator {
 }
 
 #[tokio::test]
-async fn compaction_shares_prepared_tool_result_between_inference_and_counting() {
+async fn inference_and_token_counting_keep_the_full_tool_result() {
     let raw = format!(
         "running 16 tests\n{}\ntest result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
         (0..16)
             .map(|i| format!("test suite::check_{i} ... ok\n"))
             .collect::<String>(),
     );
-    for (enabled, purpose) in [
-        (true, RequestPurpose::Conversation),
-        (false, RequestPurpose::Conversation),
-        (true, RequestPurpose::ActionReview),
-    ] {
+    for purpose in [RequestPurpose::Conversation, RequestPurpose::ActionReview] {
         let seen = Arc::new(Mutex::new(vec![]));
         let mut providers = ProviderRegistry::default();
-        providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
+        providers.register(Arc::new(FakeProvider(seen.clone())));
         let config = Config {
             default_provider: "fake".into(),
             default_model: Some("main-model".into()),
-            tool_result_compaction: llm_proxy::config::ToolResultCompactionConfig {
-                enabled,
-                previews: false,
-            },
             ..Default::default()
         };
         let app = Application::new(
@@ -236,7 +228,6 @@ async fn compaction_shares_prepared_tool_result_between_inference_and_counting()
                 }],
             },
         ];
-        let unprepared = request.clone();
         let permits = Arc::new(Semaphore::new(1));
         let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let count = app.count_tokens(request.clone(), permit).await.unwrap();
@@ -250,22 +241,7 @@ async fn compaction_shares_prepared_tool_result_between_inference_and_counting()
         let records = seen.lock().unwrap();
         let effective = records[0].tool_result.as_deref().unwrap();
         assert_eq!(count, effective.len() as u64);
-        if enabled && purpose == RequestPurpose::Conversation {
-            assert!(effective.len() < raw.len());
-            assert!(effective.contains("16 passed"));
-            let mut prepared = unprepared.clone();
-            let Content::ToolResult { content, .. } = &mut prepared.messages[1].content[0] else {
-                panic!("missing fixture tool result");
-            };
-            content[0] = Content::Text(effective.into());
-            let estimator = llm_proxy::adapters::outbound::codex::CodexTokenEstimator;
-            let before = estimator.estimate(&unprepared);
-            let after = estimator.estimate(&prepared);
-            assert!(after < before);
-            eprintln!("synthetic Cargo fixture: {before} -> {after} estimated input tokens");
-        } else {
-            assert_eq!(effective, raw);
-        }
+        assert_eq!(effective, raw);
     }
 }
 
@@ -279,10 +255,6 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
 
     let config = Config {
         default_model: Some("main-model".into()),
-        tool_result_compaction: llm_proxy::config::ToolResultCompactionConfig {
-            enabled: true,
-            previews: false,
-        },
         ..Default::default()
     };
     let app = Application::new(
@@ -298,12 +270,9 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
             .map(|i| format!("test item_{i} ... ok\n"))
             .collect::<String>(),
     );
-    for (system, review) in [
-        ("Ordinary conversation", false),
-        (
-            "You are a security monitor for autonomous AI coding agents.",
-            true,
-        ),
+    for system in [
+        "Ordinary conversation",
+        "You are a security monitor for autonomous AI coding agents.",
     ] {
         let payload = json!({
             "model": "sonnet",
@@ -322,11 +291,7 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let decoded: Value = serde_json::from_slice(&bytes).unwrap();
         let input = decoded["input_tokens"].as_u64().unwrap();
-        if review {
-            assert_eq!(input, raw.len() as u64);
-        } else {
-            assert!(input < raw.len() as u64);
-        }
+        assert_eq!(input, raw.len() as u64);
     }
 }
 
@@ -335,10 +300,11 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
     let store = MemoryAccounts::new(None);
     let seen = Arc::new(Mutex::new(vec![]));
     let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
+    providers.register(Arc::new(FakeProvider(seen.clone())));
     let config = Config {
         default_provider: "fake".into(),
-        default_model: Some("main-model".into()),
+        default_model: Some("fallback-model".into()),
+        aliases: BTreeMap::from([("sonnet".into(), "main-model".into())]),
         auto_review: AutoReviewConfig {
             provider: None,
             model: Some("review-model".into()),
@@ -360,12 +326,11 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
             request_id: "synthetic".into(),
             session_id: Some("session".into()),
         };
-        let mut events = app
-            .generate(request(purpose), context, permit)
-            .await
-            .unwrap();
+        let mut input = request(purpose);
+        input.model = "claude-sonnet-4-6[1m]".into();
+        let mut events = app.generate(input, context, permit).await.unwrap();
         assert!(
-            matches!(events.next().await, Some(Ok(GenerationEvent::Start { model, .. })) if model == "sonnet")
+            matches!(events.next().await, Some(Ok(GenerationEvent::Start { model, .. })) if model == "claude-sonnet-4-6[1m]")
         );
         assert!(matches!(
             events.next().await,
@@ -422,7 +387,7 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     });
     let seen = Arc::new(Mutex::new(vec![]));
     let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
+    providers.register(Arc::new(FakeProvider(seen.clone())));
     let app = Application::new(
         MemoryAccounts::new(Some(gate)),
         Config {
@@ -464,70 +429,6 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     assert!(matches!(aborted, Err(error) if error.is_cancelled()));
     assert_eq!(retained, 0);
     assert!(seen.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn live_switch_keeps_a_resolved_route_and_scopes_new_account_selection() {
-    let seen = Arc::new(Mutex::new(vec![]));
-    let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(FakeProvider(seen.clone(), "fake")));
-    providers.register(Arc::new(FakeProvider(seen.clone(), "agy")));
-    let config = Config {
-        default_provider: "fake".into(),
-        default_model: Some("initial-model".into()),
-        model_mappings: BTreeMap::from([(
-            "claude_code".into(),
-            BTreeMap::from([(
-                "sonnet".into(),
-                BTreeMap::from([("agy".into(), "claude-sonnet-5-5".into())]),
-            )]),
-        )]),
-        ..Config::default()
-    };
-    let app = Application::new(
-        MemoryAccounts::new(None),
-        config,
-        providers,
-        Arc::new(FixedEstimator(Arc::new(AtomicUsize::new(0)))),
-    );
-    let permits = Arc::new(Semaphore::new(2));
-    let context = RequestContext {
-        request_id: "synthetic".into(),
-        session_id: None,
-    };
-    let mut original = app
-        .generate(
-            request(RequestPurpose::Conversation),
-            context.clone(),
-            Arc::new(permits.clone().acquire_owned().await.unwrap()),
-        )
-        .await
-        .unwrap();
-    app.select_provider("agy").unwrap();
-    let new = app
-        .generate(
-            request(RequestPurpose::Conversation),
-            context,
-            Arc::new(permits.acquire_owned().await.unwrap()),
-        )
-        .await;
-    assert!(matches!(new, Err(error) if error.kind == FailureKind::NoAccounts));
-    assert!(matches!(
-        original.next().await,
-        Some(Ok(GenerationEvent::Start { .. }))
-    ));
-    assert!(matches!(
-        original.next().await,
-        Some(Ok(GenerationEvent::Finish { .. }))
-    ));
-    assert_eq!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .map(|record| record.model.as_str())
-            .collect::<Vec<_>>(),
-        ["initial-model"]
-    );
 }
 
 #[tokio::test]

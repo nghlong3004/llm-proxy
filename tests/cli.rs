@@ -14,7 +14,6 @@ fn cli(args: &[&str]) -> std::process::Output {
 fn resource_commands_and_flags_match_documented_convention() {
     for (args, expected) in [
         (vec!["--help"], vec!["accounts", "serve", "--state-dir"]),
-        (vec!["use", "--help"], vec!["<PROVIDER>", "codex"]),
         (
             vec!["accounts", "--help"],
             vec!["add", "status", "reset-quota", "remove", "rename", "use"],
@@ -53,10 +52,49 @@ fn resource_commands_and_flags_match_documented_convention() {
     }
 }
 
+#[test]
+fn removed_routing_command_and_legacy_mappings_fail_before_serving() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_str().unwrap();
+    let removed = cli(&["--state-dir", root, "use", "codex"]);
+    assert_eq!(removed.status.code(), Some(2));
+    for group in ["claude_code", "codex"] {
+        let config = format!(
+            "default_model = 'gpt-5.5'\n[model_mappings.{group}]\nsonnet = {{ codex = 'gpt-5.5' }}"
+        );
+        std::fs::write(state.path().join("config.toml"), config).unwrap();
+        let output = cli(&["--state-dir", root, "serve", "--listen-port", "0"]);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("model_mappings") && message.contains("[aliases]"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn removed_compaction_table_has_actionable_startup_error() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_str().unwrap();
+    std::fs::write(
+        state.path().join("config.toml"),
+        "default_model = 'gpt-5.5'\n[tool_result_compaction]\nenabled = true",
+    )
+    .unwrap();
+    let output = cli(&["--state-dir", root, "serve", "--listen-port", "0"]);
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("remove [tool_result_compaction]"),
+        "{message}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires synthetic loopback sockets"]
-async fn use_accepts_codex_only_without_rewriting_config() {
+async fn serve_loads_aliases_and_locks_state_without_a_control_socket() {
     use std::{
         os::unix::fs::PermissionsExt,
         process::{Child, Stdio},
@@ -73,20 +111,9 @@ async fn use_accepts_codex_only_without_rewriting_config() {
 
     let state = tempfile::tempdir().unwrap();
     let root = state.path().to_str().unwrap();
-    let missing = state.path().join("typo");
-    assert!(
-        !cli(&["--state-dir", missing.to_str().unwrap(), "use", "codex"])
-            .status
-            .success()
-    );
-    assert!(!missing.exists());
     let config = EXAMPLE_CONFIG;
     let config_path = state.path().join("config.toml");
     std::fs::write(&config_path, config).unwrap();
-    let offline = cli(&["--state-dir", root, "use", "codex"]);
-    assert!(!offline.status.success());
-    assert!(String::from_utf8_lossy(&offline.stderr).contains("running proxy"));
-
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
@@ -120,23 +147,17 @@ async fn use_accepts_codex_only_without_rewriting_config() {
     .await
     .unwrap();
 
-    let control = state.path().join("proxy.sock");
+    assert!(!state.path().join("proxy.sock").exists());
+    let lock = state.path().join("proxy.lock");
     assert_eq!(
-        std::fs::metadata(&control).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    for provider in ["agy", "claude-web"] {
-        let output = cli(&["--state-dir", root, "use", provider]);
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("possible values: codex"), "{error}");
-    }
-    let output = cli(&["--state-dir", root, "use", "codex"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let file = std::fs::File::open(lock).unwrap();
+    assert!(matches!(
+        file.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     let status: serde_json::Value = client
         .get(&health)
         .send()
@@ -185,7 +206,7 @@ async fn use_accepts_codex_only_without_rewriting_config() {
     })
     .await
     .unwrap();
-    assert!(!control.exists());
+    file.try_lock().unwrap();
 }
 
 #[test]

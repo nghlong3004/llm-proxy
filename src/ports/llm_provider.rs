@@ -88,6 +88,10 @@ pub(crate) fn recovery_deadline_error() -> ProxyError {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Return a provider instance scoped to one client socket, if supported.
+    fn websocket_session(&self) -> Option<Arc<dyn Provider>> {
+        None
+    }
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -130,6 +134,15 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     pub fn register(&mut self, provider: Arc<dyn Provider>) {
         self.providers.insert(provider.name().into(), provider);
+    }
+    pub(crate) fn websocket_session(&self) -> Self {
+        let mut registry = Self::default();
+        for provider in self.providers.values() {
+            if let Some(session) = provider.websocket_session() {
+                registry.register(session);
+            }
+        }
+        registry
     }
     pub async fn shutdown(&self) {
         futures_util::future::join_all(self.providers.values().map(|provider| provider.shutdown()))

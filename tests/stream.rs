@@ -1,5 +1,5 @@
 use llm_proxy::{
-    adapters::outbound::codex::{reasoning::ReasoningSigner, stream::Translator},
+    adapters::outbound::codex::{messages::stream::Translator, reasoning::ReasoningSigner},
     domain::accumulator::Accumulator,
     domain::{Content, GenerationEvent, StopReason},
 };

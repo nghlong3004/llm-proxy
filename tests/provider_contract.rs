@@ -2,7 +2,9 @@
 use llm_proxy::{
     accounts::Credential,
     adapters::inbound::http::anthropic::Anthropic,
-    adapters::outbound::codex::{client::headers, reasoning::ReasoningSigner, request::translate},
+    adapters::outbound::codex::{
+        client::headers, messages::request::translate, reasoning::ReasoningSigner,
+    },
     config::Config,
     domain::RequestContext,
     ports::protocol_adapter::ProtocolAdapter,
@@ -34,32 +36,16 @@ fn compare_case(case: &Value) {
     );
 }
 #[test]
-fn lite_payload_matches_raine_translator_for_medium_and_high_effort() {
-    for case in fixtures().iter().filter(|case| {
-        case["lite"] == true && case["name"].as_str().unwrap().ends_with("tool-schema")
-    }) {
-        compare_case(case);
+fn translated_messages_use_full_contract_for_both_model_families() {
+    for case in fixtures().into_iter().filter(|case| case["lite"] == false) {
+        compare_case(&case);
+        let mut gpt6 = case;
+        gpt6["model"] = json!("gpt-6.1-sol");
+        gpt6["expected"]["model"] = gpt6["model"].clone();
+        compare_case(&gpt6);
     }
 }
-#[test]
-fn full_payload_matches_raine_translator_for_medium_and_high_effort() {
-    for case in fixtures().iter().filter(|case| {
-        case["lite"] == false && case["name"].as_str().unwrap().ends_with("tool-schema")
-    }) {
-        compare_case(case);
-    }
-}
-#[test]
-fn structured_output_matches_raine_schema_normalization_in_both_lanes() {
-    for case in fixtures().iter().filter(|case| {
-        case["name"]
-            .as_str()
-            .unwrap()
-            .ends_with("structured-output")
-    }) {
-        compare_case(case);
-    }
-}
+
 #[test]
 fn codex_protocol_headers_match_raine_with_local_full_lane_branding() {
     let credential = Credential {

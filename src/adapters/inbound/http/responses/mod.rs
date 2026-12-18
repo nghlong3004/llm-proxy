@@ -50,10 +50,3 @@ fn error_details(error: &ProxyError) -> Value {
     };
     json!({"type":kind,"code":error.code,"message":error.message,"param":null})
 }
-
-pub(super) fn valid_identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-}

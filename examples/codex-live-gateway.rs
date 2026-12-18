@@ -1,6 +1,6 @@
 //! Explicitly authorized live smoke host, not an alternative server command.
 //! Uses the normal account store without printing credentials or payloads, a
-//! random loopback port, no control socket, and no persisted config changes.
+//! random loopback port and no persisted config changes.
 use anyhow::{Context, Result, bail};
 use llm_proxy::{
     accounts::Store, adapters::outbound::codex::client::Codex, config::Config,
@@ -12,15 +12,10 @@ use std::{path::PathBuf, sync::Arc};
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--allow-live") {
-        bail!("Requires --allow-live STATE_DIR MODEL [full|lite] [CLIENT_MODEL]");
+        bail!("Requires --allow-live STATE_DIR MODEL [CLIENT_MODEL]");
     }
     let root = PathBuf::from(args.next().context("Missing state directory")?);
     let model = args.next().context("Missing model")?;
-    let lite = match args.next().as_deref() {
-        None | Some("full") => false,
-        Some("lite") => true,
-        _ => bail!("Expected full or lite"),
-    };
     let client_model = args.next();
     if args.next().is_some() {
         bail!("Unexpected argument");
@@ -30,16 +25,12 @@ async fn main() -> Result<()> {
         Ok::<_, anyhow::Error>((Store::open(&root)?, config))
     })
     .await??;
-    // Test-only overrides: explicit user-selected model, consent to test search.
-    // The serving service and its saved policies are never changed.
+    // Use the requested test model without changing any saved config.
     config.aliases.clear();
     if let Some(client_model) = client_model {
         config.aliases.insert(client_model, model.clone());
     }
-    config.default_model = Some(model.clone());
-    let policy = config.models.entry(model).or_default();
-    policy.responses_lite = Some(lite);
-    policy.native_web_search = true;
+    config.default_model = Some(model);
     config.validate()?;
     let provider_store = store.clone();
     let provider_config = Arc::new(config.clone());

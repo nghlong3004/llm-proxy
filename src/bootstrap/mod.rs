@@ -171,17 +171,6 @@ pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> 
     AppState::new(application, Arc::new(Anthropic)).with_responses(Arc::new(Responses))
 }
 
-pub async fn use_provider(directory: &std::path::Path, provider: &str) -> Result<()> {
-    #[cfg(unix)]
-    return crate::adapters::inbound::control::select_provider(directory, provider).await;
-
-    #[cfg(not(unix))]
-    {
-        let _ = (directory, provider);
-        anyhow::bail!("Live provider switching requires a Unix platform");
-    }
-}
-
 pub async fn serve(
     store: Store,
     default_model: Option<String>,
@@ -189,8 +178,19 @@ pub async fn serve(
     listen_port: Option<u16>,
 ) -> Result<()> {
     let config_store = store.clone();
-    let mut config =
-        tokio::task::spawn_blocking(move || Config::load(config_store.root())).await??;
+    let (mut config, _server_lock) = tokio::task::spawn_blocking(move || {
+        let root = config_store.root();
+        let lock = crate::private_state::private_open(&root.join("proxy.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("Another proxy serves this state directory")
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        Ok((Config::load(root)?, lock))
+    })
+    .await??;
     if let Some(model) = default_model {
         config.default_model = Some(model);
     }
@@ -222,17 +222,12 @@ pub async fn serve(
         providers.get(provider)?;
     }
     let address = SocketAddr::new(config.listen_address, config.listen_port);
-    #[cfg(unix)]
-    let control_dir = store.root().to_owned();
     let state = http_state(store, config, providers);
     let shutdown = state.clone();
     let application = state.application.clone();
-    let providers = state.application.providers.clone();
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("Cannot listen on {address}"))?;
-    #[cfg(unix)]
-    let control = crate::adapters::inbound::control::Control::bind(control_dir).await?;
     println!("llm-proxy listening at http://{address}");
     tracing::info!(
         listen_address = %address.ip(),
@@ -246,27 +241,9 @@ pub async fn serve(
             shutdown.shutdown();
         }
     });
-    #[cfg(unix)]
-    let result = if let Some(control) = &control {
-        tokio::select! {
-            result = async { server.await } => result.context("Proxy listener failed"),
-            result = control.serve(application.clone()) => result.context("Proxy control listener failed"),
-        }
-    } else {
-        server.await.context("Proxy listener failed")
-    };
-    #[cfg(not(unix))]
     let result = server.await.context("Proxy listener failed");
     application.shutdown();
-    #[cfg(unix)]
-    let control_closed = match control {
-        Some(control) => control.close().await,
-        None => Ok(()),
-    };
-    providers.shutdown().await;
+    application.providers.shutdown().await;
     tracing::info!(event = "proxy_stopped");
-    result?;
-    #[cfg(unix)]
-    control_closed?;
-    Ok(())
+    result
 }

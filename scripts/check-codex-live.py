@@ -51,7 +51,7 @@ def run(args):
         ), "invalid_boolean_feature")
     client_model = args.client_model or args.model
     gateway = subprocess.Popen(
-        [str(args.gateway), "--allow-live", str(args.state_dir), args.model, args.lane, client_model],
+        [str(args.gateway), "--allow-live", str(args.state_dir), args.model, client_model],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     relay = None
@@ -302,7 +302,8 @@ def main():
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--model", required=True)
     parser.add_argument("--client-model", help="Optional CLI catalog ID routed to --model in the test host only")
-    parser.add_argument("--lane", choices=("full", "lite"), default="full")
+    parser.add_argument("--lane", choices=("full", "lite"), default="full",
+                        help="Select the input layout for direct JSON, SSE, namespace and reasoning probes")
     parser.add_argument("--gateway", type=Path, default=ROOT / "target/release/examples/codex-live-gateway")
     parser.add_argument("--codex", type=Path, default=shutil.which("codex"))
     parser.add_argument("--client-config", type=Path)

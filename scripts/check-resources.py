@@ -246,6 +246,10 @@ def main():
                 if time.monotonic() > deadline:
                     raise RuntimeError("Disposable proxy did not become ready")
                 time.sleep(0.1)
+            cold_idle = sample(process.pid)
+            post(port, count=True)
+            after_tokenizer = sample(process.pid)
+            print("START " + json.dumps({"idle": cold_idle, "tokenizer": after_tokenizer}), flush=True)
             # Warm up all worker shapes, tokenizer cache, connection pool and allocator.
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 def warm(_):
@@ -256,6 +260,7 @@ def main():
             quiesce()
             baseline = sample(process.pid)
             samples = [baseline]
+            load_rss = []
             counts = {"completed": 0, "cancelled": 0, "token_counts": 0}
             errors = []
             finish = time.monotonic() + args.seconds
@@ -288,16 +293,19 @@ def main():
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futures = [pool.submit(worker, i) for i in range(args.workers)]
                 while time.monotonic() < finish:
-                    time.sleep(min(10, max(0, finish - time.monotonic())))
+                    time.sleep(min(0.1, max(0, finish - time.monotonic())))
                     row = sample(process.pid)
-                    samples.append(row)
-                    print("SOAK " + json.dumps(row), flush=True)
+                    load_rss.append(row["rss_mib"])
+                    if row["time"] - samples[-1]["time"] >= 10 or row["time"] >= finish:
+                        samples.append(row)
+                        print("SOAK " + json.dumps(row), flush=True)
                 for future in futures:
                     future.result()
             assert not errors, errors
             quiesce()
             loaded = sample(process.pid)
             saturation(port)
+            after_saturation = sample(process.pid)
             # A single near-input-limit request, not 32 concurrent huge bodies.
             post(port, stream=True, content="synthetic-near-limit:" + "synthetic " * (31 * 1024 * 1024 // 10))
             quiesce()
@@ -311,6 +319,10 @@ def main():
             elapsed = loaded["time"] - baseline["time"]
             summary = {
                 "duration_seconds": args.seconds, "workers": args.workers, "requests": counts,
+                "cold_idle": cold_idle, "after_tokenizer": after_tokenizer,
+                "load_rss_mib": {"min": min(load_rss), "median": statistics.median(load_rss),
+                                 "max": max(load_rss), "samples": len(load_rss)},
+                "after_saturation": after_saturation,
                 "baseline": baseline, "after_soak": loaded, "after_near_limit_input": after_large,
                 "after_30s_idle": idle, "rss_steady_growth_mib": round(growth, 2),
                 "rss_growth_warning": growth > 32,

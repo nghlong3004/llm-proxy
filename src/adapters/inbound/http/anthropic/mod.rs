@@ -37,43 +37,57 @@ impl ProtocolAdapter for Anthropic {
     fn decode(&self, value: Value) -> Result<GenerationRequest, ProxyError> {
         let object = value
             .as_object()
-            .ok_or_else(|| ProxyError::invalid("Request body must be a JSON object"))?;
+            .ok_or_else(|| ProxyError::validation("Request body must be a JSON object"))?;
         let model = required_str(&value, "model")?.to_owned();
         if model.len() > 256 {
-            return Err(ProxyError::invalid("Model identifier is too long"));
+            return Err(ProxyError::validation("Model identifier is too long").at("model"));
         }
         let raw_messages = object
             .get("messages")
             .and_then(Value::as_array)
-            .ok_or_else(|| ProxyError::invalid("messages must be an array"))?;
+            .ok_or_else(|| ProxyError::validation("messages must be an array").at("messages"))?;
         if raw_messages.is_empty() {
-            return Err(ProxyError::invalid("messages cannot be empty"));
+            return Err(ProxyError::validation("messages cannot be empty").at("messages"));
         }
         let mut messages = vec![];
-        for message in raw_messages {
-            let role = match required_str(message, "role")? {
-                "system" => Role::System,
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => {
-                    return Err(ProxyError::invalid(
-                        "Message role must be system, user or assistant",
-                    )
-                    .with_code("invalid_message_role"));
-                }
-            };
+        for (index, message) in raw_messages.iter().enumerate() {
+            let role =
+                match required_str(message, "role").map_err(|e| e.at_index("messages", index))? {
+                    "system" => Role::System,
+                    "user" => Role::User,
+                    "assistant" => Role::Assistant,
+                    _ => {
+                        return Err(ProxyError::validation(
+                            "Message role must be system, user or assistant",
+                        )
+                        .with_code("invalid_message_role")
+                        .at("role")
+                        .at_index("messages", index)
+                        .choices(None, &["system", "user", "assistant"]));
+                    }
+                };
             let content = parse_content(
-                message
-                    .get("content")
-                    .ok_or_else(|| ProxyError::invalid("Message content is required"))?,
-                0,
-            )?;
-            if role == Role::System && content.iter().any(|part| !matches!(part, Content::Text(_)))
+                message.get("content").ok_or_else(|| {
+                    ProxyError::validation("Message content is required")
+                        .at("content")
+                        .at_index("messages", index)
+                })?,
+                false,
+            )
+            .map_err(|e| e.at_index("messages", index))?;
+            if role == Role::System
+                && let Some(block) = content
+                    .iter()
+                    .position(|part| !matches!(part, Content::Text(_)))
             {
-                return Err(
-                    ProxyError::invalid("System message content must contain only text")
-                        .with_code("unsupported_system_content"),
-                );
+                return Err(ProxyError::validation(
+                    "System message content must contain only text",
+                )
+                .with_code("unsupported_system_content")
+                .at("type")
+                .at_index("content", block)
+                .at_index("messages", index)
+                .choices(None, &["text"]));
             }
             messages.push(Message { role, content });
         }
@@ -82,28 +96,40 @@ impl ProtocolAdapter for Anthropic {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Array(blocks)) => blocks
                 .iter()
-                .map(|block| required_str(block, "text").map(str::to_owned))
+                .enumerate()
+                .map(|(i, block)| {
+                    required_str(block, "text")
+                        .map(str::to_owned)
+                        .map_err(|e| e.at_index("system", i))
+                })
                 .collect::<Result<Vec<_>, _>>()?
                 .join("\n\n"),
             _ => {
-                return Err(ProxyError::invalid(
+                return Err(ProxyError::validation(
                     "system must be text or an array of text blocks",
-                ));
+                )
+                .at("system"));
             }
         };
         let mut tools = vec![];
         if let Some(raw_tools) = value.get("tools") {
-            for tool in raw_tools
+            for (index, tool) in raw_tools
                 .as_array()
-                .ok_or_else(|| ProxyError::invalid("tools must be an array"))?
+                .ok_or_else(|| ProxyError::validation("tools must be an array").at("tools"))?
+                .iter()
+                .enumerate()
             {
-                let name = required_str(tool, "name")?.to_owned();
+                let name = required_str(tool, "name")
+                    .map_err(|e| e.at_index("tools", index))?
+                    .to_owned();
                 let kind = tool.get("type").and_then(Value::as_str).unwrap_or("custom");
                 if kind.starts_with("web_search_") {
                     tools.push(Tool::WebSearch {
                         name,
-                        allowed_domains: strings(tool.get("allowed_domains"))?,
-                        blocked_domains: strings(tool.get("blocked_domains"))?,
+                        allowed_domains: strings(tool.get("allowed_domains"))
+                            .map_err(|e| e.at("allowed_domains").at_index("tools", index))?,
+                        blocked_domains: strings(tool.get("blocked_domains"))
+                            .map_err(|e| e.at("blocked_domains").at_index("tools", index))?,
                     });
                 } else if matches!(kind, "custom" | "function")
                     || kind.starts_with("bash_")
@@ -114,7 +140,11 @@ impl ProtocolAdapter for Anthropic {
                         .cloned()
                         .unwrap_or_else(|| json!({"type":"object","properties":{}}));
                     if !parameters.is_object() {
-                        return Err(ProxyError::invalid("Tool input_schema must be an object"));
+                        return Err(
+                            ProxyError::validation("Tool input_schema must be an object")
+                                .at("input_schema")
+                                .at_index("tools", index),
+                        );
                     }
                     tools.push(Tool::Function {
                         name,
@@ -129,7 +159,20 @@ impl ProtocolAdapter for Anthropic {
                     return Err(ProxyError::invalid(format!(
                         "Unsupported hosted tool type '{kind}'"
                     ))
-                    .with_code("unsupported_hosted_tool"));
+                    .with_code("unsupported_hosted_tool")
+                    .describe("Unsupported hosted tool type")
+                    .at("type")
+                    .at_index("tools", index)
+                    .choices(
+                        None,
+                        &[
+                            "custom",
+                            "function",
+                            "web_search_*",
+                            "bash_*",
+                            "text_editor_*",
+                        ],
+                    ));
                 }
             }
         }
@@ -142,19 +185,26 @@ impl ProtocolAdapter for Anthropic {
             "auto" => ToolChoice::Auto,
             "none" => ToolChoice::None,
             "any" => ToolChoice::Required,
-            "tool" => {
-                ToolChoice::Named(required_str(choice.unwrap_or(&Value::Null), "name")?.into())
+            "tool" => ToolChoice::Named(
+                required_str(choice.unwrap_or(&Value::Null), "name")
+                    .map_err(|e| e.at("tool_choice"))?
+                    .into(),
+            ),
+            _ => {
+                return Err(ProxyError::validation("Unsupported tool_choice")
+                    .at("tool_choice.type")
+                    .choices(None, &["auto", "none", "any", "tool"]));
             }
-            _ => return Err(ProxyError::invalid("Unsupported tool_choice")),
         };
         if let ToolChoice::Named(name) = &tool_choice
             && !tools.iter().any(|tool| match tool {
                 Tool::Function { name: n, .. } | Tool::WebSearch { name: n, .. } => n == name,
             })
         {
-            return Err(ProxyError::invalid(
-                "tool_choice names an unregistered tool",
-            ));
+            return Err(
+                ProxyError::validation("tool_choice names an unregistered tool")
+                    .at("tool_choice.name"),
+            );
         }
         let parallel_tools = !choice
             .and_then(|c| c.get("disable_parallel_tool_use"))
@@ -167,12 +217,19 @@ impl ProtocolAdapter for Anthropic {
                 effort
                     .as_str()
                     .ok_or_else(|| {
-                        ProxyError::invalid("Reasoning effort must be a string")
+                        ProxyError::validation("Reasoning effort must be a string")
                             .with_code("invalid_reasoning_effort")
                     })?
                     .parse::<ReasoningEffort>()
             })
-            .transpose()?;
+            .transpose()
+            .map_err(|e| {
+                e.at(if value.pointer("/output_config/effort").is_some() {
+                    "output_config.effort"
+                } else {
+                    "reasoning_effort"
+                })
+            })?;
         let output_format = value
             .pointer("/output_config/format")
             .or_else(|| value.get("output_format"))
@@ -188,7 +245,7 @@ impl ProtocolAdapter for Anthropic {
         if let Some(stream) = value.get("stream")
             && !stream.is_boolean()
         {
-            return Err(ProxyError::invalid("stream must be a boolean"));
+            return Err(ProxyError::validation("stream must be a boolean").at("stream"));
         }
         let max_output_tokens = value
             .get("max_tokens")
@@ -197,7 +254,10 @@ impl ProtocolAdapter for Anthropic {
                     .as_u64()
                     .and_then(|limit| u32::try_from(limit).ok())
                     .filter(|&limit| limit > 0)
-                    .ok_or_else(|| ProxyError::invalid("max_tokens must be a positive integer"))
+                    .ok_or_else(|| {
+                        ProxyError::validation("max_tokens must be a positive integer")
+                            .at("max_tokens")
+                    })
             })
             .transpose()?;
         Ok(GenerationRequest {
@@ -342,12 +402,16 @@ pub fn content_json(content: &Content) -> Value {
         }
     }
 }
-fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProxyError> {
+fn required_str<'a>(value: &'a Value, field: &'static str) -> Result<&'a str, ProxyError> {
     value
         .get(field)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProxyError::invalid(format!("'{field}' must be a nonempty string")))
+        .ok_or_else(|| {
+            ProxyError::invalid(format!("'{field}' must be a nonempty string"))
+                .describe("Expected a nonempty string")
+                .at(field)
+        })
 }
 fn strings(value: Option<&Value>) -> Result<Vec<String>, ProxyError> {
     match value {
@@ -357,102 +421,170 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>, ProxyError> {
             .map(|v| {
                 v.as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| ProxyError::invalid("Expected an array of strings"))
+                    .ok_or_else(|| ProxyError::validation("Expected an array of strings"))
             })
             .collect(),
-        _ => Err(ProxyError::invalid("Expected an array of strings")),
+        _ => Err(ProxyError::validation("Expected an array of strings")),
     }
 }
-fn parse_content(value: &Value, depth: usize) -> Result<Vec<Content>, ProxyError> {
-    if depth > 4 {
-        return Err(ProxyError::invalid("Content nesting is too deep"));
-    }
+fn parse_content(value: &Value, in_result: bool) -> Result<Vec<Content>, ProxyError> {
     if let Some(text) = value.as_str() {
         return Ok(vec![Content::Text(text.into())]);
     }
     let array = value
         .as_array()
-        .ok_or_else(|| ProxyError::invalid("Content must be text or an array"))?;
+        .ok_or_else(|| ProxyError::validation("Content must be text or an array").at("content"))?;
     array
         .iter()
-        .map(|block| match required_str(block, "type")? {
-            "text" => Ok(Content::Text(
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ProxyError::invalid("Missing text"))?
-                    .into(),
-            )),
-            "image" => {
-                let source = block
-                    .get("source")
-                    .ok_or_else(|| ProxyError::invalid("Missing image source"))?;
-                if source.get("type").and_then(Value::as_str) != Some("base64") {
-                    return Err(ProxyError::invalid(
-                        "Only base64 image sources are supported",
-                    ));
-                }
-                let media_type = required_str(source, "media_type")?.to_owned();
-                if !["image/png", "image/jpeg", "image/webp", "image/gif"]
-                    .contains(&media_type.as_str())
-                {
-                    return Err(ProxyError::invalid("Unsupported image media_type"));
-                }
-                Ok(Content::Image {
-                    media_type,
-                    data: required_str(source, "data")?.into(),
-                })
-            }
-            "tool_use" => Ok(Content::ToolCall {
-                id: required_str(block, "id")?.into(),
-                name: required_str(block, "name")?.into(),
-                arguments: block
-                    .get("input")
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .ok_or_else(|| ProxyError::invalid("Tool input must be an object"))?,
-            }),
-            "tool_result" => Ok(Content::ToolResult {
-                id: required_str(block, "tool_use_id")?.into(),
-                content: parse_content(
-                    block
-                        .get("content")
-                        .unwrap_or(&Value::String(String::new())),
-                    depth + 1,
-                )?,
-                is_error: block
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            }),
-            "thinking" => Ok(Content::Thinking {
-                summary: block
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
-                signature: block
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            }),
-            "redacted_thinking" => Ok(Content::Thinking {
-                summary: String::new(),
-                signature: None,
-            }),
-            "server_tool_use" => Ok(Content::HostedCall {
-                id: required_str(block, "id")?.into(),
-                name: required_str(block, "name")?.into(),
-                input: block.get("input").cloned().unwrap_or(Value::Null),
-            }),
-            "web_search_tool_result" => Ok(Content::HostedResult {
-                id: required_str(block, "tool_use_id")?.into(),
-                results: block.get("content").cloned().unwrap_or(Value::Null),
-            }),
-            other => Err(
-                ProxyError::invalid(format!("Unsupported content block '{other}'"))
-                    .with_code("unsupported_content_type"),
-            ),
+        .enumerate()
+        .map(|(index, block)| {
+            parse_block(block, in_result).map_err(|e| e.at_index("content", index))
         })
         .collect()
+}
+
+const CONTENT_TYPES: &[&str] = &[
+    "text",
+    "image",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "redacted_thinking",
+    "server_tool_use",
+    "web_search_tool_result",
+];
+
+fn parse_block(block: &Value, in_result: bool) -> Result<Content, ProxyError> {
+    const RESULT_TYPES: &[&str] = &["text", "image", "tool_reference"];
+    let kind = required_str(block, "type")?;
+    let supported = if in_result {
+        RESULT_TYPES
+    } else {
+        CONTENT_TYPES
+    };
+    if !supported.contains(&kind) {
+        return Err(unsupported_block(kind, supported));
+    }
+    match kind {
+        "tool_reference" => {
+            // Claude Code supplies the actual tool declarations separately. The
+            // reference is a local search result, never a new executable tool.
+            let name = required_str(block, "tool_name")?;
+            if !super::valid_identifier(name) {
+                return Err(ProxyError::validation("Invalid tool reference name").at("tool_name"));
+            }
+            Ok(Content::Text(
+                json!({"type":"tool_reference","tool_name":name}).to_string(),
+            ))
+        }
+        "text" => Ok(Content::Text(
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ProxyError::validation("Missing text").at("text"))?
+                .into(),
+        )),
+        "image" => {
+            let source = block
+                .get("source")
+                .ok_or_else(|| ProxyError::validation("Missing image source").at("source"))?;
+            if source.get("type").and_then(Value::as_str) != Some("base64") {
+                return Err(
+                    ProxyError::validation("Only base64 image sources are supported")
+                        .at("source.type")
+                        .choices(None, &["base64"]),
+                );
+            }
+            let media_type = required_str(source, "media_type")
+                .map_err(|e| e.at("source"))?
+                .to_owned();
+            if !["image/png", "image/jpeg", "image/webp", "image/gif"]
+                .contains(&media_type.as_str())
+            {
+                return Err(
+                    ProxyError::validation("Unsupported image media_type").at("source.media_type")
+                );
+            }
+            Ok(Content::Image {
+                media_type,
+                data: required_str(source, "data")
+                    .map_err(|e| e.at("source"))?
+                    .into(),
+            })
+        }
+        "tool_use" => Ok(Content::ToolCall {
+            id: required_str(block, "id")?.into(),
+            name: required_str(block, "name")?.into(),
+            arguments: block
+                .get("input")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| {
+                    ProxyError::validation("Tool input must be an object").at("input")
+                })?,
+        }),
+        "tool_result" => Ok(Content::ToolResult {
+            id: required_str(block, "tool_use_id")?.into(),
+            content: parse_content(
+                block
+                    .get("content")
+                    .unwrap_or(&Value::String(String::new())),
+                true,
+            )?,
+            is_error: block
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "thinking" => Ok(Content::Thinking {
+            summary: block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .into(),
+            signature: block
+                .get("signature")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }),
+        "redacted_thinking" => Ok(Content::Thinking {
+            summary: String::new(),
+            signature: None,
+        }),
+        "server_tool_use" => Ok(Content::HostedCall {
+            id: required_str(block, "id")?.into(),
+            name: required_str(block, "name")?.into(),
+            input: block.get("input").cloned().unwrap_or(Value::Null),
+        }),
+        "web_search_tool_result" => Ok(Content::HostedResult {
+            id: required_str(block, "tool_use_id")?.into(),
+            results: block.get("content").cloned().unwrap_or(Value::Null),
+        }),
+        other => Err(unsupported_block(other, supported)),
+    }
+}
+
+fn unsupported_block(other: &str, supported: &'static [&'static str]) -> ProxyError {
+    // Never reflect arbitrary client strings into diagnostics.
+    let received = [
+        "tool_reference",
+        "document",
+        "search_result",
+        "container_upload",
+        "code_execution_tool_result",
+        "web_fetch_tool_result",
+        "mcp_tool_use",
+        "mcp_tool_result",
+        "tool_search_tool_result",
+        "input_text",
+        "output_text",
+    ]
+    .into_iter()
+    .find(|&label| label == other)
+    .unwrap_or("unknown");
+    ProxyError::invalid(format!("Unsupported content block '{other}'"))
+        .with_code("unsupported_content_type")
+        .describe("Unsupported Anthropic content block type")
+        .at("type")
+        .choices(Some(received), supported)
 }

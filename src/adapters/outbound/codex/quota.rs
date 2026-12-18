@@ -50,6 +50,7 @@ pub fn classify(status: u16, body: &Value, headers: &HeaderMap, now: u64) -> Opt
             retry_after: Some(reset_at.saturating_sub(now).max(1)),
             upstream_status: Some(status),
             upstream_parameter: None,
+            diagnostic: None,
         });
     }
     if event == "codex.rate_limits" {
@@ -122,6 +123,7 @@ pub fn classify(status: u16, body: &Value, headers: &HeaderMap, now: u64) -> Opt
         let (diagnostic, safe_message) = validation_diagnostic(code, detail);
         error.code = diagnostic;
         error.message = safe_message.into();
+        error = error.describe(safe_message);
     }
     Some(error)
 }

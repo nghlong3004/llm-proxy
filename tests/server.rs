@@ -741,7 +741,7 @@ async fn responses_rejects_unsupported_features_and_oversized_payloads() {
     let (_dir, app) = responses_app(vec![]);
     for (key, value) in [
         ("store", json!(true)),
-        ("temperature", json!(1)),
+        ("stream", json!(1)),
         ("previous_response_id", json!("resp_ab")),
     ] {
         let mut body = json!({"model":"gpt-5.5","input":"hello"});
@@ -749,15 +749,6 @@ async fn responses_rejects_unsupported_features_and_oversized_payloads() {
         let response = app.clone().oneshot(responses_req(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
     }
-    let custom = json!({"model":"gpt-5.5","input":[{"type":"custom_tool_call","name":"apply_patch","call_id":"call_a","input":"x".repeat(1024 * 1024 + 1)}]});
-    assert_eq!(
-        app.clone()
-            .oneshot(responses_req(custom))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
     let body = Request::post("/v1/responses")
         .header("content-type", "application/json")
         .header("content-encoding", "zstd")

@@ -254,7 +254,7 @@ fn review_config_rejects_blank_unknown_and_unregistered_models() {
         };
         assert!(invalid, "accepted {snippet}");
     }
-    let config: Config = toml::from_str("default_model = 'gpt-6.1-sol'\n[auto_review]\nmodel = 'custom-review'\n[models.custom-review]\nresponses_lite = false\n").unwrap();
+    let config: Config = toml::from_str("default_model = 'gpt-6.1-sol'\n[auto_review]\nmodel = 'custom-review'\n[models.custom-review]\n").unwrap();
     config.validate().unwrap();
 }
 struct InjectedPolicy(std::sync::atomic::AtomicUsize);

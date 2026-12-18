@@ -34,7 +34,6 @@ pub fn translate(
         .tools
         .iter()
         .any(|t| matches!(t, Tool::WebSearch { .. }));
-    let lite = model.responses_lite && !hosted_search;
     let actual_model = if hosted_search {
         model.search_model.as_str()
     } else {
@@ -139,34 +138,18 @@ pub fn translate(
     {
         choice = json!({"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]});
     }
-    let mut body = json!({"model":actual_model,"input":input,"stream":true,"store":false,"parallel_tool_calls":request.parallel_tools && !lite,"text":{"verbosity":"low"}});
+    let mut body = json!({
+        "model":actual_model, "input":input, "stream":true, "store":false,
+        "parallel_tool_calls":request.parallel_tools, "text":{"verbosity":"low"}
+    });
     if request.tool_choice != ToolChoice::Auto {
         body["tool_choice"] = choice;
     }
-    if lite {
-        let mut prefix = vec![];
-        if !tools.is_empty() {
-            prefix.push(json!({"type":"additional_tools","role":"developer","tools":tools}));
-        }
-        if !request.system.is_empty() {
-            prefix.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":request.system}]}));
-        }
-        let mut all = prefix;
-        all.append(
-            body["input"]
-                .as_array_mut()
-                .ok_or_else(|| ProxyError::protocol("Internal input encoding error"))?,
-        );
-        body["input"] = json!(all);
-        body["client_metadata"] =
-            json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
-    } else {
-        if !request.system.is_empty() {
-            body["instructions"] = json!(request.system);
-        }
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
+    if !request.system.is_empty() {
+        body["instructions"] = json!(request.system);
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
     }
     if let Some(session) = session {
         body["prompt_cache_key"] = json!(session);
@@ -187,9 +170,6 @@ pub fn translate(
         body["include"] = json!(["reasoning.encrypted_content"]);
     } else {
         body["reasoning"] = json!({"effort":"none"});
-    }
-    if lite {
-        body["reasoning"]["context"] = json!("all_turns");
     }
     if let Some(format) = &request.output_format {
         if format.get("type").and_then(Value::as_str) != Some("json_schema")

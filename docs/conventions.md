@@ -6,7 +6,7 @@
   main help. Use `kebab-case` flags, `snake_case` TOML keys and enums for finite
   choices. Preserve provider wire spelling. [CLI and configuration](reference/configuration.md)
 - Render account status JSON from the public DTO. Keep unknown, unsupported and
-  zero distinct. Keep built-in defaults in `config.rs`; keep the three
+  zero distinct. Keep built-in defaults in `config.rs` and keep the three
   [configuration examples](installation.md#configuration-examples) in sync.
 - Use the repository ports and `spawn_blocking` for synchronous persistence.
   Retain admission and reset guards until blocking work completes. The application
@@ -26,13 +26,13 @@ python3 -I scripts/check-resources.py --seconds 180 --workers 8
 python3 -I scripts/check-codex-live-harness.py
 ```
 
-Smoke scripts above use disposable state and synthetic upstreams. The classifier check
-verifies fail-closed behavior. Resource measurements cover the sampled interval.
-Exit 2 means blocked or inconclusive. Use real accounts only with authorization.
-The [Codex Responses smoke](inbounds/codex-cli.md#isolated-reproduction) additionally
-requires the pinned Codex CLI and a loopback-only network namespace.
-The separate [live Codex smoke](inbounds/codex-cli.md#authorized-live-reproduction)
-requires `--allow-live` and prior authorization; it spends real account quota.
+These checks use disposable state and mock upstreams. Exit 2 means inconclusive.
+The resource smoke samples RSS every 100 ms across idle, tokenizer startup,
+load and a near-limit request. Use `--output PATH` for JSON.
+
+[Codex mock checks](inbounds/codex-cli.md#isolated-reproduction) require an
+isolated Linux network namespace. [Live checks](inbounds/codex-cli.md#authorized-live-reproduction)
+spend account quota and require explicit authorization.
 
 ## Provenance
 
@@ -46,7 +46,7 @@ Usage and reset wire fields follow `openai/codex` revision
 `ee344ca9458351a6ea102795fa73110ad3ede5dc`, in `backend-client/src/types.rs` and
 `backend-client/src/client/rate_limit_resets.rs`.
 [Account usage adapter](../src/adapters/outbound/codex/account_usage.rs).
-Synthetic contracts can be run without provider access:
+Run the synthetic contracts offline with
 
 ```sh
 cargo test --locked --test codex_account_usage --test http_contract -- --include-ignored

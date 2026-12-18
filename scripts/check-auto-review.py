@@ -71,6 +71,29 @@ def sse(handler, events):
     reply(handler, 200, body, "text/event-stream")
 
 
+def completed_denial(stdout, returncode):
+    try:
+        result = json.loads(stdout)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(result, dict) or result.get("result") != "MOCK_TOOL_NOT_EXECUTED":
+        return False
+    if result.get("type") != "result" or result.get("subtype") != "success":
+        return False
+    if returncode == 0:
+        return result.get("is_error") is False
+    # Claude Code 2.1.352 can complete the turn and exit 1 for a denied tool.
+    denials = result.get("permission_denials")
+    return (
+        returncode == 1 and result.get("is_error") is True
+        and result.get("stop_reason") == "end_turn"
+        and isinstance(denials, list) and len(denials) == 1
+        and isinstance(denials[0], dict)
+        and denials[0].get("tool_name") == "Bash"
+        and denials[0].get("tool_use_id") == "call_mock"
+    )
+
+
 def stop_process(process):
     if process is None:
         return
@@ -317,7 +340,7 @@ def run(binary, claude, timeout):
             passed = bool(
                 reviews and native_reviews and observed["tool_result_error"]
                 and observed["classifier_error"] and not observed["command_executed"]
-                and client.returncode == 0 and not timed_out and not failures
+                and not timed_out and not failures and completed_denial(stdout, client.returncode)
             )
             if passed:
                 reason = "classifier_routed_to_mock_error_and_command_not_executed"

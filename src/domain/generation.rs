@@ -459,19 +459,15 @@ impl std::str::FromStr for ReasoningEffort {
             "high" => Ok(Self::High),
             "xhigh" => Ok(Self::Xhigh),
             "max" => Ok(Self::Max),
-            _ => Err(ProxyError::invalid("Unsupported reasoning effort")
+            _ => Err(ProxyError::validation("Unsupported reasoning effort")
                 .with_code("invalid_reasoning_effort")),
         }
     }
 }
-/// Validated native input, kept separate from normalized cross-protocol fields.
+/// Native Responses envelope, kept separate from normalized cross-protocol fields.
 #[derive(Clone, Default)]
 pub struct NativeRequest {
     pub body: Map<String, Value>,
-    pub encrypted_reasoning: bool,
-    pub uses_hosted_web_search: bool,
-    /// Validated in-band catalogs, retained in input order until route selection.
-    pub additional_tool_batches: usize,
 }
 
 impl std::fmt::Debug for NativeRequest {

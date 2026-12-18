@@ -1,7 +1,10 @@
-//! HTTP implementation of the provider Strategy; no agent-specific response encoding.
+//! Shared Codex authentication, dispatch budgets, recovery and transport.
 use super::{
-    native_request, native_stream::NativeRelay, quota, reasoning::ReasoningSigner, request, search,
-    sse::Decoder, stream::Translator,
+    messages::{request, search, stream::Translator},
+    quota,
+    reasoning::ReasoningSigner,
+    responses::{request as native_request, stream::NativeRelay, websocket},
+    sse::Decoder,
 };
 use crate::adapters::outbound::sse::Frame;
 use crate::{
@@ -23,7 +26,7 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 enum InferenceBody {
     Encoded(Bytes),
-    Legacy(Value),
+    Messages(Value),
 }
 
 #[derive(Clone)]
@@ -34,6 +37,7 @@ pub struct Codex {
     http: reqwest::Client,
     signer: ReasoningSigner,
     preparation: Arc<tokio::sync::Semaphore>,
+    socket: Option<websocket::Session>,
 }
 impl Codex {
     pub fn new(store: Store, config: Arc<Config>) -> anyhow::Result<Self> {
@@ -54,6 +58,7 @@ impl Codex {
             auth,
             http,
             signer,
+            socket: None,
             preparation: Arc::new(tokio::sync::Semaphore::new(32)),
         })
     }
@@ -63,19 +68,41 @@ impl Codex {
         body: &InferenceBody,
         headers: HeaderMap,
         budget: &DispatchBudget,
+        request_id: &str,
     ) -> Result<reqwest::Response, ProxyError> {
         let request = self.http.post(url).headers(headers);
         let request = match body {
             InferenceBody::Encoded(bytes) => request.body(bytes.clone()),
-            InferenceBody::Legacy(value) => request.json(value),
+            InferenceBody::Messages(value) => request.json(value),
         }
         .build()
         .map_err(|_| ProxyError::transport())?;
         budget.spend()?;
-        tokio::time::timeout(Duration::from_secs(300), self.http.execute(request))
+        let started = std::time::Instant::now();
+        let response = tokio::time::timeout(Duration::from_secs(300), self.http.execute(request))
             .await
-            .map_err(|_| ProxyError::transport())?
-            .map_err(|_| ProxyError::transport())
+            .map_err(|_| {
+                ProxyError::transport().describe("Timed out waiting for provider headers")
+            })?
+            .map_err(|error| {
+                let reason = if error.is_timeout() {
+                    "Provider connection timed out"
+                } else if error.is_connect() {
+                    "Could not connect to provider"
+                } else {
+                    "Failed to send request or receive provider headers"
+                };
+                ProxyError::transport().describe(reason)
+            })?;
+        tracing::info!(
+            event = "upstream_response_headers",
+            request_id,
+            provider = "codex",
+            dispatch = budget.used(),
+            upstream_status = response.status().as_u16(),
+            headers_ms = started.elapsed().as_millis() as u64,
+        );
+        Ok(response)
     }
     async fn start(
         self,
@@ -118,7 +145,7 @@ impl Codex {
             let native = count_request
                 .transcript
                 .as_ref()
-                .map(|_| {
+                .map(|native| {
                     let value = native_request::prepare(
                         &count_request,
                         &native_route,
@@ -139,7 +166,11 @@ impl Codex {
                                 "Encoded upstream request exceeds 32 MiB",
                             )
                         })?;
-                    Ok::<_, ProxyError>((Bytes::from(encoded), effort))
+                    Ok::<_, ProxyError>((
+                        Bytes::from(encoded),
+                        effort,
+                        native_request::uses_lite(native),
+                    ))
                 })
                 .transpose()?;
             Ok::<_, ProxyError>((estimated, native))
@@ -161,48 +192,52 @@ impl Codex {
         } else {
             None
         };
-        let (body, actual_model, lite, effort) = if let Some((bytes, effort)) = prepared_native {
-            (
-                InferenceBody::Encoded(bytes),
-                route.model.clone(),
-                options.responses_lite,
-                effort,
-            )
-        } else {
-            let value = if let Some(query) = &query {
-                search::request_body(
-                    &request,
-                    &options.search_model,
-                    context.session_id.as_deref(),
-                    query,
+        let (body, actual_model, lite, effort) =
+            if let Some((bytes, effort, mut lite)) = prepared_native {
+                // Incremental turns usually contain only the tool output. The
+                // upstream protocol was selected during the socket handshake.
+                if let Some(session) = &self.socket
+                    && let Some(previous) = native
+                        .and_then(|n| n.body.get("previous_response_id"))
+                        .and_then(Value::as_str)
+                {
+                    lite = session.continuation_lite(previous).await?;
+                }
+                (
+                    InferenceBody::Encoded(bytes),
+                    route.model.clone(),
+                    lite,
+                    effort,
                 )
             } else {
-                request::translate(
-                    &request,
-                    &route,
-                    &account.id,
-                    &credential.generation,
-                    &self.signer,
-                    context.session_id.as_deref(),
-                )?
+                let value = if let Some(query) = &query {
+                    search::request_body(
+                        &request,
+                        &options.search_model,
+                        context.session_id.as_deref(),
+                        query,
+                    )
+                } else {
+                    request::translate(
+                        &request,
+                        &route,
+                        &account.id,
+                        &credential.generation,
+                        &self.signer,
+                        context.session_id.as_deref(),
+                    )?
+                };
+                let model = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&route.model)
+                    .to_owned();
+                let effort = value
+                    .pointer("/reasoning/effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                (InferenceBody::Messages(value), model, false, effort)
             };
-            let lite = value
-                .pointer(
-                    "/client_metadata/ws_request_header_x_openai_internal_codex_responses_lite",
-                )
-                .and_then(Value::as_str)
-                == Some("true");
-            let model = value
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(&route.model)
-                .to_owned();
-            let effort = value
-                .pointer("/reasoning/effort")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (InferenceBody::Legacy(value), model, lite, effort)
-        };
         let url = if query.is_some() {
             format!(
                 "{}/alpha/search",
@@ -219,10 +254,13 @@ impl Codex {
             request_id = %context.request_id,
             account_id = %account.id,
             provider = "codex",
-            routed_model = %request.model,
+            routed_model = %route.model,
+            requested_model = self.config.diagnostic_model(&request.model),
+            endpoint = if query.is_some() { "search" } else { "responses" },
             request_purpose = request.purpose.as_str(),
             model = %actual_model,
-            reasoning_effort = effort.as_deref(),
+            reasoning_effort = effort.as_deref().filter(|s| s.parse::<ReasoningEffort>().is_ok()),
+            transport = if self.socket.is_some() { "websocket" } else { "http" },
             responses_lite = lite,
             event = "upstream_attempt"
         );
@@ -238,12 +276,44 @@ impl Codex {
             }
             Ok::<_, ProxyError>(headers)
         };
-        let mut response = self
-            .send(&url, &body, upstream_headers(&credential)?, &budget)
-            .await?;
-        if response.status().as_u16() == 401 {
-            // A definite authorization rejection is the only automatic same-account replay.
-            drop(response);
+        enum Upstream {
+            Http(reqwest::Response),
+            Socket(Box<websocket::Connection>),
+        }
+        let connect = async |credential: &Credential| {
+            let headers = upstream_headers(credential)?;
+            if let Some(session) = &self.socket {
+                let binding = websocket::Binding {
+                    account: account.id.clone(),
+                    generation: account.generation.clone(),
+                    model: actual_model.clone(),
+                    requested_model: request.model.clone(),
+                    lite,
+                };
+                let previous = native
+                    .and_then(|n| n.body.get("previous_response_id"))
+                    .and_then(Value::as_str);
+                let connection = session
+                    .checkout(&url, headers, binding, previous, &context.request_id)
+                    .await?;
+                return Ok(Upstream::Socket(Box::new(connection)));
+            }
+            let response = self
+                .send(&url, &body, headers, &budget, &context.request_id)
+                .await?;
+            if response.status().as_u16() == 401 {
+                return Err(
+                    quota::classify(401, &Value::Null, response.headers(), now())
+                        .unwrap_or_else(|| ProxyError::protocol("Unexpected credential rejection")),
+                );
+            }
+            Ok(Upstream::Http(response))
+        };
+        let rejected =
+            |result: &Result<Upstream, ProxyError>| result.as_ref().is_err_and(|e| e.status == 401);
+        let mut upstream = connect(&credential).await;
+        if rejected(&upstream) {
+            // Only retry definite HTTP rejection, never a submitted WebSocket frame.
             budget.check_available()?;
             tracing::debug!(request_id = %context.request_id, event = "refresh_wait_after_401");
             credential = self
@@ -259,10 +329,8 @@ impl Codex {
             if credential.generation != account.generation {
                 return Err(account_changed());
             }
-            response = self
-                .send(&url, &body, upstream_headers(&credential)?, &budget)
-                .await?;
-            if response.status().as_u16() == 401 {
+            upstream = connect(&credential).await;
+            if rejected(&upstream) {
                 let store = self.store.clone();
                 let id = account.id.clone();
                 let generation = credential.generation.clone();
@@ -272,6 +340,29 @@ impl Codex {
                     .map_err(|_| ProxyError::storage())?;
             }
         }
+        let relay = || {
+            NativeRelay::new(
+                request.model.clone(),
+                actual_model.clone(),
+                account.id.clone(),
+                account.generation.clone(),
+                self.signer.clone(),
+                estimated,
+                native.is_some_and(native_request::encrypted_reasoning),
+            )
+        };
+        let response = match upstream? {
+            Upstream::Socket(connection) => {
+                let (Some(session), InferenceBody::Encoded(bytes)) = (self.socket.clone(), body)
+                else {
+                    return Err(ProxyError::protocol("WebSocket requires native Responses"));
+                };
+                return session
+                    .submit(*connection, bytes, relay(), budget, self.preparation)
+                    .await;
+            }
+            Upstream::Http(response) => response,
+        };
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
         if status >= 400 {
@@ -291,24 +382,13 @@ impl Codex {
             return Ok(futures_util::stream::iter(events.into_iter().map(Ok)).boxed());
         }
         enum Translation {
-            Legacy(Translator),
+            Messages(Translator),
             Native(NativeRelay),
         }
-        let mut translator = if let Some(native) = native {
-            Translation::Native(
-                NativeRelay::new(
-                    request.model.clone(),
-                    actual_model,
-                    account.id,
-                    credential.generation,
-                    self.signer,
-                    estimated,
-                    native.encrypted_reasoning,
-                )
-                .with_hosted_web_search(options.native_web_search),
-            )
+        let mut translator = if native.is_some() {
+            Translation::Native(relay())
         } else {
-            Translation::Legacy(Translator::new(
+            Translation::Messages(Translator::new(
                 request.model.clone(),
                 actual_model,
                 account.id,
@@ -318,7 +398,7 @@ impl Codex {
             ))
         };
         let finished = |translator: &Translation| match translator {
-            Translation::Legacy(translator) => translator.finished(),
+            Translation::Messages(translator) => translator.finished(),
             Translation::Native(translator) => translator.finished(),
         };
         let preparation = self.preparation;
@@ -329,26 +409,30 @@ impl Codex {
         let mut stream = response.bytes_stream();
         Ok(async_stream::try_stream! {
             while let Some(chunk) = tokio::time::timeout(Duration::from_secs(300), stream.next())
-                .await.map_err(|_| ProxyError::transport())?
+                .await.map_err(|_| ProxyError::transport().describe("Provider stream idle timeout"))?
             {
-                let chunk = chunk.map_err(|_| ProxyError::transport())?;
+                let chunk = chunk.map_err(|_| ProxyError::transport().describe("Provider stream interrupted"))?;
                 if first_byte && !chunk.is_empty() {
                     first_byte = false;
-                    tracing::debug!(request_id, body_first_byte_after_headers_ms = body_wait_started.elapsed().as_millis(), event = "upstream_body_started");
+                    tracing::debug!(
+                        request_id,
+                        body_first_byte_after_headers_ms = body_wait_started.elapsed().as_millis() as u64,
+                        event = "upstream_body_started"
+                    );
                 }
                 let mut bytes = chunk.as_ref();
                 while let Some(frame) = decoder.next_frame(&mut bytes)? {
                     let Frame::Json(event) = frame else { continue };
                     let events = match translator {
-                        Translation::Legacy(ref mut legacy) => {
+                        Translation::Messages(ref mut messages) => {
                             if let Some(error) = quota::classify(status, &event, &response_headers, now()) {
                                 Err(error)?;
                             }
-                            legacy.accept(&event)?
+                            messages.accept(&event)?
                         }
                         Translation::Native(mut relay) if matches!(event["type"].as_str(),
                             Some("response.output_item.done" | "response.completed" | "response.incomplete")) => {
-                            // Signatures, tool JSON validation and terminal snapshots can be
+                            // Signatures and terminal snapshots can be
                             // multi-MiB. Keep the job bounded even if the stream is dropped.
                             let permit = preparation.clone().acquire_owned().await
                                 .map_err(|_| ProxyError::protocol("Response processing closed"))?;
@@ -381,6 +465,12 @@ impl Codex {
 impl Provider for Codex {
     fn name(&self) -> &'static str {
         "codex"
+    }
+    fn websocket_session(&self) -> Option<Arc<dyn Provider>> {
+        Some(Arc::new(Self {
+            socket: Some(websocket::Session::default()),
+            ..self.clone()
+        }))
     }
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.auth.shutdown())

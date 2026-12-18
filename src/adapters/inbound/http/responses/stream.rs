@@ -66,7 +66,7 @@ impl StreamEncoder for Encoder {
                     name.starts_with("response.")
                         && name
                             .bytes()
-                            .all(|b| b.is_ascii_lowercase() || matches!(b, b'.' | b'_'))
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
                 })
                 .ok_or_else(|| ProxyError::protocol("Invalid native event name"))?
                 .to_owned();

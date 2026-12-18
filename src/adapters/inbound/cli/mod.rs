@@ -6,7 +6,7 @@ use crate::{
     application::account_commands,
     authentication::claude_web::MAX_SESSION_BYTES,
     bootstrap,
-    config::{CLAUDE_WEB_PROVIDER, PROVIDERS},
+    config::CLAUDE_WEB_PROVIDER,
     domain::account::AccountSelector,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -40,11 +40,6 @@ enum Command {
     Accounts {
         #[command(subcommand)]
         command: AccountsCommand,
-    },
-    /// Select the inference provider for new requests on a running proxy.
-    Use {
-        #[arg(value_parser = clap::builder::PossibleValuesParser::new(PROVIDERS.iter().copied()))]
-        provider: String,
     },
     /// Serve the client API; defaults to loopback only.
     Serve {
@@ -210,7 +205,7 @@ impl From<LoginMethod> for bootstrap::LoginMethod {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let store = bootstrap::open_store(cli.state_dir.clone());
+    let store = bootstrap::open_store(cli.state_dir);
     match cli.command {
         Command::Status(StatusArgs {
             provider,
@@ -378,14 +373,6 @@ pub async fn run() -> Result<()> {
             listen_port,
         } => {
             bootstrap::serve(store.await?, default_model, listen_address, listen_port).await?;
-        }
-        Command::Use { provider } => {
-            let directory = cli
-                .state_dir
-                .map(Ok)
-                .unwrap_or_else(crate::config::state_dir)?;
-            bootstrap::use_provider(&directory, &provider).await?;
-            println!("Provider for new requests: {provider}");
         }
     }
     Ok(())

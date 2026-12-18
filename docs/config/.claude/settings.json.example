@@ -1,7 +1,10 @@
 {
   "model": "sonnet",
+  "effortLevel": "medium",
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:18765",
-    "ANTHROPIC_AUTH_TOKEN": "local"
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1"
   }
 }

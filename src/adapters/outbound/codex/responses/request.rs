@@ -1,4 +1,4 @@
-//! Prepare validated native input by rewriting only gateway-owned fields.
+//! Prepare native input by rewriting only gateway-owned fields.
 use super::reasoning::ReasoningSigner;
 use crate::{
     domain::{GenerationRequest, NativeRequest, error::ProxyError},
@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 
-pub(super) fn validate(
+pub(crate) fn validate(
     request: &GenerationRequest,
     route: &RequestRoute,
 ) -> Result<(), ProxyError> {
@@ -14,21 +14,8 @@ pub(super) fn validate(
         return Ok(());
     };
     let RouteOptions::Codex(options) = &route.options else {
-        return Err(ProxyError::invalid("Responses requires a Codex route"));
+        return Err(ProxyError::validation("Responses requires a Codex route"));
     };
-    tools_to_lift(native, options.responses_lite)?;
-    if native.uses_hosted_web_search && !options.native_web_search {
-        return Err(
-            ProxyError::invalid("Hosted web search is disabled for this model route")
-                .with_code("unsupported_model_capability"),
-        );
-    }
-    if request.max_output_tokens.is_some() {
-        return Err(
-            ProxyError::invalid("The Codex backend does not support max_output_tokens")
-                .with_code("unsupported_parameter"),
-        );
-    }
     if let Some(tier) = native
         .body
         .get("service_tier")
@@ -37,33 +24,45 @@ pub(super) fn validate(
             .service_tier
             .is_none_or(|configured| tier.as_str() != Some(configured.as_str()))
     {
-        return Err(ProxyError::invalid(
+        return Err(ProxyError::validation(
             "Requested service_tier does not match the configured model route",
         )
+        .at("service_tier")
         .with_code("service_tier_route_conflict"));
     }
     Ok(())
 }
 
-/// Only a single leading developer catalog is equivalent to full Responses tools.
-/// Moving a later batch to the front would change when its tools become available.
-fn tools_to_lift(native: &NativeRequest, lite: bool) -> Result<Option<&Value>, ProxyError> {
-    let first = native.body.get("input").and_then(|input| input.get(0));
-    match (lite, native.additional_tool_batches, first) {
-        (false, 0, _) | (true, 1.., _) => Ok(None),
-        (true, 0, _) => Err(
-            ProxyError::invalid("Responses Lite requires additional_tools input")
-                .with_code("unsupported_model_capability"),
-        ),
-        (false, 1, Some(item)) if item["type"] == "additional_tools" => Ok(Some(&item["tools"])),
-        (false, _, _) => Err(ProxyError::invalid(
-            "Full Responses requires one leading additional_tools batch",
-        )
-        .with_code("unsupported_model_capability")),
-    }
+pub(crate) fn encrypted_reasoning(native: &NativeRequest) -> bool {
+    native
+        .body
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|values| values.iter().any(|v| v == "reasoning.encrypted_content"))
 }
 
-pub(super) fn prepare(
+/// Native clients choose the layout. Keep in-band declarations exactly where
+/// they appeared, including tool catalogs that arrive partway through a turn.
+pub(crate) fn uses_lite(native: &NativeRequest) -> bool {
+    // The CLI may warm a socket before it has any input or tool declarations.
+    // Read only the protocol bit. Never forward arbitrary client metadata.
+    if native.body.get("generate").is_some_and(|v| v == false)
+        && native
+            .body
+            .get("client_metadata")
+            .and_then(|v| v.get("ws_request_header_x_openai_internal_codex_responses_lite"))
+            .is_some_and(|v| v == "true" || v == true)
+    {
+        return true;
+    }
+    native
+        .body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "additional_tools"))
+}
+
+pub(crate) fn prepare(
     request: &GenerationRequest,
     route: &RequestRoute,
     account: &str,
@@ -76,9 +75,8 @@ pub(super) fn prepare(
         .as_ref()
         .ok_or_else(|| ProxyError::protocol("Missing native request"))?;
     let RouteOptions::Codex(options) = &route.options else {
-        return Err(ProxyError::invalid("Responses requires a Codex route"));
+        return Err(ProxyError::validation("Responses requires a Codex route"));
     };
-    let lifted_tools = tools_to_lift(native, options.responses_lite)?;
     let Some(input) = native.body.get("input") else {
         return Err(ProxyError::protocol("Missing validated native input"));
     };
@@ -88,7 +86,6 @@ pub(super) fn prepare(
         })],
         Value::Array(items) => items
             .iter()
-            .skip(usize::from(lifted_tools.is_some()))
             .map(|item| prepare_item(item, account, generation, &route.model, signer))
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err(ProxyError::protocol("Invalid validated native input")),
@@ -105,7 +102,11 @@ pub(super) fn prepare(
                     | "model"
                     | "stream"
                     | "store"
-                    | "max_output_tokens"
+                    | "authorization"
+                    | "api_key"
+                    | "access_token"
+                    | "refresh_token"
+                    | "cookie"
             )
         })
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -118,12 +119,6 @@ pub(super) fn prepare(
         && let Some(session) = session
     {
         body.insert("prompt_cache_key".into(), json!(session));
-    }
-    if let Some(tools) = lifted_tools {
-        body.insert("tools".into(), tools.clone());
-    } else if options.responses_lite {
-        // Ingress accepts tools:null as absent, but Lite uses only in-band declarations.
-        body.remove("tools");
     }
     if let Some(tier) = options.service_tier {
         body.insert("service_tier".into(), json!(tier.as_str()));
@@ -142,12 +137,23 @@ fn prepare_item(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("message");
-    if kind == "reasoning"
-        && let Some(signature) = item.get("encrypted_content").and_then(Value::as_str)
-    {
-        let replay = signer.verify(signature, account, generation, model)
+    if kind == "reasoning" && item.get("content").is_some_and(|v| !v.is_null()) {
+        return Err(
+            ProxyError::validation("Private reasoning content cannot be replayed")
+                .with_code("incompatible_reasoning_state"),
+        );
+    }
+    if matches!(kind, "compaction_trigger" | "compaction") {
+        return Err(
+            ProxyError::validation("Native compaction state is not supported")
+                .with_code("unsupported_model_capability"),
+        );
+    }
+    if let Some(encrypted) = item.get("encrypted_content").filter(|v| !v.is_null()) {
+        let replay = encrypted.as_str().filter(|_| kind == "reasoning")
+            .and_then(|signature| signer.verify(signature, account, generation, model))
             .filter(|replay| Some(replay.id.as_str()) == item.get("id").and_then(Value::as_str))
-            .ok_or_else(|| ProxyError::invalid("Reasoning state does not belong to the selected model and login; resend without encrypted reasoning")
+            .ok_or_else(|| ProxyError::validation("Reasoning state does not belong to the selected model and login; resend without encrypted reasoning")
                 .with_code("incompatible_reasoning_state"))?;
         let mut wire = item
             .as_object()
@@ -163,7 +169,7 @@ fn prepare_item(
         return Ok(Value::Object(wire));
     }
     let mut wire = item.clone();
-    if kind == "message" {
+    if kind == "message" && item.get("role").is_some() {
         // The public shorthand accepts string content; the pinned backend wire uses parts.
         if let Some(text) = item.get("content").and_then(Value::as_str) {
             wire["content"] = if item["role"] == "assistant" {
@@ -223,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn normalized_tools_prefix_keeps_full_route_and_search_admission() {
+    fn leading_catalog_and_search_pass_through_on_any_model() {
         let tools = json!([
             {"type":"namespace", "name":"functions", "description":"", "tools":[
                 {"type":"custom", "name":"exec", "format":{"type":"text"}}
@@ -247,11 +253,9 @@ mod tests {
                 "ws_request_header_x_openai_internal_codex_responses_lite":"true"
             }
         }));
-        let config: Config = toml::from_str(
-            "[models.fixture-model]\nresponses_lite = false\nnative_web_search = true",
-        )
-        .unwrap();
+        let config: Config = toml::from_str("[models.fixture-model]").unwrap();
         let route = config.resolve_route("fixture-model", None).unwrap();
+        assert!(uses_lite(request.transcript.as_ref().unwrap()));
         validate(&request, &route).unwrap();
         let body = prepare(
             &request,
@@ -262,36 +266,24 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(body["tools"], tools);
+        assert!(body.get("tools").is_none());
+        assert_eq!(body["input"][0]["tools"], tools);
+        assert_eq!(body["input"][0]["id"], "at_fixture");
         assert_eq!(body["reasoning"], reasoning);
-        assert_eq!(body["input"].as_array().unwrap().len(), 1);
-        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert!(body.get("client_metadata").is_none());
-        let disabled: Config =
-            toml::from_str("[models.fixture-model]\nresponses_lite = false").unwrap();
-        let disabled = disabled.resolve_route("fixture-model", None).unwrap();
-        assert_eq!(
-            validate(&request, &disabled).unwrap_err().code,
-            "unsupported_model_capability"
-        );
     }
 
     #[test]
-    fn lite_keeps_ordered_batches_with_signed_history_and_target_search_policy() {
+    fn lite_keeps_ordered_batches_with_signed_history() {
         let config: Config = toml::from_str(
             r#"
             [aliases]
             client = "target"
-            [models.target]
-            responses_lite = true
-            native_web_search = true
-            [models.disabled]
-            responses_lite = true
             "#,
         )
         .unwrap();
         let route = config.resolve_route("client", None).unwrap();
-        let disabled = config.resolve_route("disabled", None).unwrap();
         let signer = ReasoningSigner::new([7; 32]);
         let signed = signer
             .sign("a", "g", "target", "rs_fixture", "opaque")
@@ -311,10 +303,6 @@ mod tests {
             "model":"client", "input":input, "tool_choice":"required", "tools":null,
             "reasoning":{"context":"current_turn"}, "client_metadata":{"private":"fixture"}
         }));
-        assert_eq!(
-            validate(&request, &disabled).unwrap_err().code,
-            "unsupported_model_capability"
-        );
         validate(&request, &route).unwrap();
         assert_eq!(
             prepare(&request, &route, "a", "changed", &signer, None)
@@ -327,47 +315,36 @@ mod tests {
         assert_eq!(
             body,
             json!({
-                "model":"target", "input":input, "tool_choice":"required", "store":false,
+                "model":"target", "input":input, "tools":null, "tool_choice":"required", "store":false,
                 "stream":true, "reasoning":{"context":"current_turn"}
             })
         );
     }
 
     #[test]
-    fn route_rejects_incompatible_catalog_layouts_before_dispatch() {
-        let config: Config = toml::from_str(
-            "[models.full]\nresponses_lite = false\n[models.lite]\nresponses_lite = true",
-        )
-        .unwrap();
-        let full = config.resolve_route("full", None).unwrap();
-        let lite = config.resolve_route("lite", None).unwrap();
-        let first = json!({"type":"additional_tools", "role":"developer", "tools":[
-            {"type":"function", "name":"first"}
-        ]});
-        let later = json!({"type":"additional_tools", "role":"developer", "tools":[
-            {"type":"function", "name":"later"}
-        ]});
-        let message = json!({"role":"user", "content":"hello"});
-        for input in [json!([message, later]), json!([first, message, later])] {
-            let incremental = request(json!({"model":"fixture", "input":input}));
-            validate(&incremental, &lite).unwrap();
-            assert_eq!(
-                validate(&incremental, &full).unwrap_err().code,
-                "unsupported_model_capability"
-            );
-        }
-        for classic in [
-            json!({"model":"fixture", "input":"hello", "tools":first["tools"]}),
-            json!({"model":"fixture", "input":"hello", "client_metadata":{
-                "ws_request_header_x_openai_internal_codex_responses_lite":"true"
-            }}),
-        ] {
-            let classic = request(classic);
-            validate(&classic, &full).unwrap();
-            assert_eq!(
-                validate(&classic, &lite).unwrap_err().code,
-                "unsupported_model_capability"
-            );
+    fn preserves_nonconvertible_catalogs_and_unknown_fields_for_upstream() {
+        let config: Config = toml::from_str("[models.full]\n[models.lite]").unwrap();
+        let first =
+            json!({"type":"additional_tools", "role":"developer","tools":[{"type":"future_tool"}]});
+        let message = json!({"type":"message","role":"user","content":[{"type":"future_content"}]});
+        for model in ["full", "lite"] {
+            let route = config.resolve_route(model, None).unwrap();
+            for input in [json!([message, first]), json!([first, message, first])] {
+                let value = json!({"model":model,"input":input,"stream":true,"store":false,
+                    "future_field":{"flag":true},"max_output_tokens":800});
+                let request = request(value.clone());
+                validate(&request, &route).unwrap();
+                let actual = prepare(
+                    &request,
+                    &route,
+                    "a",
+                    "g",
+                    &ReasoningSigner::new([0; 32]),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(actual, value);
+            }
         }
     }
 
@@ -398,45 +375,22 @@ mod tests {
     }
 
     #[test]
-    fn hosted_search_requires_opt_in_on_the_resolved_target() {
-        let config: Config = toml::from_str(
-            r#"
-            [aliases]
-            "gpt-5.5" = "fixture-target"
-            [model_mappings.codex_cli]
-            "gpt-5.5" = { codex = "fixture-target" }
-            [models.fixture-target]
-            responses_lite = false
-            native_web_search = true
-            "#,
-        )
-        .unwrap();
-        let startup = config.resolve_route("gpt-5.5", None).unwrap();
-        let selected = config.resolve_selected_route("gpt-5.5", "codex").unwrap();
-        let disabled = Config::default().resolve_route("gpt-5.5", None).unwrap();
+    fn hosted_search_and_history_need_no_model_policy() {
+        let config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
+        let route = config.resolve_route("client", None).unwrap();
         let signer = ReasoningSigner::new([0; 32]);
         for access in [false, true] {
             let tools = json!([{"type":"web_search", "external_web_access": access}]);
-            let request = request(json!({"model":"gpt-5.5", "input":"prompt", "tools":tools}));
-            assert_eq!(
-                validate(&request, &disabled).unwrap_err().code,
-                "unsupported_model_capability"
-            );
-            for route in [&startup, &selected] {
-                validate(&request, route).unwrap();
-                let body = prepare(&request, route, "a", "g", &signer, None).unwrap();
-                assert_eq!(body["model"], "fixture-target");
-                assert_eq!(body["tools"], tools);
-            }
+            let input = json!([{"type":"web_search_call", "id":"ws_fixture",
+                "action":{"type":"search","query":"test"}}]);
+            let request = request(json!({"model":"client", "input":input, "tools":tools}));
+            validate(&request, &route).unwrap();
+            assert!(!uses_lite(request.transcript.as_ref().unwrap()));
+            let body = prepare(&request, &route, "a", "g", &signer, None).unwrap();
+            assert_eq!(body["model"], "target");
+            assert_eq!(body["tools"], tools);
+            assert_eq!(body["input"], input);
         }
-        let history = request(json!({"model":"gpt-5.5", "input":[
-            {"type":"web_search_call", "id":"ws_fixture", "action":{"type":"search","query":"test"}}
-        ]}));
-        assert_eq!(
-            validate(&history, &disabled).unwrap_err().code,
-            "unsupported_model_capability"
-        );
-        validate(&history, &selected).unwrap();
     }
 
     #[test]

@@ -1,50 +1,29 @@
 # llm-proxy
 
-Gateway cục bộ cho phép các trợ lý lập trình dùng tài khoản thuê bao Codex qua
-Anthropic Messages hoặc OpenAI Responses. Proxy định tuyến và chuyển đổi yêu
-cầu; client thực thi công cụ và điều khiển phiên làm việc.
-
 [English](../README.md)
 
-## Giao diện client được hỗ trợ
+Dùng tài khoản Codex cho Claude Code và Codex CLI. Proxy chọn tài khoản và
+định tuyến theo model. Mỗi CLI tự chạy công cụ và gửi lại đầy đủ kết quả.
 
-| Client / giao thức | API HTTP | URL gốc cho client |
+| Client | URL gốc | Cách xử lý |
 | --- | --- | --- |
-| [Claude Code / Anthropic Messages](inbounds/claude-code.md) | `POST /v1/messages` (JSON hoặc SSE), `POST /v1/messages/count_tokens` (ước tính cục bộ) | `http://127.0.0.1:18765` |
-| [Codex CLI / OpenAI Responses](inbounds/codex-cli.md) | `POST /v1/responses` (JSON hoặc SSE, gửi lại toàn bộ hội thoại); CLI đã thử hỗ trợ công cụ hàm, công cụ tùy chỉnh nhận văn bản thô, không gian tên và tìm công cụ phía client | `http://127.0.0.1:18765/v1` |
+| [Claude Code](inbounds/claude-code.md) | `http://127.0.0.1:18765` | Dịch Messages sang Responses của Codex và dịch kết quả về Messages |
+| [Codex CLI](inbounds/codex-cli.md) | `http://127.0.0.1:18765/v1` | Chuyển tiếp Responses qua HTTP/SSE hoặc WebSocket |
 
-Hai client dùng chung `GET /health` và `GET /v1/models` (danh sách theo định dạng
-OpenAI). Proxy không hỗ trợ Chat Completions, Responses qua WebSocket, nén hội
-thoại theo giao thức Responses hay tiếp tục hội thoại đã lưu trên máy chủ.
-API loopback **không xác thực client**; không mở cổng ra mạng công cộng.
-[Codex](reference/cli.md#accounts) là dịch vụ suy luận duy nhất.
+**Chỉ mở cổng trên loopback.** Ai kết nối được tới proxy đều có thể dùng tài khoản của bạn.
 
 ## Bắt đầu
 
-1. [Cài đặt trực tiếp hoặc dùng Docker Compose](installation.md).
-2. Ghép [cấu hình mẫu của proxy](installation.md#configuration-examples) vào
-   `config.toml` trong thư mục trạng thái và chọn model mà tài khoản được phép dùng.
-   Nếu chạy trực tiếp, đăng nhập rồi khởi động proxy với cùng thư mục trạng thái:
+[Cài đặt](installation.md), ghép [cấu hình mẫu](installation.md#configuration-examples)
+vào file của proxy và CLI, rồi chọn model mà tài khoản hỗ trợ. Nếu chạy trực tiếp trên máy, dùng
 
-   ```sh
-   llm-proxy accounts add codex --name personal --login-method device-code
-   llm-proxy serve
-   ```
+```sh
+llm-proxy accounts add codex --name personal --login-method device-code
+llm-proxy serve
+```
 
-3. Kiểm tra bằng `curl --fail http://127.0.0.1:18765/health` từ terminal khác.
-   `status: "ok"` cho biết đã kết nối được với tiến trình HTTP; `ready` phản ánh
-   trạng thái tài khoản cục bộ, không xác nhận quyền dùng model trên Codex.
-4. Cấu hình [Claude Code](inbounds/claude-code.md) hoặc
-   [Codex CLI](inbounds/codex-cli.md). Nếu dùng Docker, lấy cổng của máy chủ theo
-   [hướng dẫn Compose](installation.md#docker-compose).
+Mở terminal khác và chạy `curl --fail http://127.0.0.1:18765/health`.
+`ready` cho biết có tài khoản khả dụng trên máy. Gửi thử một yêu cầu từ CLI để kiểm tra quyền dùng model.
 
-## Tài liệu
-
-| Nhu cầu | Hướng dẫn |
-| --- | --- |
-| Cài đặt, chạy, cập nhật hoặc khôi phục | [Cài đặt](installation.md) |
-| Cấu hình client | [Claude Code](inbounds/claude-code.md) · [Codex CLI](inbounds/codex-cli.md) |
-| Cấu hình model và định tuyến | [Cấu hình](reference/configuration.md) · [File mẫu](installation.md#configuration-examples) |
-| Quản lý tài khoản và hạn mức | [Lệnh CLI](reference/cli.md) |
-| Rút gọn kết quả công cụ hoặc dùng wrapper | [Tool-output compaction](reference/tool-output-compaction.md) |
-| Phát triển và kiểm tra | [Kiến trúc](architecture.md) · [Quy ước và kiểm tra](conventions.md) · [Checkpoint](implementation-progress.md) |
+[Cấu hình và log](reference/configuration.md) · [Lệnh quản lý tài khoản](reference/cli.md) ·
+[Kiến trúc](architecture.md) · [Kiểm thử](conventions.md) · [Trạng thái](implementation-progress.md)

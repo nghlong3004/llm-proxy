@@ -342,9 +342,11 @@ impl<'a> AttemptLog<'a> {
             selection = self.selection,
             attempt_dispatches = dispatches - self.dispatches_before,
             request_dispatches = dispatches,
-            elapsed_ms = self.started.elapsed().as_millis(),
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
             committed = self.committed(),
-            time_to_commit_ms = self.committed_after.map(|elapsed| elapsed.as_millis()),
+            time_to_commit_ms = self
+                .committed_after
+                .map(|elapsed| elapsed.as_millis() as u64),
             outcome,
             kind = error.map(|error| tracing::field::debug(&error.kind)),
             error_code = error.map(|error| error.code),

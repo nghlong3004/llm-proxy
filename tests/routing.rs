@@ -157,63 +157,13 @@ fn review_override_normalizes_codex_lanes_after_alias_recognition_with_native_de
         assert_eq!(route.provider, "codex");
         assert_eq!(route.model, "gpt-5.5");
         assert!(
-            matches!(route.options, RouteOptions::Codex(options) if options.service_tier == Some(tier) && !options.responses_lite && options.search_model == "gpt-5.5")
+            matches!(route.options, RouteOptions::Codex(options) if options.service_tier == Some(tier) && options.search_model == "gpt-5.5")
         );
     }
     assert_eq!(
         config.resolve_route("gpt-5.5-fast", None).unwrap().model,
         "gpt-5.5-fast"
     );
-}
-
-#[test]
-fn old_multi_provider_mappings_keep_only_codex_routes_and_catalog_entries() {
-    let config = config(
-        r#"default_model = "gpt-6.1-sol"
-        agy_endpoint = "http://unused.invalid"
-        agy_max_output_tokens = 65537
-        agy_thinking_budget = 65536
-        [models."gpt-6.2-sol"]
-        responses_lite = false
-        [model_mappings.claude_code]
-        sonnet = { codex = "gpt-6.2-sol", agy = "agy-sonnet", claude-web = "web-sonnet" }
-        "claude-sonnet-4-6" = { codex = "gpt-6-luna", agy = "agy-sonnet-old" }
-        gemini = { agy = "gemini-4-hydrogen" }
-        [model_mappings.other_harness]
-        "other:quick" = { codex = "gpt-6-luna" }
-        "web-only" = { claude-web = "web-opus" }
-        "#,
-    );
-    for (input, output) in [
-        ("sonnet", "gpt-6.2-sol"),
-        ("claude-sonnet-4-6[1m]", "gpt-6-luna"),
-        ("claude-sonnet-5-5", "gpt-6.2-sol"),
-        ("other:quick", "gpt-6-luna"),
-        ("gpt-6-luna-fast", "gpt-6-luna"),
-    ] {
-        config.recognize_model(input).unwrap();
-        let route = config.resolve_selected_route(input, "codex").unwrap();
-        assert_eq!(route.provider, "codex");
-        assert_eq!(route.model, output);
-    }
-    assert!(matches!(
-        config.resolve_selected_route("sonnet", "codex").unwrap().options,
-        llm_proxy::ports::request_routing::RouteOptions::Codex(options) if !options.responses_lite
-    ));
-    for retired in [
-        "agy-sonnet",
-        "agy-sonnet-old",
-        "gemini",
-        "gemini-4-hydrogen",
-        "web-sonnet",
-        "web-only",
-        "web-opus",
-    ] {
-        assert!(!config.catalog().contains(retired));
-        assert!(config.recognize_model(retired).is_err());
-    }
-    let serialized = toml::to_string(&config).unwrap();
-    assert!(!serialized.contains("agy_"));
 }
 
 #[test]
@@ -233,14 +183,74 @@ fn explicit_retired_inference_routes_are_rejected() {
 }
 
 #[test]
-fn empty_or_unknown_inference_provider_configuration_is_rejected() {
+fn empty_provider_and_blank_aliases_are_rejected() {
     for snippet in [
         "default_provider = ' '",
         "[models.native]\nprovider = ' '",
-        "[model_mappings.claude_code]\nsonnet = { typo = 'gpt-5.5' }",
+        "[aliases]\n' ' = 'gpt-5.5'",
+        "[aliases]\nquick = ' '",
     ] {
         let config: Config =
             toml::from_str(&format!("default_model = 'gpt-5.5'\n{snippet}")).unwrap();
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
+    let config = config(
+        r#"
+        default_model = "gpt-6.1-sol"
+        [aliases]
+        sonnet = "gpt-6.2-sol"
+        opus = "gpt-6.3-astra"
+        haiku = "gpt-6-luna"
+        "claude-sonnet-4-6" = "pinned"
+        [models."claude-sonnet-4-5"]
+        "#,
+    );
+    for (input, target) in [
+        ("sonnet", "gpt-6.2-sol"),
+        ("claude-sonnet-5-5[1m]", "gpt-6.2-sol"),
+        ("claude-sonnet-4-6[1m]", "pinned"),
+        ("claude-sonnet-4-5", "claude-sonnet-4-5"),
+        ("claude-opus-4-6", "gpt-6.3-astra"),
+        ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("claude-haiku-4-5", "gpt-6-luna"),
+        ("claude-fable-5", "gpt-6.1-sol"),
+    ] {
+        config.recognize_model(input).unwrap();
+        assert_eq!(
+            config.resolve_route(input, None).unwrap().model,
+            target,
+            "{input}"
+        );
+    }
+    assert!(config.catalog().contains("gpt-6.3-astra"));
+    assert!(config.recognize_model("claude-unknown-5").is_err());
+    assert!(matches!(
+        config.resolve_route("claude-sonnet-5-5", None).unwrap().options,
+        llm_proxy::ports::request_routing::RouteOptions::Codex(options) if options.search_model == "gpt-6.2-sol"
+    ));
+}
+
+#[test]
+fn tier_suffix_on_alias_uses_target_model_and_its_policy() {
+    let config = config(
+        "default_model = 'gpt-5.5'
+[aliases]
+quick = 'gpt-6.2-sol'
+quick-fast = 'gpt-5.5'
+[models.'gpt-6.2-sol']
+search_model = 'custom-search'
+",
+    );
+    assert_eq!(
+        config.resolve_route("quick-fast", None).unwrap().model,
+        "gpt-5.5"
+    );
+    assert_eq!(
+        config.resolve_route("quick-ultrafast[1m]", None).unwrap(),
+        config.resolve_route("gpt-6.2-sol-ultrafast", None).unwrap()
+    );
 }
