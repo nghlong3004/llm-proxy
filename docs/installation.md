@@ -18,7 +18,7 @@ Merge the examples with existing settings. Choose models your account supports.
 | [Claude Code](config/.claude/settings.json.example) | `~/.claude/settings.json` |
 
 Use the same [state directory](reference/configuration.md#state-directory) for login
-and serving. Restart after changing proxy TOML. Account changes apply immediately.
+and serving. See [editing a running proxy](#editing-a-running-proxy) for config changes.
 
 ## Native Ubuntu / WSL
 
@@ -30,6 +30,10 @@ sudo apt-get update
 sudo apt-get install -y build-essential pkg-config cmake curl ca-certificates
 cargo install --path . --locked --root "$HOME/.local" --bin llm-proxy
 export PATH="$HOME/.local/bin:$PATH"
+state_dir="${LLM_PROXY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/llm-proxy}"
+install -d -m 700 "$state_dir"
+test -e "$state_dir/config.toml" || install -m 600 \
+  docs/config/.local/state/llm-proxy/config.toml.example "$state_dir/config.toml"
 llm-proxy accounts add codex --name personal --login-method device-code
 llm-proxy serve
 ```
@@ -58,11 +62,42 @@ Its flags override TOML. Set `LLM_PROXY_PORT` (18765) and `LLM_PROXY_MODEL`
 ```sh
 docker compose up -d --build
 docker compose exec proxy llm-proxy accounts add codex --name personal --login-method device-code
-docker compose logs -f proxy
+docker compose logs --tail 20 proxy
 ```
 
 The named volume stores accounts and config in `/var/lib/llm-proxy/state`
 as UID/GID 10001. **`docker compose down -v` deletes this state.**
+Use the [Docker config editor](#docker) to apply the sample aliases.
+
+## Editing a running proxy
+
+The [sample aliases](config/.local/state/llm-proxy/config.toml.example) route both
+`opus` and `fable` to `gpt-6.3-astra`. Restart after changing the
+[proxy TOML](reference/configuration.md#model-routing). Account changes apply immediately.
+
+### Native
+
+For systemd with the default state directory, run
+
+```sh
+nano ~/.local/state/llm-proxy/config.toml
+systemctl --user restart llm-proxy
+systemctl --user is-active llm-proxy
+journalctl --user -u llm-proxy -n 20
+```
+
+For a foreground server, press Ctrl+C and rerun `llm-proxy serve` with the same flags.
+
+### Docker
+
+From the checkout, use the [config editor](../scripts/edit-docker-config.sh).
+It opens a private copy of the volume's config, starting with the example
+on first use. Changes go back to the same volume and restart the proxy.
+
+```sh
+EDITOR=nano ./scripts/edit-docker-config.sh
+docker compose logs --tail 20 proxy
+```
 
 ## Verify
 
@@ -75,7 +110,14 @@ Test access from [Claude Code](inbounds/claude-code.md) or [Codex CLI](inbounds/
 1. Record `git rev-parse HEAD`, stop all state users and back up state privately.
    Preserve ownership and permissions (directories 0700, files 0600).
 2. From a clean checkout run `git pull --ff-only`.
-3. For native installs, repeat `cargo install` above with `--force` and restart
-   the process. For Docker, rerun `docker compose up -d --build` with the same project and volume.
+3. For Docker, rerun `docker compose up -d --build` with the same project and volume.
+   For native installs, update the binary and start the service or foreground process.
+
+   ```sh
+   cargo build --release --locked
+   install -m 755 target/release/llm-proxy "$HOME/.local/bin/llm-proxy"
+   systemctl --user restart llm-proxy  # systemd only
+   ```
+
 4. Check `/health` and [account status](reference/cli.md#inspect-status).
    To roll back, stop the proxy, verify state compatibility and rebuild the recorded commit.

@@ -25,5 +25,6 @@ llm-proxy serve
 Mở terminal khác và chạy `curl --fail http://127.0.0.1:18765/health`.
 `ready` cho biết có tài khoản khả dụng trên máy. Gửi thử một yêu cầu từ CLI để kiểm tra quyền dùng model.
 
+[Sửa config và khởi động lại bằng systemd hoặc Docker](installation.md#editing-a-running-proxy) ·
 [Cấu hình và log](reference/configuration.md) · [Lệnh quản lý tài khoản](reference/cli.md) ·
 [Kiến trúc](architecture.md) · [Kiểm thử](conventions.md) · [Trạng thái](implementation-progress.md)

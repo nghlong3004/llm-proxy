@@ -25,5 +25,6 @@ llm-proxy serve
 Check `curl --fail http://127.0.0.1:18765/health` in another terminal.
 `ready` reports local account eligibility. Start your client to verify inference.
 
+[Edit config and restart](docs/installation.md#editing-a-running-proxy) ·
 [Configuration and logs](docs/reference/configuration.md) · [Account commands](docs/reference/cli.md) ·
 [Architecture](docs/architecture.md) · [Checks](docs/conventions.md) · [Checkpoint](docs/implementation-progress.md)

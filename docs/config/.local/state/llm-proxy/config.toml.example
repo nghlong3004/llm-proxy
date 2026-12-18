@@ -4,6 +4,7 @@ log_level = "info"
 default_model = "gpt-6.1-sol"
 
 [aliases]
-sonnet = "gpt-6.2-sol"
-opus = "gpt-6.2-astra"
 haiku = "gpt-6-luna"
+sonnet = "gpt-6.2-sol"
+opus = "gpt-6.3-astra"
+fable = "gpt-6.3-astra"

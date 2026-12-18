@@ -3,15 +3,17 @@
 [Codex CLI](inbounds/codex-cli.md) relays native Responses over HTTP/SSE or
 WebSocket. Lite detection covers warmups and continuations.
 [Claude Code](inbounds/claude-code.md) translates Messages to full Responses.
-Both paths preserve tool output. [Examples](installation.md#configuration-examples)
-use loopback port 18765.
+Both paths preserve tool output. The [proxy example](installation.md#configuration-examples)
+routes Opus and Fable to `gpt-6.3-astra`. [Config updates](installation.md#editing-a-running-proxy)
+cover foreground, systemd and Compose.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
 | Rust | PASS. Formatting, strict Clippy, 306 tests including ignored cases, release build |
-| Configuration | PASS. Three examples parsed, clean startup and warnings for obsolete model flags without file edits |
+| Configuration | PASS. Three examples parsed. Systemd restarted with the sample and reported ready. Mock routing verified all four aliases and versioned Claude IDs. |
+| Docker | PASS. Image build, isolated Compose smoke, first config, alias reload and protection against conflicting edits. |
 | Mock Codex CLI 0.179.0 | PASS. HTTP and WebSocket, Full and Lite, tools, search and stream failures |
 | Mock Claude Code 2.1.352 | PASS. Classifier 503 produced a confirmed tool denial and exit 1. No command ran. |
 | Live | PASS. Both clients read files and used hosted search on `gpt-6.2-sol`. Codex file read used WebSocket. Codex search used HTTP with the `gpt-5.5` CLI profile. |
