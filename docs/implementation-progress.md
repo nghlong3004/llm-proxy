@@ -1,5 +1,9 @@
 # Current checkpoint
 
+Version 0.2.1 locks pin-project-lite 0.2.19 and the serde crates at 1.0.230.
+The [installation guide](installation.md#updating-and-rollback) covers editing
+the active config on native systems and in the Compose volume.
+
 The application resolves aliases, model policies and review overrides. Codex
 owns endpoint defaults, direct GPT ID recognition, tier suffixes and search model
 selection. The [nested provider settings](reference/configuration.md#codex-endpoints)
@@ -21,16 +25,17 @@ after a transport failure.
 Both paths preserve tool output. The [examples](installation.md#configuration-examples)
 use `gpt-6.3-astra` directly in Codex and via Opus in Claude Code.
 Serving requires no default model. Unmapped Claude families return HTTP 400.
-[Upgrade existing units and configs](installation.md#updating-and-rollback) to use explicit aliases.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
 | Rust | PASS. Formatting and strict Clippy across all targets and features. |
-| Tests and release build | PASS. 260 tests including ignored loopback contracts, locked offline release build. |
-| Release HTTP smoke | PASS. Empty, legacy and nested configurations on disposable loopback listeners. Catalog matched registrations, a new versioned GPT ID reached the empty account pool (503), malformed ID returned 400. |
-| Deployment and live checks | Not run for this refactor. No service or existing account state changed. |
+| Tests and release build | PASS. 260 tests including ignored loopback contracts, locked release build. |
+| Native install | PASS. Rust 1.100.0 installed 0.2.1 in a temporary root without warnings. Health and model catalog verified after a config edit and restart on loopback. |
+| Installation guide | PASS. Local links, shell syntax, JSON and TOML examples, Compose config. |
+| Docker editor | PASS. First use and repeat edits persisted aliases across automatic restarts in a disposable Compose project using the existing local image. |
+| Live checks | Not run. No existing service or account state changed. |
 
 ## Follow-up
 
