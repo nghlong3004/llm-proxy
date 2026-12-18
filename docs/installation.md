@@ -9,7 +9,10 @@ cd llm-proxy
 
 ## Configuration examples
 
-Merge the examples with existing settings. Choose models your account supports.
+Choose models your account supports. The client examples include personal settings.
+Merge only the proxy connection and model settings you need. The Codex example
+disables sandboxing and approval prompts. The Claude example skips the dangerous
+mode confirmation and includes custom permission rules.
 
 | Example | Destination |
 | --- | --- |
@@ -43,8 +46,8 @@ Follow the device login prompt. Keep the terminal open while serving.
 ### Optional systemd user service
 
 Stop the foreground process first. The [unit](../packaging/systemd/llm-proxy.service)
-sets `--default-model gpt-6.1-sol`, overriding TOML. Set any custom model and
-`LLM_PROXY_STATE_DIR` in the unit or a drop-in.
+runs `llm-proxy serve` with the same routing configuration as the foreground command.
+For a custom state directory, set `LLM_PROXY_STATE_DIR` in a systemd drop-in.
 
 ```sh
 install -D -m 644 packaging/systemd/llm-proxy.service "$HOME/.config/systemd/user/llm-proxy.service"
@@ -53,11 +56,14 @@ systemctl --user enable --now llm-proxy
 journalctl --user -u llm-proxy -f
 ```
 
+To update an existing unit, repeat the install and daemon-reload steps, then
+run `systemctl --user restart llm-proxy`.
+
 ## Docker Compose
 
 [Compose](../compose.yaml) uses Linux host networking on `127.0.0.1`.
-Its flags override TOML. Set `LLM_PROXY_PORT` (18765) and `LLM_PROXY_MODEL`
-(gpt-6.1-sol) in the checkout's `.env` to change them.
+Its listener flags override TOML. Set `LLM_PROXY_PORT` in the checkout's `.env`
+to change the port from 18765.
 
 ```sh
 docker compose up -d --build
@@ -67,7 +73,8 @@ docker compose logs --tail 20 proxy
 
 The named volume stores accounts and config in `/var/lib/llm-proxy/state`
 as UID/GID 10001. **`docker compose down -v` deletes this state.**
-Use the [Docker config editor](#docker) to apply the sample aliases.
+Use the [Docker config editor](#docker) to apply the sample aliases before
+using Claude Code or the sample Codex model.
 
 ## Editing a running proxy
 
@@ -106,6 +113,13 @@ Check `ready` for local account eligibility and `/v1/models` for registered IDs.
 Test access from [Claude Code](inbounds/claude-code.md) or [Codex CLI](inbounds/codex-cli.md).
 
 ## Updating and rollback
+
+When upgrading from a version with a default model, remove `--default-model`
+from startup commands and update any [installed unit](#optional-systemd-user-service).
+Remove `LLM_PROXY_MODEL` from Compose settings. The proxy warns and ignores an
+old `default_model` key in TOML. Replace it with explicit
+[aliases](reference/configuration.md#model-routing) for each Claude family you use.
+Register custom model IDs in `[models]` if they are no longer alias targets.
 
 1. Record `git rev-parse HEAD`, stop all state users and back up state privately.
    Preserve ownership and permissions (directories 0700, files 0600).

@@ -5,7 +5,7 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/llm-proxy serve --default-model gpt-6.1-sol
+ExecStart=%h/.local/bin/llm-proxy serve
 Restart=on-failure
 RestartSec=3
 # The proxy currently handles Ctrl+C for cancellation and log flushing.

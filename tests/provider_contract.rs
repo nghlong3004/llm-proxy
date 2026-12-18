@@ -17,7 +17,7 @@ fn fixtures() -> Vec<Value> {
 fn compare_case(case: &Value) {
     let request = Anthropic.decode(case["input"].clone()).unwrap();
     let config = Config {
-        default_model: Some(case["model"].as_str().unwrap().into()),
+        aliases: [("sonnet".into(), case["model"].as_str().unwrap().into())].into(),
         ..Default::default()
     };
     let actual = translate(

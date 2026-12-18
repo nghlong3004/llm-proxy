@@ -1,11 +1,13 @@
 # Codex CLI
 
 1. [Start the proxy](../installation.md) with a signed-in Codex account.
-2. Merge [config.toml.example](../config/.codex/config.toml.example) into
+2. Merge the model and provider settings from
+   [config.toml.example](../config/.codex/config.toml.example) into
    `~/.codex/config.toml` or `$CODEX_HOME/config.toml`. Use
    `http://127.0.0.1:18765/v1` and keep the listener on loopback.
-3. Start `codex` and select a model your account supports. The proxy applies
-   [aliases](../reference/configuration.md#model-routing) to the requested ID.
+3. Start `codex` and select a model your account supports. The example uses
+   `gpt-6.3-astra`, registered as an [alias target](../reference/configuration.md#model-routing)
+   in the proxy example.
 
 The example enables WebSocket and live hosted search. Set `web_search` to
 `"cached"`, `"live"` or `"disabled"` in the [client configuration](https://developers.openai.com/codex/config-reference/).

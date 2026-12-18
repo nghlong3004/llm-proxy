@@ -568,8 +568,7 @@ def run(binary, codex, timeout, code_mode, websocket):
                 base = f"http://127.0.0.1:{mock.socket.getsockname()[1]}"
                 if binary is not None:
                     install_account(state)
-                    private_write(state / "config.toml", f'''default_model = "{MODEL}"
-default_provider = "codex"
+                    private_write(state / "config.toml", f'''default_provider = "codex"
 listen_address = "127.0.0.1"
 codex_endpoint = "{base}/responses"
 codex_account_endpoint = "{base}"

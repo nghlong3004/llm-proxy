@@ -3,20 +3,24 @@
 [Codex CLI](inbounds/codex-cli.md) relays native Responses over HTTP/SSE or
 WebSocket. Lite detection covers warmups and continuations.
 [Claude Code](inbounds/claude-code.md) translates Messages to full Responses.
-Both paths preserve tool output. The [proxy example](installation.md#configuration-examples)
-routes Opus and Fable to `gpt-6.3-astra`. [Config updates](installation.md#editing-a-running-proxy)
-cover foreground, systemd and Compose.
+Both paths preserve tool output. The [examples](installation.md#configuration-examples)
+use `gpt-6.3-astra` directly in Codex and via Opus in Claude Code.
+Serving requires no default model. Unmapped Claude families return HTTP 400.
+[Upgrade existing units and configs](installation.md#updating-and-rollback) to use explicit aliases.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
 | Rust | PASS. Formatting, strict Clippy, 306 tests including ignored cases, release build |
-| Configuration | PASS. Three examples parsed. Systemd restarted with the sample and reported ready. Mock routing verified all four aliases and versioned Claude IDs. |
-| Docker | PASS. Image build, isolated Compose smoke, first config, alias reload and protection against conflicting edits. |
+| Configuration | PASS. Three examples parsed. Both client examples match their source files byte for byte. |
+| Routing | PASS. Isolated release CLI and HTTP checks covered empty state, legacy TOML, sample aliases, versioned IDs, catalog and missing mappings. |
+| Systemd | PASS. User unit verified with systemd-analyze. The installed service was not restarted. |
+| Docker | PASS. Compose config, image build and isolated smoke including catalog, missing alias, state persistence and shutdown. |
 | Mock Codex CLI 0.179.0 | PASS. HTTP and WebSocket, Full and Lite, tools, search and stream failures |
 | Mock Claude Code 2.1.352 | PASS. Classifier 503 produced a confirmed tool denial and exit 1. No command ran. |
-| Live | PASS. Both clients read files and used hosted search on `gpt-6.2-sol`. Codex file read used WebSocket. Codex search used HTTP with the `gpt-5.5` CLI profile. |
+| Resources | PASS. Synthetic 10 s run with one worker, saturation and a near-limit request. |
+| Live | Last verified before this routing change. Both clients read files and used hosted search on `gpt-6.2-sol`. |
 
 ## Follow-up
 

@@ -167,7 +167,7 @@ fn anthropic_tools_and_images_become_native_codex_input() {
         Content::ToolCall { .. }
     ));
     let config = Config {
-        default_model: Some("gpt-5.5".into()),
+        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         ..Default::default()
     };
     let model = config.resolve_route("sonnet", None).unwrap();
@@ -191,7 +191,7 @@ fn forced_search_without_dedicated_marker_preserves_full_history_in_both_lanes()
         let request = Anthropic.decode(json!({"model":"sonnet","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"Earlier context about Rust"},{"role":"assistant","content":"Which release?"},{"role":"user","content":"Find its latest release"}]})).unwrap();
         assert!(llm_proxy::adapters::outbound::codex::messages::search::query(&request).is_none());
         let config = Config {
-            default_model: Some(model_id.into()),
+            aliases: [("sonnet".into(), model_id.into())].into(),
             ..Default::default()
         };
         let native = translate(
@@ -294,7 +294,7 @@ fn reasoning_replays_only_for_same_account_generation_and_model() {
 fn messages_use_full_responses_even_on_gpt6() {
     let request = Anthropic.decode(json!({"model":"sonnet","system":"instructions","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]})).unwrap();
     let config = Config {
-        default_model: Some("gpt-6.1-sol".into()),
+        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         ..Default::default()
     };
     let value = translate(
@@ -327,7 +327,7 @@ fn claude_code_system_messages_keep_their_position_as_codex_developer_instructio
             ]
         })).unwrap();
         let config = Config {
-            default_model: Some(model_id.into()),
+            aliases: [("sonnet".into(), model_id.into())].into(),
             ..Default::default()
         };
         let value = translate(
@@ -374,7 +374,7 @@ fn system_messages_reject_tool_calls_and_unknown_roles_remain_invalid() {
 #[test]
 fn ordinary_claude_context_instructions_do_not_downgrade_requested_reasoning() {
     let config = Config {
-        default_model: Some("gpt-6.1-sol".into()),
+        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         ..Default::default()
     };
     for effort in ["medium", "high"] {
@@ -401,7 +401,7 @@ fn ordinary_claude_context_instructions_do_not_downgrade_requested_reasoning() {
 #[test]
 fn actual_compaction_markers_keep_the_low_reasoning_fast_path() {
     let config = Config {
-        default_model: Some("gpt-6.1-sol".into()),
+        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         ..Default::default()
     };
     for (system, user, metadata) in [

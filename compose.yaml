@@ -9,8 +9,6 @@ services:
       - 127.0.0.1
       - --listen-port
       - "${LLM_PROXY_PORT:-18765}"
-      - --default-model
-      - "${LLM_PROXY_MODEL:-gpt-6.1-sol}"
     volumes:
       # Keep copy-up enabled: the image prepares a private, non-root state/ child.
       - state:/var/lib/llm-proxy

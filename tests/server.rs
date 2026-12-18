@@ -76,6 +76,12 @@ fn success() -> Vec<Result<GenerationEvent, ProxyError>> {
         }),
     ]
 }
+fn sonnet_config() -> Config {
+    Config {
+        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
+        ..Default::default()
+    }
+}
 fn req(stream: bool) -> Request<Body> {
     Request::post("/v1/messages").header("content-type","application/json").body(Body::from(json!({"model":"sonnet","stream":stream,"messages":[{"role":"user","content":"hello"}]}).to_string())).unwrap()
 }
@@ -93,10 +99,7 @@ fn admission_app() -> (tempfile::TempDir, axum::Router) {
     }));
     let app = router(llm_proxy::bootstrap::http_state(
         store,
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
+        sonnet_config(),
         providers,
     ));
     (dir, app)
@@ -241,10 +244,7 @@ async fn hard_quota_switches_but_generic_429_does_not() {
     };
     let mut registry = ProviderRegistry::default();
     registry.register(Arc::new(fake));
-    let config = Config {
-        default_model: Some("gpt-5.5".into()),
-        ..Default::default()
-    };
+    let config = sonnet_config();
     let app = router(llm_proxy::bootstrap::http_state(
         store.clone(),
         config,
@@ -295,10 +295,7 @@ async fn hard_quota_switches_but_generic_429_does_not() {
     registry.register(Arc::new(fake));
     let app = router(llm_proxy::bootstrap::http_state(
         store,
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
+        sonnet_config(),
         registry,
     ));
     assert_eq!(
@@ -341,10 +338,7 @@ async fn quota_after_start_does_not_replay_or_emit_success() {
     registry.register(Arc::new(fake));
     let app = router(llm_proxy::bootstrap::http_state(
         store,
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
+        sonnet_config(),
         registry,
     ));
     let response = app.oneshot(req(true)).await.unwrap();
@@ -365,10 +359,7 @@ async fn known_all_quota_and_empty_pool_are_http_errors() {
     }));
     let app = router(llm_proxy::bootstrap::http_state(
         store.clone(),
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
+        sonnet_config(),
         registry,
     ));
     assert_eq!(
@@ -429,10 +420,7 @@ async fn dropping_client_body_cancels_backend_stream_for_both_protocols() {
         }));
         let app = router(llm_proxy::bootstrap::http_state(
             store,
-            Config {
-                default_model: Some("gpt-5.5".into()),
-                ..Default::default()
-            },
+            sonnet_config(),
             registry,
         ));
         let response = app.oneshot(request).await.unwrap();
@@ -499,10 +487,7 @@ async fn concurrent_relogin_reselects_without_marking_new_generation_exhausted()
     }));
     let app = router(llm_proxy::bootstrap::http_state(
         store.clone(),
-        Config {
-            default_model: Some("gpt-5.5".into()),
-            ..Default::default()
-        },
+        sonnet_config(),
         registry,
     ));
     assert_eq!(

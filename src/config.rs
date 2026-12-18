@@ -36,7 +36,6 @@ pub const BUILTIN_MODELS: &[&str] = &[
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub default_model: Option<String>,
     #[serde(alias = "default_backend")]
     pub default_provider: String,
     pub aliases: BTreeMap<String, String>,
@@ -53,7 +52,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            default_model: None,
             default_provider: "codex".into(),
             aliases: BTreeMap::new(),
             models: BTreeMap::new(),
@@ -144,6 +142,11 @@ impl Config {
             Ok(text) => {
                 let mut table: toml::Table =
                     toml::from_str(&text).context("Invalid config.toml")?;
+                if table.remove("default_model").is_some() {
+                    eprintln!(
+                        "WARN config.toml: default_model is ignored. Remove it and configure Claude families in [aliases]."
+                    );
+                }
                 if table.contains_key("model_mappings") {
                     bail!(
                         "config.toml: model_mappings was removed. Move Codex targets to \
@@ -181,13 +184,6 @@ impl Config {
             .parse::<tracing::level_filters::LevelFilter>()
             .context("Invalid log_level; use off, error, warn, info, debug or trace")?;
         self.recovery.validate()?;
-        let model = self
-            .default_model
-            .as_deref()
-            .context("Set default_model in config.toml or pass serve --default-model MODEL")?;
-        if model.trim().is_empty() {
-            bail!("Default model cannot be empty");
-        }
         validate_endpoint(&self.codex_endpoint)?;
         validate_endpoint(&self.codex_account_endpoint)?;
         validate_route_provider(&self.default_provider).context("Invalid default_provider")?;
@@ -232,9 +228,8 @@ impl Config {
         } else if let Some(family) = claude_family(requested) {
             self.aliases
                 .get(family)
-                .or(self.default_model.as_ref())
                 .map(|target| Cow::Borrowed(target.as_str()))
-                .context("No default model configured")
+                .with_context(|| format!("Missing Claude model alias '{family}' in [aliases]"))
         } else if base != requested
             && let Some(target) = self.aliases.get(base)
         {
@@ -273,7 +268,6 @@ impl Config {
     fn is_registered(&self, id: &str) -> bool {
         BUILTIN_MODELS.contains(&id)
             || self.models.contains_key(id)
-            || self.default_model.as_deref() == Some(id)
             || self.aliases.contains_key(id)
             || self.aliases.values().any(|target| target == id)
     }
@@ -324,11 +318,9 @@ impl Config {
     }
     pub fn catalog(&self) -> BTreeSet<String> {
         let mut models: BTreeSet<String> = BUILTIN_MODELS.iter().map(|s| (*s).into()).collect();
-        models.extend(self.default_model.iter().cloned());
         models.extend(self.aliases.keys().cloned());
         models.extend(self.aliases.values().cloned());
         models.extend(self.models.keys().cloned());
-        models.extend(["haiku", "sonnet", "opus", "fable"].map(str::to_owned));
         models
     }
 }
@@ -390,7 +382,7 @@ mod tests {
 
     #[test]
     fn recovery_config_defaults_and_rejects_unbounded_settings() {
-        let with_defaults: Config = toml::from_str("default_model = 'gpt-6.1-sol'").unwrap();
+        let with_defaults: Config = toml::from_str("").unwrap();
         with_defaults.validate().unwrap();
         assert_eq!(with_defaults.recovery.max_account_selections, 64);
         assert_eq!(with_defaults.recovery.max_inference_dispatches, 128);
@@ -401,10 +393,8 @@ mod tests {
             ("pre_output_timeout_seconds", 3600),
         ] {
             for value in [0, upper + 1] {
-                let configured: Config = toml::from_str(&format!(
-                    "default_model = 'gpt-6.1-sol'\n[recovery]\n{name} = {value}"
-                ))
-                .unwrap();
+                let configured: Config =
+                    toml::from_str(&format!("[recovery]\n{name} = {value}")).unwrap();
                 assert!(
                     configured
                         .validate()
@@ -417,26 +407,32 @@ mod tests {
     }
 
     #[test]
-    fn aliases_use_selected_default_and_unknown_models_do_not_fall_back() {
-        let c = Config {
-            default_model: Some("gpt-6.1-sol".into()),
-            ..Config::default()
-        };
+    fn legacy_default_neither_registers_a_model_nor_routes_unmapped_families() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join("config.toml"),
+            "default_model = 'legacy'\n[aliases]\nopus = 'custom'",
+        )
+        .unwrap();
+        let config = Config::load(state.path()).unwrap();
+        config.validate().unwrap();
+        let error = config
+            .resolve_route("claude-sonnet-4-6[1m]", None)
+            .unwrap_err();
+        assert!(error.to_string().contains("'sonnet' in [aliases]"));
+        assert!(config.resolve_route("legacy", None).is_err());
+        assert!(!config.catalog().contains("legacy"));
+        assert_eq!(config.resolve_route("opus", None).unwrap().model, "custom");
         assert_eq!(
-            c.resolve_route("claude-sonnet-4-6[1m]", None)
-                .unwrap()
-                .model,
-            "gpt-6.1-sol"
+            config.resolve_route("gpt-5.4", None).unwrap().model,
+            "gpt-5.4"
         );
-        assert!(c.resolve_route("made-up-model", None).is_err());
-        assert_eq!(c.resolve_route("gpt-5.4", None).unwrap().model, "gpt-5.4");
     }
     #[test]
     fn obsolete_model_flags_are_ignored_without_accepting_unknown_keys() {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("config.toml");
         let text = r#"
-            default_model = "custom"
             [models.custom]
             responses_lite = true
             native_web_search = false
@@ -463,8 +459,7 @@ mod tests {
     fn listen_address_defaults_to_loopback_and_can_be_explicitly_set_for_containers() {
         let default = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(default["listen_address"], "127.0.0.1");
-        let config: Config =
-            toml::from_str("default_model = 'gpt-6.1-sol'\nlisten_address = '0.0.0.0'\n").unwrap();
+        let config: Config = toml::from_str("listen_address = '0.0.0.0'\n").unwrap();
         config.validate().unwrap();
         assert_eq!(
             serde_json::to_value(config).unwrap()["listen_address"],

@@ -21,7 +21,7 @@ PROJECT = "llm-proxy-smoke-" + uuid.uuid4().hex[:12]
 with socket.socket() as listener:
     listener.bind(("127.0.0.1", 0))
     PORT = str(listener.getsockname()[1])
-ENV = {**os.environ, "LLM_PROXY_PORT": PORT, "LLM_PROXY_MODEL": "gpt-6.1-sol"}
+ENV = {**os.environ, "LLM_PROXY_PORT": PORT}
 COMPOSE = [
     "docker", "compose", "--env-file", "/dev/null", "--file",
     str(ROOT / "compose.yaml"), "--project-name", PROJECT,
@@ -112,17 +112,22 @@ def main():
             'test "$(stat -c %a "$LLM_PROXY_STATE_DIR")" = 700; '
             'grep -q "Raine Virta" /usr/share/licenses/llm-proxy/LICENSE; '
             'umask 077; tee "$LLM_PROXY_STATE_DIR/config.toml" >/dev/null',
-            data='default_model = "gpt-5.4"\nlisten_address = "192.0.2.1"\nlisten_port = 9\n',
+            data='listen_address = "192.0.2.1"\nlisten_port = 9\n[aliases]\nsonnet = "gpt-5.4"\n',
         )
         container, base, health = start()
         assert health["status"] == "ok" and not health["ready"], health
         assert health["accounts"] == health["usable_accounts"] == 0, health
-        assert request(base, "/v1/models")[0] == 200
+        status, catalog = request(base, "/v1/models")
+        assert status == 200
+        ids = {model["id"] for model in catalog["data"]}
+        assert "sonnet" in ids and "opus" not in ids
         payload = {
             "model": "sonnet", "messages": [
                 {"role": "user", "content": "synthetic-docker-prompt"},
             ],
         }
+        status, error = request(base, "/v1/messages", {**payload, "model": "claude-opus-4-6"})
+        assert status == 400 and "opus" in error["error"]["message"], (status, error)
         status, count = request(base, "/v1/messages/count_tokens", payload)
         assert status == 200 and count["input_tokens"] > 0, (status, count)
         for stream in (False, True):

@@ -7,11 +7,11 @@ Select it with `--state-dir PATH`. For Docker, prefix commands with
 ## Server
 
 ```text
-llm-proxy serve [--default-model MODEL_ID] [--listen-address IP_ADDRESS] [--listen-port PORT]
+llm-proxy serve [--listen-address IP_ADDRESS] [--listen-port PORT]
 ```
 
-Flags override [config.toml](configuration.md) for one run. Set a default model
-in either place. The listener defaults to `127.0.0.1:18765` and has no client
+Flags override the listener settings in [config.toml](configuration.md) for one run.
+The listener defaults to `127.0.0.1:18765` and has no client
 authentication. Run one server per state directory.
 
 ## Accounts

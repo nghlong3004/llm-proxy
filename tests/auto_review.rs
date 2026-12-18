@@ -110,7 +110,7 @@ fn fixture(config: Config) -> (tempfile::TempDir, AppState, Arc<Mutex<Vec<Seen>>
 }
 fn config() -> Config {
     Config {
-        default_model: Some("gpt-6.1-sol".into()),
+        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         auto_review: AutoReviewConfig {
             provider: Some("review-test".into()),
             model: Some("gpt-5.5-fast".into()),
@@ -188,9 +188,9 @@ async fn unknown_review_provider_does_not_fall_back_to_conversation() {
 #[test]
 fn omitted_review_model_defaults_to_luna_without_changing_conversation() {
     for input in [
-        "default_model = 'gpt-6.1-sol'",
-        "default_model = 'gpt-6.1-sol'\n[auto_review]",
-        "default_model = 'gpt-6.1-sol'\n[auto_review]\nprovider = 'codex'",
+        "aliases.sonnet = 'gpt-6.1-sol'",
+        "aliases.sonnet = 'gpt-6.1-sol'\n[auto_review]",
+        "aliases.sonnet = 'gpt-6.1-sol'\n[auto_review]\nprovider = 'codex'",
     ] {
         let config: Config = toml::from_str(input).unwrap();
         config.validate().unwrap();
@@ -212,7 +212,7 @@ fn configured_policy_inherits_each_override_independently_and_keeps_model_tiers(
     for provider in [None, Some("review-test")] {
         for model in [None, Some("gpt-5.5-ultrafast")] {
             let config = Config {
-                default_model: Some("gpt-6.1-sol".into()),
+                aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
                 auto_review: AutoReviewConfig {
                     provider: provider.map(str::to_owned),
                     model: model.map(str::to_owned),
@@ -247,14 +247,14 @@ fn review_config_rejects_blank_unknown_and_unregistered_models() {
         "[auto_review]\nmodel = 'not-registered'",
         "[auto_review]\nmodel_typo = 'gpt-5.5'",
     ] {
-        let input = format!("default_model = 'gpt-6.1-sol'\n{snippet}");
-        let invalid = match toml::from_str::<Config>(&input) {
+        let invalid = match toml::from_str::<Config>(snippet) {
             Ok(config) => config.validate().is_err(),
             Err(_) => true,
         };
         assert!(invalid, "accepted {snippet}");
     }
-    let config: Config = toml::from_str("default_model = 'gpt-6.1-sol'\n[auto_review]\nmodel = 'custom-review'\n[models.custom-review]\n").unwrap();
+    let config: Config =
+        toml::from_str("[auto_review]\nmodel = 'custom-review'\n[models.custom-review]\n").unwrap();
     config.validate().unwrap();
 }
 struct InjectedPolicy(std::sync::atomic::AtomicUsize);
@@ -392,7 +392,7 @@ async fn native_default_classifier_codex_fast_route_is_frozen_across_account_fai
     use llm_proxy::ports::request_routing::ServiceTier;
     let config = Config {
         default_provider: "test-provider".into(),
-        default_model: Some("claude-sonnet-4-6".into()),
+        aliases: [("sonnet".into(), "claude-sonnet-4-6".into())].into(),
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),
             model: Some("gpt-5.5-fast".into()),

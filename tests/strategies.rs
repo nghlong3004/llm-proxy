@@ -113,7 +113,7 @@ async fn protocol_adapter_and_provider_strategy_can_be_replaced_independently() 
         .login_for("echo", "echo", credential("echo-user"))
         .unwrap();
     let config = Config {
-        default_model: Some("echo-model".into()),
+        models: [("echo-model".into(), Default::default())].into(),
         default_provider: "echo".into(),
         ..Default::default()
     };
@@ -201,7 +201,7 @@ async fn replacement_ingress_owns_stream_error_shape() {
     let mut state = llm_proxy::bootstrap::http_state(
         store,
         Config {
-            default_model: Some("echo-model".into()),
+            models: [("echo-model".into(), Default::default())].into(),
             default_provider: "echo".into(),
             ..Default::default()
         },

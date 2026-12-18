@@ -1,14 +1,15 @@
 # Claude Code
 
 1. [Start the proxy](../installation.md) with a signed-in Codex account.
-2. Merge [settings.json.example](../config/.claude/settings.json.example) into
+2. Merge the proxy environment and model settings from
+   [settings.json.example](../config/.claude/settings.json.example) into
    `~/.claude/settings.json`. Use `http://127.0.0.1:18765` without `/v1`.
    `ANTHROPIC_AUTH_TOKEN=local` is a placeholder. Keep the listener on loopback.
-3. Start `claude --model sonnet`. Use `/status` to check the gateway.
-   The sample [alias](../reference/configuration.md#model-routing) routes Sonnet to `gpt-6.2-sol`.
+3. Configure the proxy [aliases](../reference/configuration.md#model-routing).
+   The example routes Opus to `gpt-6.3-astra`. Start `claude --model opus`
+   and use `/status` to check the gateway.
 
-The sample sets medium effort, enables MCP tool discovery and disables
-non-streaming fallback after an interrupted stream.
+The sample disables non-streaming fallback after an interrupted stream.
 [Claude Code settings](https://code.claude.com/docs/en/settings) ·
 [Environment variables](https://code.claude.com/docs/en/env-vars)
 

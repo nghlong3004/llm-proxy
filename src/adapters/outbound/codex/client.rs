@@ -628,7 +628,7 @@ mod tests {
             )
             .unwrap();
         let config = Arc::new(Config {
-            default_model: Some("gpt-5.5".into()),
+            aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
             codex_endpoint: "http://127.0.0.1:1/responses".into(),
             ..Default::default()
         });

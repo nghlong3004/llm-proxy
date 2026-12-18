@@ -98,7 +98,6 @@ impl Fixture {
         let second = store.login("second", credential("second")).unwrap();
         let probe = Arc::new(Probe::default());
         let config = Config {
-            default_model: Some("canonical".into()),
             aliases: [("alias".into(), "canonical".into())].into(),
             models: [("distinct-model".into(), ModelPolicy::default())].into(),
             ..Config::default()

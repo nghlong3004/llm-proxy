@@ -16,10 +16,9 @@ fn config(text: &str) -> Config {
 }
 
 #[test]
-fn native_claude_registration_wins_over_legacy_claude_fallback() {
+fn native_claude_registration_and_explicit_family_alias_route_to_the_provider() {
     let config = config(
-        "default_model = 'gpt-6.1-sol'\n\
-         [models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n\
+        "[models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n\
          [aliases]\nsonnet = 'claude-sonnet-4-6'\n",
     );
     assert_eq!(
@@ -29,10 +28,7 @@ fn native_claude_registration_wins_over_legacy_claude_fallback() {
             .model,
         "claude-sonnet-4-6"
     );
-    assert_eq!(
-        config.resolve_route("opus", None).unwrap().model,
-        "gpt-6.1-sol"
-    );
+    assert!(config.resolve_route("opus", None).is_err());
     let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
     let request = Anthropic
         .decode(json!({
@@ -47,7 +43,7 @@ fn native_claude_registration_wins_over_legacy_claude_fallback() {
 #[test]
 fn explicit_review_route_overrides_model_policy_without_affecting_conversation() {
     let config = config(
-        "default_provider = 'test-provider'\ndefault_model = 'claude-sonnet-4-6'\n\
+        "default_provider = 'test-provider'\naliases.sonnet = 'claude-sonnet-4-6'\n\
          [auto_review]\nprovider = 'codex'\nmodel = 'gpt-6-luna'\n\
          [models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n",
     );
@@ -67,7 +63,7 @@ fn explicit_review_route_overrides_model_policy_without_affecting_conversation()
 #[test]
 fn review_without_provider_override_uses_its_own_model_policy() {
     let config = config(
-        "default_model = 'gpt-6.1-sol'\n\
+        "aliases.opus = 'gpt-6.1-sol'\n\
          [auto_review]\nmodel = 'claude-sonnet-4-6'\n\
          [models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n",
     );
@@ -85,8 +81,7 @@ fn review_without_provider_override_uses_its_own_model_policy() {
 #[test]
 fn provider_specific_suffixes_are_not_treated_as_codex_service_tiers() {
     let config = config(
-        "default_model = 'gpt-6.1-sol'\n\
-         [models.'native-fast']\nprovider = 'test-provider'\n\
+        "[models.'native-fast']\nprovider = 'test-provider'\n\
          [models.'gpt-5.5']\nprovider = 'codex'\n",
     );
     let native = config.resolve_route("native-fast", None).unwrap();
@@ -107,9 +102,9 @@ fn provider_specific_suffixes_are_not_treated_as_codex_service_tiers() {
 }
 
 #[test]
-fn default_native_model_is_not_remapped_to_another_claude_model() {
+fn native_alias_target_is_registered_for_direct_requests() {
     let config = config(
-        "default_provider = 'test-provider'\ndefault_model = 'claude-sonnet-4-6'\n\
+        "default_provider = 'test-provider'\naliases.sonnet = 'claude-sonnet-4-6'\n\
          [auto_review]\nmodel = 'sonnet'\n",
     );
     assert_eq!(
@@ -129,7 +124,7 @@ fn default_native_model_is_not_remapped_to_another_claude_model() {
 #[test]
 fn exact_codex_lane_policy_overrides_a_native_default_provider() {
     let config = config(
-        "default_provider = 'test-provider'\ndefault_model = 'claude-sonnet-4-6'\n\
+        "default_provider = 'test-provider'\naliases.sonnet = 'claude-sonnet-4-6'\n\
          [auto_review]\nmodel = 'sonnet'\n\
          [models.'gpt-5.5-fast']\nprovider = 'codex'\n",
     );
@@ -146,7 +141,7 @@ fn exact_codex_lane_policy_overrides_a_native_default_provider() {
 fn review_override_normalizes_codex_lanes_after_alias_recognition_with_native_default() {
     use llm_proxy::ports::request_routing::{RouteOptions, ServiceTier};
     let config = config(
-        "default_provider='test-provider'\ndefault_model='claude-sonnet-4-6'\n[auto_review]\nprovider='codex'\nmodel='gpt-5.5-fast'\n[aliases]\nquick='gpt-5.5-ultrafast'\n",
+        "default_provider='test-provider'\n[auto_review]\nprovider='codex'\nmodel='gpt-5.5-fast'\n[aliases]\nquick='gpt-5.5-ultrafast'\n",
     );
     for (name, tier) in [
         ("gpt-5.5-fast", ServiceTier::Priority),
@@ -174,8 +169,7 @@ fn explicit_retired_inference_routes_are_rejected() {
             format!("[models.retired]\nprovider = '{provider}'"),
             format!("[auto_review]\nprovider = '{provider}'"),
         ] {
-            let config: Config =
-                toml::from_str(&format!("default_model = 'gpt-5.5'\n{snippet}")).unwrap();
+            let config: Config = toml::from_str(&snippet).unwrap();
             let error = config.validate().unwrap_err();
             assert!(format!("{error:#}").contains("was removed; use Codex"));
         }
@@ -190,8 +184,7 @@ fn empty_provider_and_blank_aliases_are_rejected() {
         "[aliases]\n' ' = 'gpt-5.5'",
         "[aliases]\nquick = ' '",
     ] {
-        let config: Config =
-            toml::from_str(&format!("default_model = 'gpt-5.5'\n{snippet}")).unwrap();
+        let config: Config = toml::from_str(snippet).unwrap();
         assert!(config.validate().is_err());
     }
 }
@@ -200,7 +193,6 @@ fn empty_provider_and_blank_aliases_are_rejected() {
 fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
     let config = config(
         r#"
-        default_model = "gpt-6.1-sol"
         [aliases]
         sonnet = "gpt-6.2-sol"
         opus = "gpt-6.3-astra"
@@ -217,7 +209,6 @@ fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
         ("claude-opus-4-6", "gpt-6.3-astra"),
         ("gpt-6.3-astra", "gpt-6.3-astra"),
         ("claude-haiku-4-5", "gpt-6-luna"),
-        ("claude-fable-5", "gpt-6.1-sol"),
     ] {
         config.recognize_model(input).unwrap();
         assert_eq!(
@@ -227,6 +218,8 @@ fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
         );
     }
     assert!(config.catalog().contains("gpt-6.3-astra"));
+    assert!(!config.catalog().contains("fable"));
+    assert!(config.recognize_model("claude-fable-5").is_err());
     assert!(config.recognize_model("claude-unknown-5").is_err());
     assert!(matches!(
         config.resolve_route("claude-sonnet-5-5", None).unwrap().options,
@@ -237,8 +230,7 @@ fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
 #[test]
 fn tier_suffix_on_alias_uses_target_model_and_its_policy() {
     let config = config(
-        "default_model = 'gpt-5.5'
-[aliases]
+        "[aliases]
 quick = 'gpt-6.2-sol'
 quick-fast = 'gpt-5.5'
 [models.'gpt-6.2-sol']

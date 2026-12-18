@@ -13,14 +13,13 @@ The first available path wins.
 4. `$HOME/.local/state/llm-proxy`
 
 Keep directories at 0700 and files at 0600. Restart after editing
-`<state-dir>/config.toml`. Startup flags override TOML, including flags set by
-[systemd and Compose](../installation.md). Account changes apply immediately.
+`<state-dir>/config.toml`. Startup flags override listener settings in TOML.
+Account changes apply immediately.
 
 ## Top-level keys
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `default_model` | Required for serving | Fallback for unmapped Claude families |
 | `default_provider` | `codex` | Inference provider |
 | `listen_address` | `127.0.0.1` | IP literal. Keep the unauthenticated listener on loopback. |
 | `listen_port` | `18765` | Port 1–65535 |
@@ -36,12 +35,15 @@ HTTPS except on loopback and must omit credentials, query and fragment.
 The proxy strips a trailing `[1m]` and checks in order
 
 1. Exact `[aliases]` entry pointing directly to a model ID.
-2. Registered ID (built-in, `[models]` entry, alias target or default model).
-3. Claude family alias (`haiku`, `sonnet`, `opus`, `fable`) or `default_model`.
+2. Registered ID (built-in, `[models]` entry or alias target).
+3. Configured Claude family alias (`haiku`, `sonnet`, `opus`, `fable`).
 4. Recognized ID or alias with a service-tier suffix.
 
-Unknown models fail. In the example, `claude-sonnet-4-6[1m]` routes to
-`gpt-6.2-sol`. Responses keep the requested model ID. `/v1/models` lists local registrations.
+The proxy can start without a config file and serve built-in model IDs.
+An unregistered Claude ID requires a matching alias. For example,
+`claude-sonnet-4-6[1m]` uses `sonnet = "gpt-6.2-sol"` in `[aliases]`.
+Missing mappings and unknown IDs return HTTP 400. Responses keep the requested
+model ID. `/v1/models` lists local registrations and configured aliases.
 
 - `-fast` selects `priority` and `-ultrafast` selects `ultrafast`. A client
   `service_tier` must match the route.

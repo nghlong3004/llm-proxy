@@ -14,8 +14,9 @@ Dùng tài khoản Codex cho Claude Code và Codex CLI. Proxy chọn tài khoả
 
 ## Bắt đầu
 
-[Cài đặt](installation.md), ghép [cấu hình mẫu](installation.md#configuration-examples)
-vào file của proxy và CLI, rồi chọn model mà tài khoản hỗ trợ. Nếu chạy trực tiếp trên máy, dùng
+[Cài đặt](installation.md), lấy phần kết nối và định tuyến model cần dùng từ
+[cấu hình mẫu](installation.md#configuration-examples), rồi chọn model mà tài khoản
+hỗ trợ. Nếu chạy trực tiếp trên máy, dùng
 
 ```sh
 llm-proxy accounts add codex --name personal --login-method device-code

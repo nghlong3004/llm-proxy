@@ -40,7 +40,7 @@ fn resource_commands_and_flags_match_documented_convention() {
         ),
         (
             vec!["serve", "--help"],
-            vec!["--default-model", "--listen-port", "--listen-address"],
+            vec!["--listen-port", "--listen-address"],
         ),
     ] {
         let output = cli(&args);
@@ -59,9 +59,7 @@ fn removed_routing_command_and_legacy_mappings_fail_before_serving() {
     let removed = cli(&["--state-dir", root, "use", "codex"]);
     assert_eq!(removed.status.code(), Some(2));
     for group in ["claude_code", "codex"] {
-        let config = format!(
-            "default_model = 'gpt-5.5'\n[model_mappings.{group}]\nsonnet = {{ codex = 'gpt-5.5' }}"
-        );
+        let config = format!("[model_mappings.{group}]\nsonnet = {{ codex = 'gpt-5.5' }}");
         std::fs::write(state.path().join("config.toml"), config).unwrap();
         let output = cli(&["--state-dir", root, "serve", "--listen-port", "0"]);
         assert!(!output.status.success());
@@ -79,7 +77,7 @@ fn removed_compaction_table_has_actionable_startup_error() {
     let root = state.path().to_str().unwrap();
     std::fs::write(
         state.path().join("config.toml"),
-        "default_model = 'gpt-5.5'\n[tool_result_compaction]\nenabled = true",
+        "[tool_result_compaction]\nenabled = true",
     )
     .unwrap();
     let output = cli(&["--state-dir", root, "serve", "--listen-port", "0"]);

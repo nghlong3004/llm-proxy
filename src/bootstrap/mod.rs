@@ -173,7 +173,6 @@ pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> 
 
 pub async fn serve(
     store: Store,
-    default_model: Option<String>,
     listen_address: Option<IpAddr>,
     listen_port: Option<u16>,
 ) -> Result<()> {
@@ -191,9 +190,6 @@ pub async fn serve(
         Ok((Config::load(root)?, lock))
     })
     .await??;
-    if let Some(model) = default_model {
-        config.default_model = Some(model);
-    }
     if let Some(address) = listen_address {
         config.listen_address = address;
     }
@@ -233,7 +229,6 @@ pub async fn serve(
         listen_address = %address.ip(),
         listen_port = address.port(),
         provider = %state.application.config.default_provider,
-        default_model = ?state.application.config.default_model,
         event = "proxy_started"
     );
     let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {

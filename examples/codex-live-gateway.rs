@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
     if let Some(client_model) = client_model {
         config.aliases.insert(client_model, model.clone());
     }
-    config.default_model = Some(model);
+    config.models.entry(model).or_default();
     config.validate()?;
     let provider_store = store.clone();
     let provider_config = Arc::new(config.clone());

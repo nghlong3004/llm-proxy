@@ -319,7 +319,7 @@ async fn http_sse_transport_headers_and_fragmented_utf8_follow_the_native_contra
     let store = Store::open(dir.path()).unwrap();
     let a = store.login("a", credential("a", u64::MAX)).unwrap();
     let config = Config {
-        default_model: Some("gpt-5.5".into()),
+        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         codex_endpoint: format!("{url}/responses"),
         ..Default::default()
     };
@@ -445,7 +445,7 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
     store.login("a", credential("a", u64::MAX)).unwrap();
     let b = store.login("b", credential("b", u64::MAX)).unwrap();
     let config = Config {
-        default_model: Some("gpt-5.5".into()),
+        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         codex_endpoint: format!("{upstream_url}/responses"),
         ..Default::default()
     };
@@ -528,7 +528,7 @@ async fn messages_http_requests_use_full_responses_contract() {
         let store = Store::open(dir.path()).unwrap();
         let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
         let config = Config {
-            default_model: Some(fixture["model"].as_str().unwrap().into()),
+            aliases: [("sonnet".into(), fixture["model"].as_str().unwrap().into())].into(),
             codex_endpoint: format!("{url}/responses"),
             ..Default::default()
         };
@@ -571,7 +571,7 @@ async fn corrupt_selected_credential_is_storage_failure_not_reselection_or_trans
         .join(format!("{}-{}.json", account.id, account.generation));
     std::fs::write(path, b"invalid json").unwrap();
     let config = Config {
-        default_model: Some("gpt-5.5".into()),
+        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         ..Default::default()
     };
     let provider = Codex::new(store, Arc::new(config.clone())).unwrap();
@@ -622,7 +622,7 @@ async fn selected_removed_or_replaced_account_is_not_transport_or_refreshed() {
             store.login("replacement", credential("a", 0)).unwrap();
         }
         let config = Config {
-            default_model: Some("gpt-5.5".into()),
+            aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
             codex_endpoint: format!("{url}/responses"),
             ..Default::default()
         };
@@ -670,7 +670,7 @@ async fn native_validation_failure_preserves_status_and_safe_parameter_without_b
     let store = Store::open(dir.path()).unwrap();
     let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
     let config = Config {
-        default_model: Some("gpt-6.1-sol".into()),
+        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         codex_endpoint: format!("{url}/responses"),
         ..Default::default()
     };

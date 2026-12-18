@@ -43,9 +43,6 @@ enum Command {
     },
     /// Serve the client API; defaults to loopback only.
     Serve {
-        /// Provider model used for unmapped client aliases; overrides config.toml.
-        #[arg(long, value_name = "MODEL_ID")]
-        default_model: Option<String>,
         /// Listening IP; use 0.0.0.0 inside a container, not on a public host.
         #[arg(long, value_name = "IP_ADDRESS")]
         listen_address: Option<std::net::IpAddr>,
@@ -368,11 +365,10 @@ pub async fn run() -> Result<()> {
             println!("Account preference saved.");
         }
         Command::Serve {
-            default_model,
             listen_address,
             listen_port,
         } => {
-            bootstrap::serve(store.await?, default_model, listen_address, listen_port).await?;
+            bootstrap::serve(store.await?, listen_address, listen_port).await?;
         }
     }
     Ok(())

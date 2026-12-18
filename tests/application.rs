@@ -200,7 +200,7 @@ async fn inference_and_token_counting_keep_the_full_tool_result() {
         providers.register(Arc::new(FakeProvider(seen.clone())));
         let config = Config {
             default_provider: "fake".into(),
-            default_model: Some("main-model".into()),
+            aliases: [("sonnet".into(), "main-model".into())].into(),
             ..Default::default()
         };
         let app = Application::new(
@@ -254,7 +254,7 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
     use tower::ServiceExt;
 
     let config = Config {
-        default_model: Some("main-model".into()),
+        aliases: [("sonnet".into(), "main-model".into())].into(),
         ..Default::default()
     };
     let app = Application::new(
@@ -303,7 +303,6 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
     providers.register(Arc::new(FakeProvider(seen.clone())));
     let config = Config {
         default_provider: "fake".into(),
-        default_model: Some("fallback-model".into()),
         aliases: BTreeMap::from([("sonnet".into(), "main-model".into())]),
         auto_review: AutoReviewConfig {
             provider: None,
@@ -392,7 +391,7 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
         MemoryAccounts::new(Some(gate)),
         Config {
             default_provider: "fake".into(),
-            default_model: Some("main-model".into()),
+            aliases: [("sonnet".into(), "main-model".into())].into(),
             ..Config::default()
         },
         providers,
@@ -543,7 +542,7 @@ async fn recovery_test_stream(
         MemoryAccounts::new(None),
         Config {
             default_provider: "fake".into(),
-            default_model: Some("main-model".into()),
+            aliases: [("sonnet".into(), "main-model".into())].into(),
             recovery,
             ..Default::default()
         },

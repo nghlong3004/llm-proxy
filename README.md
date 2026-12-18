@@ -14,8 +14,9 @@ account and routes requests. Each client runs its own tools and sends full resul
 
 ## Quick start
 
-[Install the proxy](docs/installation.md), merge the [proxy and client examples](docs/installation.md#configuration-examples)
-and choose a model your account supports. For a native installation, run
+[Install the proxy](docs/installation.md) and copy the connection and model settings
+you need from the [examples](docs/installation.md#configuration-examples).
+Choose a model your account supports. For a native installation, run
 
 ```sh
 llm-proxy accounts add codex --name personal --login-method device-code
