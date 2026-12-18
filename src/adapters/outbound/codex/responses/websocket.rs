@@ -2,7 +2,10 @@
 //! on cancellation or failure and can only be reused after a successful terminal.
 use super::{quota, stream::NativeRelay};
 use crate::{
-    domain::{EventStream, error::ProxyError},
+    domain::{
+        EventStream,
+        error::{FailureKind, ProxyError},
+    },
     ports::llm_provider::DispatchBudget,
 };
 use axum::{
@@ -14,19 +17,24 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{Mutex, Semaphore},
-    time::timeout,
+    sync::{Mutex, Semaphore, oneshot},
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Error, Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error, Message, client::IntoClientRequest, error::ProtocolError, protocol::WebSocketConfig,
+    },
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
-pub(crate) struct Session(Arc<Mutex<Option<Connection>>>);
+pub(crate) struct Session(Arc<Mutex<Option<IdleConnection>>>);
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -41,7 +49,113 @@ pub(crate) struct Connection {
     socket: Socket,
     headers: HeaderMap,
     binding: Binding,
+}
+
+// The idle reader owns the socket until checkout. Dropping the session closes
+// the resume channel, so a disconnected client cannot keep a reader alive.
+struct IdleConnection {
     previous: Option<String>,
+    lite: bool,
+    resume: oneshot::Sender<()>,
+    reader: JoinHandle<Option<Connection>>,
+}
+
+impl IdleConnection {
+    fn park(mut connection: Connection, previous: Option<String>) -> Self {
+        let lite = connection.binding.lite;
+        let (resume, receiver) = oneshot::channel();
+        let reader = tokio::spawn(async move {
+            match wait_for_turn(&mut connection.socket, receiver).await {
+                Ok(()) => Some(connection),
+                Err("session_ended") => None,
+                Err(reason) => {
+                    tracing::info!(event = "upstream_websocket_idle_closed", reason);
+                    None
+                }
+            }
+        });
+        Self {
+            previous,
+            lite,
+            resume,
+            reader,
+        }
+    }
+
+    async fn take(self) -> Option<Connection> {
+        self.resume.send(()).ok()?;
+        self.reader.await.ok().flatten()
+    }
+}
+
+async fn wait_for_turn(
+    socket: &mut Socket,
+    mut resume: oneshot::Receiver<()>,
+) -> Result<(), &'static str> {
+    let mut deadline = Instant::now() + HEARTBEAT;
+    let mut awaiting_pong = false;
+    let mut requested = false;
+    loop {
+        tokio::select! {
+            // Observe cancellation even if the peer continuously sends frames.
+            biased;
+            ready = &mut resume, if !requested => {
+                ready.map_err(|_| "session_ended")?;
+                requested = true;
+            }
+            _ = sleep_until(deadline) => {
+                if awaiting_pong {
+                    return Err("pong_timeout");
+                }
+                timeout(PONG_TIMEOUT, socket.send(Message::Ping(Bytes::new())))
+                    .await
+                    .map_err(|_| "ping_timeout")?
+                    .map_err(|_| "ping_failed")?;
+                awaiting_pong = true;
+                deadline = Instant::now() + PONG_TIMEOUT;
+            }
+            frame = socket.next() => match frame {
+                // Tungstenite flushes the automatic Pong on the next read.
+                Some(Ok(Message::Ping(_))) => {}
+                Some(Ok(Message::Pong(bytes))) => {
+                    if awaiting_pong && bytes.is_empty() {
+                        awaiting_pong = false;
+                        deadline = Instant::now() + HEARTBEAT;
+                    }
+                }
+                Some(Ok(Message::Close(_))) => {
+                    let _ = timeout(PONG_TIMEOUT, socket.flush()).await;
+                    return Err("peer_closed");
+                }
+                Some(Ok(Message::Text(text))) if idle_notification(&text) => {}
+                Some(Ok(_)) => return Err("unexpected_frame"),
+                Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)))
+                | Some(Err(Error::Io(_) | Error::Tls(_)))
+                | None => return Err("connection_lost"),
+                Some(Err(_)) => return Err("protocol_error"),
+            },
+            // Drain queued frames (especially Close) before handing the socket back.
+            _ = std::future::ready(()), if requested && !awaiting_pong => return Ok(()),
+        }
+    }
+}
+
+fn idle_notification(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Notification<'a> {
+        r#type: &'a str,
+    }
+    text.len() <= 16 * 1024
+        && serde_json::from_str::<Notification>(text).is_ok_and(|event| {
+            matches!(
+                event.r#type,
+                "keepalive"
+                    | "codex.rate_limits"
+                    | "response.metadata"
+                    | "codex.response.metadata"
+                    | "responsesapi.websocket_timing"
+            )
+        })
 }
 
 fn missing_previous() -> ProxyError {
@@ -59,7 +173,7 @@ impl Session {
             .await
             .as_ref()
             .filter(|c| c.previous.as_deref() == Some(id))
-            .map(|c| c.binding.lite)
+            .map(|c| c.lite)
             .ok_or_else(missing_previous)
     }
 
@@ -71,13 +185,17 @@ impl Session {
         previous: Option<&str>,
         request_id: &str,
     ) -> Result<Connection, ProxyError> {
-        let cached = self.0.lock().await.take().filter(|c| c.binding == binding);
-        if previous.is_some() && previous != cached.as_ref().and_then(|c| c.previous.as_deref()) {
-            return Err(missing_previous());
-        }
-        if let Some(connection) = cached {
+        let cached = self.0.lock().await.take();
+        if let Some(idle) = cached
+            && previous.is_none_or(|id| idle.previous.as_deref() == Some(id))
+            && let Some(connection) = idle.take().await
+            && connection.binding == binding
+        {
             tracing::debug!(event = "upstream_websocket_reused", request_id);
             return Ok(connection);
+        }
+        if previous.is_some() {
+            return Err(missing_previous());
         }
         let url = url
             .strip_prefix("https://")
@@ -104,7 +222,7 @@ impl Session {
             connect_async_with_config(request, Some(config), true),
         )
         .await
-        .map_err(|_| ProxyError::transport().describe("Codex WebSocket handshake timed out"))?
+        .map_err(|_| transport("Codex WebSocket handshake timed out"))?
         .map_err(handshake_error)?;
         tracing::info!(
             event = "upstream_response_headers",
@@ -118,7 +236,6 @@ impl Session {
             socket,
             headers: response.into_parts().0.headers,
             binding,
-            previous: None,
         })
     }
 
@@ -139,16 +256,21 @@ impl Session {
             connection.socket.send(Message::Text(text)),
         )
         .await
-        .map_err(|_| ProxyError::transport().describe("Codex WebSocket write timed out"))?
-        .map_err(|_| ProxyError::transport().describe("Codex WebSocket send failed"))?;
+        .map_err(|_| transport("Codex WebSocket write timed out"))?
+        .map_err(socket_error)?;
         Ok(async_stream::try_stream! {
             loop {
                 let message = timeout(Duration::from_secs(300), connection.socket.next()).await
-                    .map_err(|_| ProxyError::transport().describe("Codex WebSocket idle timeout"))?;
+                    .map_err(|_| transport("Codex WebSocket timed out waiting for a response"))?;
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    _ => Err(ProxyError::transport().describe("Codex WebSocket interrupted before completion"))?,
+                    Some(Ok(Message::Close(_))) => {
+                        Err(transport("Codex closed the WebSocket before completion"))?
+                    }
+                    Some(Err(error)) => Err(socket_error(error))?,
+                    None => Err(transport("Codex WebSocket connection lost before completion"))?,
+                    Some(Ok(_)) => Err(ProxyError::protocol("Unexpected Codex WebSocket frame"))?,
                 };
                 let headers = connection.headers.clone();
                 let permit = preparation.clone().acquire_owned().await
@@ -162,8 +284,8 @@ impl Session {
                 }).await.map_err(|_| ProxyError::protocol("Response processing failed"))??;
                 relay = next;
                 if relay.finished() {
-                    connection.previous = relay.continuation_id();
-                    *self.0.lock().await = Some(connection);
+                    let idle = IdleConnection::park(connection, relay.continuation_id());
+                    *self.0.lock().await = Some(idle);
                     for event in events {
                         yield event;
                     }
@@ -173,7 +295,33 @@ impl Session {
                     yield event;
                 }
             }
-        }.boxed())
+        }
+        .boxed())
+    }
+}
+
+fn transport(message: &'static str) -> ProxyError {
+    ProxyError::new(
+        502,
+        FailureKind::Transport,
+        format!("{message}. This request was not automatically replayed."),
+    )
+    .describe(message)
+}
+
+fn socket_error(error: Error) -> ProxyError {
+    match error {
+        Error::ConnectionClosed | Error::AlreadyClosed => transport("Codex WebSocket closed"),
+        Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            transport("Codex WebSocket I/O timed out")
+        }
+        Error::Io(_)
+        | Error::Tls(_)
+        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            transport("Codex WebSocket connection lost")
+        }
+        Error::Capacity(_) => ProxyError::protocol("Codex WebSocket frame exceeds the size limit"),
+        _ => ProxyError::protocol("Invalid Codex WebSocket frame"),
     }
 }
 
@@ -194,8 +342,8 @@ fn handshake_error(error: Error) -> ProxyError {
             )
             .unwrap_or_else(|| ProxyError::protocol("Codex rejected the WebSocket upgrade"))
         }
-        Error::Tls(_) => ProxyError::transport().describe("Codex WebSocket TLS handshake failed"),
-        Error::Io(_) => ProxyError::transport().describe("Could not connect to Codex WebSocket"),
-        _ => ProxyError::transport().describe("Invalid Codex WebSocket handshake"),
+        Error::Tls(_) => transport("Codex WebSocket TLS handshake failed"),
+        Error::Io(_) => transport("Could not connect to Codex WebSocket"),
+        _ => ProxyError::protocol("Invalid Codex WebSocket handshake"),
     }
 }

@@ -17,8 +17,9 @@ Codex runs hosted searches. The CLI runs local tools.
 
 `POST /v1/responses` accepts a full transcript and returns JSON or SSE.
 The proxy preserves native tool schemas, arguments, results and options.
-Codex validates the tools. The proxy controls credentials, model, service tier,
-streaming and storage.
+Codex validates the tools and any client-supplied `service_tier`. The proxy
+applies the [model suffix](../reference/configuration.md#model-routing) only
+when the tier is absent. It controls credentials, model, streaming and storage.
 
 - **Full** uses top-level `tools`. **Lite** carries `additional_tools` in `input`.
   The client request determines the format. An empty WebSocket warmup can signal Lite.
@@ -32,8 +33,13 @@ With `supports_websockets = true`, the CLI upgrades `GET /v1/responses`.
 The proxy opens a dedicated upstream socket on the first `response.create`.
 It forwards warmups and sequential turns without replaying failures over HTTP.
 
+Between turns the proxy answers upstream Pings and sends a Ping after 30 seconds
+of idle time. A missing Pong retires the socket after 5 seconds. The next full
+request can open a new upstream connection.
+
 Use the last completed `previous_response_id` on the same socket, model and login.
-Continuations keep the original format. Send the full transcript after reconnecting.
+Continuations keep the original format. If the original connection is gone, the
+proxy returns `previous_response_not_found`. Send the full transcript to resume.
 For HTTP-only networks set `supports_websockets = false`.
 
 A terminal socket error uses outer status 400 to discourage client retries.

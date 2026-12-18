@@ -45,12 +45,15 @@ for providers that support it. Codex is the only registered inference provider.
 
 ## Native Responses
 
-- Resolve the [route](reference/configuration.md#model-routing) once. Apply model
-  and tier, set `stream: true` and `store: false`, and strip client metadata and credentials.
+- Resolve the [route](reference/configuration.md#model-routing) once. Apply the
+  model and fill in an absent tier from its suffix. Set `stream: true` and
+  `store: false`, and strip client metadata and credentials.
 - Preserve tool declarations. Detect Lite from `additional_tools` or an empty
   warmup's protocol hint. Continuations inherit the socket format.
 - Bind each continuation to its socket, last completed ID, requested and canonical
   models, account and login generation. Keep no server-side transcript.
+- One idle reader per client socket handles upstream control frames and heartbeats.
+  Retire failed sockets before dispatch. Only full requests can reconnect.
 - Delay public handshakes until output, filter private metadata and reconcile
   terminal items. Verify encrypted reasoning against account, generation, model and item ID.
 - Follow [recovery limits](reference/configuration.md#recovery). Disconnect cancels

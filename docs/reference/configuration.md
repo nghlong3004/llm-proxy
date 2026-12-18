@@ -45,8 +45,9 @@ An unregistered Claude ID requires a matching alias. For example,
 Missing mappings and unknown IDs return HTTP 400. Responses keep the requested
 model ID. `/v1/models` lists local registrations and configured aliases.
 
-- `-fast` selects `priority` and `-ultrafast` selects `ultrafast`. A client
-  `service_tier` must match the route.
+- `-fast` supplies `priority` and `-ultrafast` supplies `ultrafast` when
+  `service_tier` is absent. Native Responses forwards an explicit value
+  unchanged for the provider to validate.
 - `[models."MODEL_ID"]` registers a model. Optional `provider` overrides
   `default_provider`. An exact policy takes precedence over the base model policy.
 - `search_model` in that table selects the Messages hosted search model.
@@ -83,6 +84,7 @@ grep -F 'REQUEST_ID' "$HOME/.local/state/llm-proxy/logs/proxy.jsonl"
 | `request_validation_failed` | `stage`, `error.code`, `error.message`, `error.field`, `error.received` and `error.supported`. Indices start at zero. |
 | `upstream_attempt` | Requested and routed models, endpoint and Responses format |
 | `upstream_response_headers` | HTTP status and time to headers for each send |
+| `upstream_websocket_idle_closed` | Why a socket was retired between turns, such as `peer_closed`, `connection_lost` or `pong_timeout` |
 | `request_failed` | `upstream_status`, `upstream_parameter` and whether output was `committed`. A stream can fail after HTTP 200. |
 
 Failures have top-level fields. Other events use `fields`. Terminal `elapsed_ms`

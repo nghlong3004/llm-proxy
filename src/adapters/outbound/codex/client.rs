@@ -477,14 +477,14 @@ impl Provider for Codex {
     }
     fn validate_request(
         &self,
-        request: &GenerationRequest,
+        _request: &GenerationRequest,
         route: &RequestRoute,
     ) -> Result<(), ProxyError> {
         if route.provider != "codex" || !matches!(route.options, RouteOptions::Codex(_)) {
             return Err(ProxyError::invalid("Codex route provider/options mismatch")
                 .with_code("invalid_request_route"));
         }
-        native_request::validate(request, route)
+        Ok(())
     }
     fn generate(
         &self,

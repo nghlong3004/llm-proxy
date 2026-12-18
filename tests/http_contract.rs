@@ -1173,3 +1173,100 @@ async fn websocket_warmup_and_continuation_are_local_to_one_connection_and_model
     upstream_server.abort();
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires loopback sockets"]
+async fn idle_websocket_answers_pings_and_reconnects_only_for_full_input() {
+    use futures_util::{SinkExt, StreamExt};
+    use llm_proxy::{
+        adapters::inbound::http::router, bootstrap, ports::llm_provider::ProviderRegistry,
+    };
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        codex_endpoint: format!("http://{}/responses", listener.local_addr().unwrap()),
+        ..Config::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.login("a", credential("a", u64::MAX)).unwrap();
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(
+        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+    ));
+    let (url, server) = serve(router(bootstrap::http_state(store, config, providers))).await;
+    let endpoint = format!("{}/v1/responses", url.replace("http://", "ws://"));
+    let (mut client, _) = connect_async(endpoint).await.unwrap();
+    let full = json!({
+        "type": "response.create", "model": "gpt-5.5", "input": "fixture",
+        "service_tier": "future-tier"
+    });
+    let mut delta = full.clone();
+    delta["previous_response_id"] = json!("resp_idle");
+
+    timeout(Duration::from_secs(5), async {
+        for attempt in 0..3 {
+            client.send(Message::text(full.to_string())).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut upstream = accept_async(tcp).await.unwrap();
+            let frame = upstream.next().await.unwrap().unwrap();
+            let create: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(create["service_tier"], "future-tier");
+            assert!(create.get("previous_response_id").is_none());
+            if attempt == 2 {
+                // Losing the socket after a create must never replay that create.
+                upstream.close(None).await.unwrap();
+                let frame = client.next().await.unwrap().unwrap();
+                let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(error["status"], 400);
+                assert_eq!(error["error"]["status"], 502);
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("closed")
+                );
+                break;
+            }
+            let completed = json!({
+                "type": "response.completed", "response": {"id":"resp_idle","output":[]}
+            });
+            upstream
+                .send(Message::text(completed.to_string()))
+                .await
+                .unwrap();
+            loop {
+                let frame = client.next().await.unwrap().unwrap();
+                let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if event["type"] == "response.completed" {
+                    break;
+                }
+            }
+            upstream
+                .send(Message::Ping(Bytes::from_static(b"idle")))
+                .await
+                .unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap(),
+                Message::Pong(Bytes::from_static(b"idle"))
+            );
+            upstream.close(None).await.unwrap();
+            // Wait until the proxy observes the close before starting another turn.
+            assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
+            if attempt == 0 {
+                client.send(Message::text(delta.to_string())).await.unwrap();
+                let frame = client.next().await.unwrap().unwrap();
+                let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(error["error"]["code"], "previous_response_not_found");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

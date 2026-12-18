@@ -6,33 +6,6 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 
-pub(crate) fn validate(
-    request: &GenerationRequest,
-    route: &RequestRoute,
-) -> Result<(), ProxyError> {
-    let Some(native) = &request.transcript else {
-        return Ok(());
-    };
-    let RouteOptions::Codex(options) = &route.options else {
-        return Err(ProxyError::validation("Responses requires a Codex route"));
-    };
-    if let Some(tier) = native
-        .body
-        .get("service_tier")
-        .filter(|tier| !tier.is_null())
-        && options
-            .service_tier
-            .is_none_or(|configured| tier.as_str() != Some(configured.as_str()))
-    {
-        return Err(ProxyError::validation(
-            "Requested service_tier does not match the configured model route",
-        )
-        .at("service_tier")
-        .with_code("service_tier_route_conflict"));
-    }
-    Ok(())
-}
-
 pub(crate) fn encrypted_reasoning(native: &NativeRequest) -> bool {
     native
         .body
@@ -98,7 +71,6 @@ pub(crate) fn prepare(
                 key.as_str(),
                 "input"
                     | "client_metadata"
-                    | "service_tier"
                     | "model"
                     | "stream"
                     | "store"
@@ -121,7 +93,8 @@ pub(crate) fn prepare(
         body.insert("prompt_cache_key".into(), json!(session));
     }
     if let Some(tier) = options.service_tier {
-        body.insert("service_tier".into(), json!(tier.as_str()));
+        body.entry("service_tier")
+            .or_insert_with(|| json!(tier.as_str()));
     }
     Ok(Value::Object(body))
 }
@@ -256,7 +229,6 @@ mod tests {
         let config: Config = toml::from_str("[models.fixture-model]").unwrap();
         let route = config.resolve_route("fixture-model", None).unwrap();
         assert!(uses_lite(request.transcript.as_ref().unwrap()));
-        validate(&request, &route).unwrap();
         let body = prepare(
             &request,
             &route,
@@ -303,7 +275,6 @@ mod tests {
             "model":"client", "input":input, "tool_choice":"required", "tools":null,
             "reasoning":{"context":"current_turn"}, "client_metadata":{"private":"fixture"}
         }));
-        validate(&request, &route).unwrap();
         assert_eq!(
             prepare(&request, &route, "a", "changed", &signer, None)
                 .unwrap_err()
@@ -333,7 +304,6 @@ mod tests {
                 let value = json!({"model":model,"input":input,"stream":true,"store":false,
                     "future_field":{"flag":true},"max_output_tokens":800});
                 let request = request(value.clone());
-                validate(&request, &route).unwrap();
                 let actual = prepare(
                     &request,
                     &route,
@@ -349,29 +319,26 @@ mod tests {
     }
 
     #[test]
-    fn route_must_authorize_explicit_tier() {
-        let default = Config::default();
-        let basic = default.resolve_route("gpt-5.5", None).unwrap();
-        let fast = default.resolve_route("gpt-5.5-fast", None).unwrap();
-        let request =
-            request(json!({"model":"gpt-5.5-fast", "input":"prompt", "service_tier":"priority"}));
-        assert_eq!(
-            validate(&request, &basic).unwrap_err().code,
-            "service_tier_route_conflict"
-        );
-        validate(&request, &fast).unwrap();
-        let body = prepare(
-            &request,
-            &fast,
-            "a",
-            "g",
-            &ReasoningSigner::new([0; 32]),
-            None,
-        )
-        .unwrap();
-        assert_eq!(body["service_tier"], "priority");
-        assert_eq!(body["model"], "gpt-5.5");
-        assert_eq!(body["input"][0]["content"][0]["text"], "prompt");
+    fn client_tier_wins_and_suffixes_only_supply_missing_tiers() {
+        let config = Config::default();
+        let signer = ReasoningSigner::new([0; 32]);
+        for (model, explicit, expected) in [
+            ("gpt-5.5", Some("priority"), Some("priority")),
+            ("gpt-5.5-fast", Some("future-tier"), Some("future-tier")),
+            ("gpt-5.5-fast", None, Some("priority")),
+            ("gpt-5.5-ultrafast", None, Some("ultrafast")),
+            ("gpt-5.5", None, None),
+        ] {
+            let mut input = json!({"model": model, "input": "prompt"});
+            if let Some(tier) = explicit {
+                input["service_tier"] = json!(tier);
+            }
+            let route = config.resolve_route(model, None).unwrap();
+            let body = prepare(&request(input), &route, "a", "g", &signer, None).unwrap();
+            assert_eq!(body.get("service_tier"), expected.map(Value::from).as_ref());
+            assert_eq!(body["model"], "gpt-5.5");
+            assert_eq!(body["input"][0]["content"][0]["text"], "prompt");
+        }
     }
 
     #[test]
@@ -384,7 +351,6 @@ mod tests {
             let input = json!([{"type":"web_search_call", "id":"ws_fixture",
                 "action":{"type":"search","query":"test"}}]);
             let request = request(json!({"model":"client", "input":input, "tools":tools}));
-            validate(&request, &route).unwrap();
             assert!(!uses_lite(request.transcript.as_ref().unwrap()));
             let body = prepare(&request, &route, "a", "g", &signer, None).unwrap();
             assert_eq!(body["model"], "target");
