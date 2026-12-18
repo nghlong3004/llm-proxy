@@ -9,10 +9,13 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use llm_proxy::{
-    accounts::{Credential, Store},
     adapters::inbound::http::router,
+    adapters::outbound::accounts::Store,
     adapters::outbound::codex::client::Codex,
+    adapters::outbound::codex::config::CodexConfig,
+    config::Providers,
     config::{AutoReviewConfig, Config},
+    domain::account::Credential,
     ports::llm_provider::ProviderRegistry,
 };
 use serde_json::{Value, json};
@@ -73,7 +76,12 @@ async fn classifier_wire_uses_own_model_without_session_state_and_preserves_erro
         .unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
-        codex_endpoint: format!("http://{address}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("http://{address}/responses"),
+                ..Default::default()
+            },
+        },
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),
             model: Some("gpt-5.5-fast".into()),
@@ -82,7 +90,7 @@ async fn classifier_wire_uses_own_model_without_session_state_and_preserves_erro
     };
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(
-        Codex::new(store.clone(), Arc::new(config.clone())).unwrap(),
+        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
     ));
     let app = router(llm_proxy::bootstrap::http_state(
         store,
@@ -200,7 +208,12 @@ async fn native_default_with_codex_classifier_normalizes_fast_lane_on_actual_wir
     let config = Config {
         default_provider: "test-provider".into(),
         aliases: [("sonnet".into(), "claude-sonnet-4-6".into())].into(),
-        codex_endpoint: format!("http://{address}/responses"),
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("http://{address}/responses"),
+                ..Default::default()
+            },
+        },
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),
             model: Some("gpt-5.5-fast".into()),
@@ -209,10 +222,12 @@ async fn native_default_with_codex_classifier_normalizes_fast_lane_on_actual_wir
     };
     config.validate().unwrap();
     let mut providers = ProviderRegistry::default();
-    let auth =
-        llm_proxy::authentication::AuthClient::with_issuer(format!("http://{address}")).unwrap();
+    let auth = llm_proxy::adapters::outbound::codex::auth::AuthClient::with_issuer(format!(
+        "http://{address}"
+    ))
+    .unwrap();
     providers.register(Arc::new(
-        Codex::with_auth(store.clone(), Arc::new(config.clone()), auth).unwrap(),
+        Codex::with_auth(store.clone(), config.providers.codex.clone(), auth).unwrap(),
     ));
     let app = router(llm_proxy::bootstrap::http_state(
         store,

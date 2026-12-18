@@ -3,7 +3,7 @@
 //! random loopback port and no persisted config changes.
 use anyhow::{Context, Result, bail};
 use llm_proxy::{
-    accounts::Store, adapters::outbound::codex::client::Codex, config::Config,
+    adapters::outbound::accounts::Store, adapters::outbound::codex::client::Codex, config::Config,
     ports::llm_provider::ProviderRegistry,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     config.models.entry(model).or_default();
     config.validate()?;
     let provider_store = store.clone();
-    let provider_config = Arc::new(config.clone());
+    let provider_config = config.providers.codex.clone();
     let codex =
         tokio::task::spawn_blocking(move || Codex::new(provider_store, provider_config)).await??;
     let mut providers = ProviderRegistry::default();

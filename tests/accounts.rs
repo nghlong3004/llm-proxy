@@ -1,4 +1,7 @@
-use llm_proxy::accounts::{Credential, SelectionError, Store};
+use llm_proxy::{
+    adapters::outbound::accounts::Store,
+    domain::account::{Credential, SelectionError},
+};
 use std::collections::HashSet;
 
 fn credential(subject: &str, workspace: &str) -> Credential {
@@ -11,6 +14,16 @@ fn credential(subject: &str, workspace: &str) -> Credential {
         account_id: workspace.into(),
         generation: String::new(),
     }
+}
+
+#[test]
+fn login_requires_a_refresh_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut incomplete = credential("user", "workspace");
+    incomplete.refresh_token.clear();
+    assert!(store.login("personal", incomplete).is_err());
+    assert!(store.list().unwrap().accounts.is_empty());
 }
 
 #[test]
@@ -174,7 +187,7 @@ fn account_selection_is_scoped_to_provider_and_concurrent_adds_are_not_lost() {
 fn concurrent_logins_cannot_publish_the_same_name_across_providers() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let tickets = ["codex", "agy"].map(|provider| store.begin_login(provider).unwrap());
+    let tickets = ["codex", "other"].map(|provider| store.begin_login(provider).unwrap());
     let jobs = tickets.map(|ticket| {
         let store = store.clone();
         std::thread::spawn(move || store.finish_login(ticket, "shared", credential("a", "w")))

@@ -28,10 +28,7 @@ pub(super) fn table(report: &StatusReport, refresh: bool, now: u64) -> String {
         if !text.is_empty() {
             text.push('\n');
         }
-        let heading = match provider {
-            "claude-web" => "CLAUDE WEB".into(),
-            _ => terminal(provider).to_ascii_uppercase(),
-        };
+        let heading = terminal(provider).to_ascii_uppercase();
         text.push_str(&format!("{heading}\n"));
         accounts.sort_by_key(|account| !account.active);
 
@@ -244,7 +241,7 @@ pub(super) fn error_message(error: UsageError) -> &'static str {
         UsageError::ProviderMismatch => "Account thuộc provider khác.",
         UsageError::Storage => "Không đọc hoặc lưu được trạng thái account.",
         UsageError::Configuration => {
-            "Cấu hình dịch vụ account không hợp lệ. Kiểm tra codex_account_endpoint."
+            "Cấu hình dịch vụ account không hợp lệ. Kiểm tra providers.codex.account_endpoint."
         }
         UsageError::AccountChanged => {
             "Account đã bị xoá hoặc phiên đăng nhập đã thay đổi. Chạy lại status."
@@ -360,23 +357,21 @@ mod tests {
 
     #[test]
     fn distinguishes_unsupported_unknown_and_nonweekly_windows() {
-        let mut claude = account("claude-web", "cá nhân", true);
-        claude.usage = UsageData::unsupported();
+        let mut legacy = account("legacy", "cá nhân", true);
+        legacy.usage = UsageData::unsupported();
         let mut codex = account("codex", "công việc", true);
         codex.usage.windows = Metric::Known(vec![window("codex", 30 * DAY, 0.0, Some(10))]);
         codex.status = AccountStatus::QuotaExhausted { reset_at: 10 };
         let text = table(
             &StatusReport {
-                accounts: vec![codex, claude, account("agy", "khác", true)],
+                accounts: vec![codex, legacy, account("other", "khác", true)],
                 has_errors: false,
             },
             false,
             100,
         );
         assert!(
-            text.contains(
-                "CLAUDE WEB\n  * cá nhân [Sẵn sàng]\n    Provider không hỗ trợ xem quota"
-            )
+            text.contains("LEGACY\n  * cá nhân [Sẵn sàng]\n    Provider không hỗ trợ xem quota")
         );
         assert!(text.contains("Quota  Chưa có dữ liệu"));
         assert!(text.contains("Quota 30 ngày  Đã dùng 0%  Đã qua mốc reset"));

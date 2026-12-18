@@ -24,8 +24,21 @@ Account changes apply immediately.
 | `listen_address` | `127.0.0.1` | IP literal. Keep the unauthenticated listener on loopback. |
 | `listen_port` | `18765` | Port 1–65535 |
 | `log_level` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` |
-| `codex_endpoint` | `https://chatgpt.com/backend-api/codex/responses` | Inference URL, also used to derive hosted search |
-| `codex_account_endpoint` | `https://chatgpt.com/backend-api` | Usage and quota reset base URL |
+
+## Codex endpoints
+
+The entire section is optional. These are the defaults:
+
+```toml
+[providers.codex]
+endpoint = "https://chatgpt.com/backend-api/codex/responses"
+account_endpoint = "https://chatgpt.com/backend-api"
+```
+
+`endpoint` serves inference and determines the hosted search URL. `account_endpoint`
+serves account usage and quota resets. The loader still accepts the old top-level
+`codex_endpoint` and `codex_account_endpoint` keys without rewriting the file.
+Specifying the same setting in both formats is an error.
 
 **Only use trusted endpoints.** They receive account credentials. URLs require
 HTTPS except on loopback and must omit credentials, query and fragment.
@@ -35,15 +48,21 @@ HTTPS except on loopback and must omit credentials, query and fragment.
 The proxy strips a trailing `[1m]` and checks in order
 
 1. Exact `[aliases]` entry pointing directly to a model ID.
-2. Registered ID (built-in, `[models]` entry or alias target).
+2. Registered ID (`[models]` entry or alias target).
 3. Configured Claude family alias (`haiku`, `sonnet`, `opus`, `fable`).
 4. Recognized ID or alias with a service-tier suffix.
+5. A versioned GPT ID, for example `gpt-5.5` or `gpt-6.3-astra`.
 
-The proxy can start without a config file and serve built-in model IDs.
-An unregistered Claude ID requires a matching alias. For example,
-`claude-sonnet-4-6[1m]` uses `sonnet = "gpt-6.2-sol"` in `[aliases]`.
-Missing mappings and unknown IDs return HTTP 400. Responses keep the requested
-model ID. `/v1/models` lists local registrations and configured aliases.
+Direct GPT IDs work without a config file. They start with `gpt-` and a numeric
+version (optionally dot-separated), followed by optional hyphen-separated
+lowercase alphanumeric parts, up to 128 bytes total. This checks syntax only;
+Codex decides availability and account access. Register other IDs in `[models]`
+or as alias targets. Missing mappings and unrecognized IDs return HTTP 400.
+For example, `claude-sonnet-4-6[1m]` needs `sonnet = "gpt-6.2-sol"` in `[aliases]`
+unless registered explicitly. Responses keep the requested model ID.
+
+`GET /v1/models` lists `[models]` IDs, alias names and alias targets only. An
+empty catalog is valid and does not prevent direct GPT requests.
 
 - `-fast` supplies `priority` and `-ultrafast` supplies `ultrafast` when
   `service_tier` is absent. Native Responses forwards an explicit value
@@ -82,7 +101,8 @@ grep -F 'REQUEST_ID' "$HOME/.local/state/llm-proxy/logs/proxy.jsonl"
 | Event | What to check |
 | --- | --- |
 | `request_validation_failed` | `stage`, `error.code`, `error.message`, `error.field`, `error.received` and `error.supported`. Indices start at zero. |
-| `upstream_attempt` | Requested and routed models, endpoint and Responses format |
+| `request_route_selected` (debug) | Requested and routed model IDs when safe to log |
+| `upstream_attempt` | Provider, endpoint, transport and Responses format |
 | `upstream_response_headers` | HTTP status and time to headers for each send |
 | `upstream_websocket_idle_closed` | Why a socket was retired between turns, such as `peer_closed`, `connection_lost` or `pong_timeout` |
 | `request_failed` | `upstream_status`, `upstream_parameter` and whether output was `committed`. A stream can fail after HTTP 200. |

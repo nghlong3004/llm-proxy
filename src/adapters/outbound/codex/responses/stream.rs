@@ -358,7 +358,7 @@ impl NativeRelay {
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(200);
-        if let Some(error) = super::quota::classify(status, event, headers, crate::accounts::now())
+        if let Some(error) = super::quota::classify(status, event, headers, crate::domain::time::now())
             // The legacy classifier treats non-token incomplete terminals as generic failures.
             && !(ty == "response.incomplete" && error.kind == FailureKind::Upstream
                 && error.upstream_status == Some(200) && !reports_error)

@@ -1,18 +1,63 @@
 //! Explicit model registration and route precedence with synthetic providers.
 use llm_proxy::{
-    adapters::inbound::http::anthropic::Anthropic,
+    adapters::inbound::http::anthropic::Messages,
     application::request_routing::ConfiguredRequestRoutingPolicy,
     config::Config,
     domain::RequestPurpose,
-    ports::{protocol_adapter::ProtocolAdapter, request_routing::RequestRoutingPolicy},
+    ports::{
+        protocol_adapter::ProtocolAdapter,
+        request_routing::{RequestRoutingPolicy, RouteOptions, ServiceTier},
+    },
 };
 use serde_json::json;
-use std::sync::Arc;
 
-fn config(text: &str) -> Config {
+fn config(text: &str) -> ConfiguredRequestRoutingPolicy {
     let config: Config = toml::from_str(text).unwrap();
     config.validate().unwrap();
-    config
+    config.routing()
+}
+
+#[test]
+fn direct_gpt_models_do_not_populate_the_local_catalog() {
+    let routing = config("");
+    assert!(routing.catalog().is_empty());
+    for id in ["gpt-5.5", "gpt-6-luna", "gpt-99.1-future-preview"] {
+        let route = routing.resolve_route(id, None).unwrap();
+        assert_eq!(route.model, id);
+        assert_eq!(route.provider, "codex");
+    }
+    let direct = routing.resolve_route("gpt-99.1-future-fast", None).unwrap();
+    assert_eq!(direct.model, "gpt-99.1-future");
+    assert!(
+        matches!(direct.options, RouteOptions::Codex(options) if options.service_tier == Some(ServiceTier::Priority))
+    );
+    assert!(routing.catalog().is_empty());
+    for invalid in [
+        "gpt-",
+        "gpt-foo",
+        "gpt-5..1",
+        "gpt-5-",
+        "gpt-5/a",
+        "gpt-5 x",
+        "gpt-5--fast",
+        "unknown",
+    ] {
+        assert!(routing.recognize_model(invalid).is_err(), "{invalid}");
+    }
+    assert!(
+        routing
+            .recognize_model(&format!("gpt-5-{}", "x".repeat(128)))
+            .is_err()
+    );
+}
+
+#[test]
+fn catalog_only_lists_explicit_registrations_and_aliases() {
+    let routing = config("[aliases]\nquick = 'gpt-42'\n[models.custom]\n");
+    assert_eq!(
+        routing.catalog().into_iter().collect::<Vec<_>>(),
+        ["custom", "gpt-42", "quick"]
+    );
 }
 
 #[test]
@@ -29,8 +74,8 @@ fn native_claude_registration_and_explicit_family_alias_route_to_the_provider() 
         "claude-sonnet-4-6"
     );
     assert!(config.resolve_route("opus", None).is_err());
-    let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-    let request = Anthropic
+    let policy = config;
+    let request = Messages
         .decode(json!({
             "model":"sonnet", "messages":[{"role":"user","content":"synthetic"}]
         }))
@@ -47,8 +92,8 @@ fn explicit_review_route_overrides_model_policy_without_affecting_conversation()
          [auto_review]\nprovider = 'codex'\nmodel = 'gpt-6-luna'\n\
          [models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n",
     );
-    let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-    let mut request = Anthropic
+    let policy = config;
+    let mut request = Messages
         .decode(json!({
             "model":"sonnet", "messages":[{"role":"user","content":"synthetic"}]
         }))
@@ -67,8 +112,8 @@ fn review_without_provider_override_uses_its_own_model_policy() {
          [auto_review]\nmodel = 'claude-sonnet-4-6'\n\
          [models.'claude-sonnet-4-6']\nprovider = 'test-provider'\n",
     );
-    let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-    let mut request = Anthropic
+    let policy = config;
+    let mut request = Messages
         .decode(json!({
             "model":"opus", "messages":[{"role":"user","content":"synthetic"}]
         }))
@@ -86,18 +131,13 @@ fn provider_specific_suffixes_are_not_treated_as_codex_service_tiers() {
     );
     let native = config.resolve_route("native-fast", None).unwrap();
     assert_eq!(native.model, "native-fast");
-    assert_eq!(
-        native.options,
-        llm_proxy::ports::request_routing::RouteOptions::Standard
-    );
+    assert_eq!(native.options, RouteOptions::Standard);
     assert!(matches!(
         config.resolve_route("gpt-5.5-fast", None).unwrap().options,
-        llm_proxy::ports::request_routing::RouteOptions::Codex(
-            llm_proxy::ports::request_routing::CodexOptions {
-                service_tier: Some(llm_proxy::ports::request_routing::ServiceTier::Priority),
-                ..
-            }
-        )
+        RouteOptions::Codex(llm_proxy::ports::request_routing::CodexOptions {
+            service_tier: Some(ServiceTier::Priority),
+            ..
+        })
     ));
 }
 
@@ -128,8 +168,8 @@ fn exact_codex_lane_policy_overrides_a_native_default_provider() {
          [auto_review]\nmodel = 'sonnet'\n\
          [models.'gpt-5.5-fast']\nprovider = 'codex'\n",
     );
-    let policy = ConfiguredRequestRoutingPolicy::new(Arc::new(config));
-    let request = Anthropic
+    let policy = config;
+    let request = Messages
         .decode(json!({
             "model":"gpt-5.5-fast", "messages":[{"role":"user","content":"synthetic"}]
         }))
@@ -139,7 +179,6 @@ fn exact_codex_lane_policy_overrides_a_native_default_provider() {
 
 #[test]
 fn review_override_normalizes_codex_lanes_after_alias_recognition_with_native_default() {
-    use llm_proxy::ports::request_routing::{RouteOptions, ServiceTier};
     let config = config(
         "default_provider='test-provider'\n[auto_review]\nprovider='codex'\nmodel='gpt-5.5-fast'\n[aliases]\nquick='gpt-5.5-ultrafast'\n",
     );
@@ -159,21 +198,6 @@ fn review_override_normalizes_codex_lanes_after_alias_recognition_with_native_de
         config.resolve_route("gpt-5.5-fast", None).unwrap().model,
         "gpt-5.5-fast"
     );
-}
-
-#[test]
-fn explicit_retired_inference_routes_are_rejected() {
-    for provider in ["agy", "claude-web"] {
-        for snippet in [
-            format!("default_provider = '{provider}'"),
-            format!("[models.retired]\nprovider = '{provider}'"),
-            format!("[auto_review]\nprovider = '{provider}'"),
-        ] {
-            let config: Config = toml::from_str(&snippet).unwrap();
-            let error = config.validate().unwrap_err();
-            assert!(format!("{error:#}").contains("was removed; use Codex"));
-        }
-    }
 }
 
 #[test]
@@ -223,7 +247,7 @@ fn aliases_resolve_exact_ids_before_family_and_keep_direct_targets() {
     assert!(config.recognize_model("claude-unknown-5").is_err());
     assert!(matches!(
         config.resolve_route("claude-sonnet-5-5", None).unwrap().options,
-        llm_proxy::ports::request_routing::RouteOptions::Codex(options) if options.search_model == "gpt-6.2-sol"
+        RouteOptions::Codex(options) if options.search_model == "gpt-6.2-sol"
     ));
 }
 

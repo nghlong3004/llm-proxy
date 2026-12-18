@@ -26,6 +26,7 @@ fn inner_layers_never_import_concrete_adapters_bootstrap_or_http_libraries() {
                 "axum::",
                 "reqwest::",
                 "adapters::",
+                "crate::config::",
                 "bootstrap::",
                 "accounts::",
                 "std::fs::",
@@ -61,20 +62,15 @@ fn server_request_path_does_not_execute_commands() {
 
 #[test]
 fn oauth_lifecycle_and_provider_wire_flows_stay_separate() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/authentication");
-    let lifecycle = fs::read_to_string(root.join("oauth.rs")).unwrap();
-    for wire_detail in [
-        "auth.openai.com",
-        "oauth2.googleapis.com",
-        "deviceauth",
-        "code_challenge",
-    ] {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters/outbound/codex/auth");
+    let lifecycle = fs::read_to_string(root.join("mod.rs")).unwrap();
+    for wire_detail in ["auth.openai.com", "deviceauth", "code_challenge"] {
         assert!(
             !lifecycle.contains(wire_detail),
             "Shared OAuth lifecycle contains {wire_detail}"
         );
     }
-    for provider in ["codex.rs", "agy.rs"] {
+    for provider in ["grants.rs", "tokens.rs", "callback.rs"] {
         let source = fs::read_to_string(root.join(provider)).unwrap();
         for mutation in [
             "finish_refresh_for_generation(",
@@ -93,7 +89,14 @@ fn oauth_lifecycle_and_provider_wire_flows_stay_separate() {
 fn old_root_aliases_are_not_used_to_hide_adapters() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let exports = fs::read_to_string(root.join("src/lib.rs")).unwrap();
-    for old in ["cli", "protocols", "providers", "server"] {
+    for old in [
+        "cli",
+        "protocols",
+        "providers",
+        "server",
+        "accounts",
+        "authentication",
+    ] {
         assert!(!root.join("src").join(old).exists());
         assert!(!exports.contains(&format!("pub mod {old};")));
     }
@@ -101,4 +104,19 @@ fn old_root_aliases_are_not_used_to_hide_adapters() {
     assert!(!inbound.contains("AuthClient"));
     assert!(!inbound.contains("Codex::"));
     assert!(!inbound.contains("axum::"));
+}
+
+#[test]
+fn inbound_adapters_do_not_import_outbound_implementations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters/inbound");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        assert!(
+            !source.contains("outbound::"),
+            "{} imports an outbound adapter",
+            file.display()
+        );
+    }
 }

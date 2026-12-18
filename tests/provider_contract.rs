@@ -1,12 +1,12 @@
 //! Golden requests produced by the real upstream translator, not by our mock.
 use llm_proxy::{
-    accounts::Credential,
-    adapters::inbound::http::anthropic::Anthropic,
+    adapters::inbound::http::anthropic::Messages,
     adapters::outbound::codex::{
         client::headers, messages::request::translate, reasoning::ReasoningSigner,
     },
     config::Config,
     domain::RequestContext,
+    domain::account::Credential,
     ports::protocol_adapter::ProtocolAdapter,
 };
 use serde_json::{Value, json};
@@ -15,14 +15,14 @@ fn fixtures() -> Vec<Value> {
     serde_json::from_str(include_str!("fixtures/codex/raine-contract.json")).unwrap()
 }
 fn compare_case(case: &Value) {
-    let request = Anthropic.decode(case["input"].clone()).unwrap();
+    let request = Messages.decode(case["input"].clone()).unwrap();
     let config = Config {
         aliases: [("sonnet".into(), case["model"].as_str().unwrap().into())].into(),
         ..Default::default()
     };
     let actual = translate(
         &request,
-        &config.resolve_route("sonnet", None).unwrap(),
+        &config.routing().resolve_route("sonnet", None).unwrap(),
         "mock-account",
         "mock-generation",
         &ReasoningSigner::new([0; 32]),

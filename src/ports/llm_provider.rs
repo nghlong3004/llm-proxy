@@ -159,7 +159,7 @@ impl ProviderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RecoveryConfig;
+    use crate::application::RecoveryConfig;
     use std::time::Duration;
 
     #[test]

@@ -6,9 +6,10 @@ use futures_util::{StreamExt, future::BoxFuture};
 use http_body_util::BodyExt;
 use llm_proxy::domain::account::AccountIdentity;
 use llm_proxy::{
-    accounts::{Credential, Store},
     adapters::inbound::http::router,
+    adapters::outbound::accounts::Store,
     config::Config,
+    domain::account::Credential,
     domain::error::{FailureKind, ProxyError},
     domain::*,
     ports::llm_provider::{Provider, ProviderRegistry},
@@ -231,7 +232,7 @@ async fn hard_quota_switches_but_generic_429_does_not() {
     let quota = ProxyError::new(
         429,
         FailureKind::Quota {
-            reset_at: llm_proxy::accounts::now() + 60,
+            reset_at: llm_proxy::domain::time::now() + 60,
         },
         "quota",
     );
@@ -324,7 +325,7 @@ async fn quota_after_start_does_not_replay_or_emit_success() {
                     Err(ProxyError::new(
                         429,
                         FailureKind::Quota {
-                            reset_at: llm_proxy::accounts::now() + 60,
+                            reset_at: llm_proxy::domain::time::now() + 60,
                         },
                         "quota",
                     )),
@@ -367,7 +368,7 @@ async fn known_all_quota_and_empty_pool_are_http_errors() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     let a = store.login("a", credential("a")).unwrap();
-    let time = llm_proxy::accounts::now();
+    let time = llm_proxy::domain::time::now();
     store
         .mark_quota_at(&a.id, &a.generation, time + 60, time)
         .unwrap();
@@ -497,7 +498,7 @@ async fn concurrent_relogin_reselects_without_marking_new_generation_exhausted()
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         store.list().unwrap().accounts[0].status,
-        llm_proxy::accounts::AccountStatus::Available
+        llm_proxy::domain::account::AccountStatus::Available
     );
 }
 

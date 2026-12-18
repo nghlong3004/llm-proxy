@@ -1,16 +1,15 @@
 //! Composition root for concrete adapters and the proxy process lifecycle.
 use crate::{
-    accounts::{Account, Registry, Store},
     adapters::{
-        inbound::http::{AppState, anthropic::Anthropic, responses::Responses, router},
+        inbound::http::{AppState, anthropic::Messages, openai::Responses, router},
         outbound::{
-            account_usage::UnsupportedAccountUsage,
-            codex::{CodexTokenEstimator, client::Codex},
+            accounts::{Registry, Store},
+            codex::{CodexTokenEstimator, auth::AuthClient, client::Codex},
         },
     },
     application::{Application, account_commands},
-    authentication::{AuthClient, claude_web::ClaudeWebAuth},
     config::{self, Config},
+    domain::account::AccountSnapshot,
     ports::llm_provider::ProviderRegistry,
 };
 use anyhow::{Context, Result};
@@ -35,56 +34,14 @@ pub async fn list_accounts(store: Store) -> Result<Registry> {
     tokio::task::spawn_blocking(move || store.list()).await?
 }
 
-pub async fn login(store: Store, name: String, method: LoginMethod) -> Result<Account> {
-    login_provider(store, "codex".into(), name, method).await
-}
-
-pub async fn login_provider(
-    store: Store,
-    provider: String,
-    name: String,
-    method: LoginMethod,
-) -> Result<Account> {
-    anyhow::ensure!(
-        matches!(provider.as_str(), "codex" | "agy"),
-        "Unsupported login provider; available: codex, agy"
-    );
-    anyhow::ensure!(
-        provider != "agy" || matches!(method, LoginMethod::Browser),
-        "Antigravity does not support device-code login; use accounts add agy --name NAME"
-    );
-    let agy = provider == "agy";
-    let state_dir = store.root().to_owned();
-    account_commands::login_for(store, provider, name, async move {
-        if agy {
-            return AuthClient::agy_with_state_dir(&state_dir)?
-                .agy_browser_login()
-                .await;
-        }
-        let auth = AuthClient::new()?;
+pub async fn login(store: Store, name: String, method: LoginMethod) -> Result<AccountSnapshot> {
+    account_commands::login(store, "codex".into(), name, async move {
+        let auth = tokio::task::spawn_blocking(AuthClient::new).await??;
         match method {
             LoginMethod::Browser => auth.browser_login().await,
             LoginMethod::DeviceCode => auth.device_login().await,
         }
     })
-    .await
-}
-
-pub async fn login_claude_web(
-    store: Store,
-    name: String,
-    session: String,
-    organization: Option<uuid::Uuid>,
-) -> Result<Account> {
-    account_commands::login_for(
-        store,
-        config::CLAUDE_WEB_PROVIDER.into(),
-        name,
-        async move {
-            let client = tokio::task::spawn_blocking(ClaudeWebAuth::new).await??;
-            Ok(client.authenticate(session, organization).await?)
-        },
-    )
     .await
 }
 
@@ -104,10 +61,16 @@ async fn account_usage_service(
         tokio::task::spawn_blocking(move || {
             let config =
                 Config::load(client_store.root()).map_err(|_| UsageError::Configuration)?;
-            config::validate_endpoint(&config.codex_account_endpoint)
-                .map_err(|_| UsageError::Configuration)?;
+            crate::adapters::outbound::http::validate_endpoint(
+                &config.providers.codex.account_endpoint,
+            )
+            .map_err(|_| UsageError::Configuration)?;
             let auth = AuthClient::new().map_err(|_| UsageError::Configuration)?;
-            CodexAccountUsage::with_auth(client_store, config.codex_account_endpoint, auth)
+            CodexAccountUsage::with_auth(
+                client_store,
+                config.providers.codex.account_endpoint,
+                auth,
+            )
         })
         .await
         .map_err(|_| UsageError::Configuration)??
@@ -116,11 +79,7 @@ async fn account_usage_service(
     };
     Ok(AccountUsageService::new(
         store,
-        vec![
-            Arc::new(implementation),
-            Arc::new(UnsupportedAccountUsage("agy")),
-            Arc::new(UnsupportedAccountUsage(config::CLAUDE_WEB_PROVIDER)),
-        ],
+        vec![Arc::new(implementation)],
     ))
 }
 
@@ -166,9 +125,29 @@ pub async fn reset_quota(
     result
 }
 
+impl Config {
+    /// Compose pure routing rules without creating a client or opening the account store.
+    pub fn routing(&self) -> crate::application::request_routing::ConfiguredRequestRoutingPolicy {
+        crate::application::request_routing::ConfiguredRequestRoutingPolicy {
+            default_provider: self.default_provider.clone(),
+            aliases: self.aliases.clone(),
+            models: self.models.clone(),
+            review_model: self.auto_review.model.clone(),
+            review_provider: self.auto_review.provider.clone(),
+            rules: &[crate::adapters::outbound::codex::models::RULES],
+        }
+    }
+}
+
 pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> AppState {
-    let application = Application::new(store, config, providers, Arc::new(CodexTokenEstimator));
-    AppState::new(application, Arc::new(Anthropic)).with_responses(Arc::new(Responses))
+    let application = Application::new(
+        store,
+        config.routing(),
+        config.recovery,
+        providers,
+        Arc::new(CodexTokenEstimator),
+    );
+    AppState::new(application, Arc::new(Messages), Arc::new(Responses))
 }
 
 pub async fn serve(
@@ -204,7 +183,7 @@ pub async fn serve(
             .await??;
     let mut providers = ProviderRegistry::default();
     let provider_store = store.clone();
-    let provider_config = Arc::new(config.clone());
+    let provider_config = config.providers.codex.clone();
     let codex =
         tokio::task::spawn_blocking(move || Codex::new(provider_store, provider_config)).await??;
     providers.register(Arc::new(codex));
@@ -228,7 +207,7 @@ pub async fn serve(
     tracing::info!(
         listen_address = %address.ip(),
         listen_port = address.port(),
-        provider = %state.application.config.default_provider,
+        provider = %state.application.routing.default_provider,
         event = "proxy_started"
     );
     let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {

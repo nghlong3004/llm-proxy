@@ -329,27 +329,25 @@ fn invalid_reset_account_id_is_rejected_before_opening_state() {
 fn status_known_empty_provider_has_no_fake_rows_and_ignores_invalid_model_config() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), "not = [valid TOML").unwrap();
-    for provider in ["codex", "claude-web"] {
-        let output = cli(&[
-            "--state-dir",
-            dir.path().to_str().unwrap(),
-            "accounts",
-            "status",
-            provider,
-            "--output-format",
-            "json",
-        ]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"accounts": [], "has_errors": false})
-        );
-    }
+    let output = cli(&[
+        "--state-dir",
+        dir.path().to_str().unwrap(),
+        "accounts",
+        "status",
+        "codex",
+        "--output-format",
+        "json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"accounts": [], "has_errors": false})
+    );
     assert!(!dir.path().join("logs").exists());
     assert!(!dir.path().join("reasoning.key").exists());
 }
@@ -635,7 +633,7 @@ fn remove_accepts_unique_eight_character_prefix() {
 
 #[test]
 fn accounts_can_be_renamed_selected_and_removed_by_name() {
-    use llm_proxy::accounts::{Credential, Store};
+    use llm_proxy::{adapters::outbound::accounts::Store, domain::account::Credential};
 
     let dir = tempfile::tempdir().unwrap();
     let server_store = Store::open(dir.path()).unwrap();
@@ -653,8 +651,8 @@ fn accounts_can_be_renamed_selected_and_removed_by_name() {
         .login("personal", credential("personal"))
         .unwrap();
     let work = server_store.login("work", credential("work")).unwrap();
-    let agy = server_store
-        .login_for("agy", "google", credential("google"))
+    let other = server_store
+        .login_for("other", "other", credential("other"))
         .unwrap();
 
     let accounts = |args: &[&str]| {
@@ -662,7 +660,7 @@ fn accounts_can_be_renamed_selected_and_removed_by_name() {
         command.extend_from_slice(args);
         cli(&command)
     };
-    let duplicate = accounts(&["rename", "work", "google"]);
+    let duplicate = accounts(&["rename", "work", &other.name]);
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already in use"));
 
@@ -680,7 +678,7 @@ fn accounts_can_be_renamed_selected_and_removed_by_name() {
     assert!(!accounts(&["use", "work"]).status.success());
     let saved = Store::open(dir.path()).unwrap().list().unwrap();
     assert_eq!(saved.active["codex"], work.id);
-    assert_eq!(saved.active["agy"], agy.id);
+    assert_eq!(saved.active["other"], other.id);
     let status = accounts(&["status", "codex"]);
     assert!(status.status.success());
     let status = String::from_utf8(status.stdout).unwrap();
@@ -811,7 +809,7 @@ fn example_config_and_codex_endpoint_remain_valid_after_rust_module_renames() {
     config.validate().unwrap();
     assert_eq!(config.default_provider, "codex");
     assert_eq!(
-        config.codex_endpoint,
+        config.providers.codex.endpoint,
         "https://chatgpt.com/backend-api/codex/responses"
     );
 }

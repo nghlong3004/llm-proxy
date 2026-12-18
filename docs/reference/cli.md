@@ -22,6 +22,9 @@ authentication. Run one server per state directory.
 llm-proxy accounts add codex --name personal --login-method device-code
 ```
 
+Codex is the only login provider. Claude Code connects through the Anthropic
+Messages endpoint using the same Codex accounts as Codex CLI.
+
 Browser login (default) uses `http://localhost:1455/auth/callback`.
 Use device code for Docker or headless login. Names are unique, case-sensitive
 and limited to 200 bytes. Renew with the same name, user and workspace.

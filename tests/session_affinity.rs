@@ -1,9 +1,10 @@
 //! Exercise Codex affinity through real state and a synthetic provider.
 use futures_util::{StreamExt, future::BoxFuture};
 use llm_proxy::{
-    accounts::{Credential, Store},
+    adapters::outbound::accounts::Store,
     application::Application,
     config::{Config, ModelPolicy},
+    domain::account::Credential,
     domain::{
         EventStream, GenerationEvent, GenerationRequest, NativeRequest, RequestContext,
         RequestPurpose, StopReason, ToolChoice, Usage,
@@ -104,7 +105,13 @@ impl Fixture {
         };
         let mut providers = ProviderRegistry::default();
         providers.register(probe.clone());
-        let app = Application::new(store.clone(), config, providers, Arc::new(Estimator));
+        let app = Application::new(
+            store.clone(),
+            config.routing(),
+            config.recovery,
+            providers,
+            Arc::new(Estimator),
+        );
         Self {
             _temp: temp,
             store,

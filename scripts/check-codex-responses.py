@@ -570,8 +570,9 @@ def run(binary, codex, timeout, code_mode, websocket):
                     install_account(state)
                     private_write(state / "config.toml", f'''default_provider = "codex"
 listen_address = "127.0.0.1"
-codex_endpoint = "{base}/responses"
-codex_account_endpoint = "{base}"
+[providers.codex]
+endpoint = "{base}/responses"
+account_endpoint = "{base}"
 ''')
                     with socket.socket() as probe:
                         probe.bind(("127.0.0.1", 0))

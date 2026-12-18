@@ -7,9 +7,10 @@ use futures_util::{StreamExt, future::BoxFuture};
 use http_body_util::BodyExt;
 use llm_proxy::domain::account::AccountIdentity;
 use llm_proxy::{
-    accounts::{Credential, Store},
     adapters::inbound::http::router,
+    adapters::outbound::accounts::Store,
     config::Config,
+    domain::account::Credential,
     domain::error::ProxyError,
     domain::*,
     ports::llm_provider::{Provider, ProviderRegistry},
@@ -120,7 +121,7 @@ async fn protocol_adapter_and_provider_strategy_can_be_replaced_independently() 
     let mut providers = ProviderRegistry::default();
     providers.register(Arc::new(EchoBackend));
     let mut state = llm_proxy::bootstrap::http_state(store, config, providers);
-    state.protocol = Arc::new(MinimalProtocol);
+    state.messages = Arc::new(MinimalProtocol);
     let response = router(state)
         .oneshot(
             Request::post("/v1/messages")
@@ -144,7 +145,7 @@ async fn replacement_ingress_owns_decode_error_shape() {
     let store = Store::open(dir.path()).unwrap();
     let mut state =
         llm_proxy::bootstrap::http_state(store, Config::default(), ProviderRegistry::default());
-    state.protocol = Arc::new(MinimalProtocol);
+    state.messages = Arc::new(MinimalProtocol);
     let response = router(state)
         .oneshot(
             Request::post("/v1/messages")
@@ -207,7 +208,7 @@ async fn replacement_ingress_owns_stream_error_shape() {
         },
         registry,
     );
-    state.protocol = Arc::new(MinimalProtocol);
+    state.messages = Arc::new(MinimalProtocol);
     let response = router(state)
         .oneshot(
             Request::post("/v1/messages")

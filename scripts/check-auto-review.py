@@ -258,7 +258,8 @@ def run(binary, claude, timeout):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         config = state / "config.toml"
         config.write_text(
-            f'codex_endpoint = "http://127.0.0.1:{mock.server_port}/responses"\n'
+            '[providers.codex]\n'
+            f'endpoint = "http://127.0.0.1:{mock.server_port}/responses"\n'
             '[aliases]\nsonnet = "gpt-6.1-sol"\n[auto_review]\nprovider = "codex"\nmodel = "gpt-5.5"\n'
         )
         config.chmod(0o600)

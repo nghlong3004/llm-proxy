@@ -6,8 +6,8 @@
   main help. Use `kebab-case` flags, `snake_case` TOML keys and enums for finite
   choices. Preserve provider wire spelling. [CLI and configuration](reference/configuration.md)
 - Render account status JSON from the public DTO. Keep unknown, unsupported and
-  zero distinct. Keep built-in defaults in `config.rs` and keep the three
-  [configuration examples](installation.md#configuration-examples) in sync.
+  zero distinct. Keep listener defaults in `src/config.rs` and provider defaults in
+  the provider's `config.rs`. Keep the three [configuration examples](installation.md#configuration-examples) in sync.
 - Use the repository ports and `spawn_blocking` for synchronous persistence.
   Retain admission and reset guards until blocking work completes. The application
   owns routing and captures the route before account selection. [Architecture](architecture.md)
@@ -39,6 +39,12 @@ spend account quota and require explicit authorization.
 Account lifecycle constraints reference `kapybara-org/zerosub`. Keep fixture
 regeneration instructions and license notices with the source.
 [Fixture contracts](../tests/fixtures/codex/README.md) · [License attribution](../LICENSE)
+
+Historical protocol references for the removed login adapters: Antigravity used
+`NoeFabris/opencode-antigravity-auth` at `821f824440b2b7c9ffe96bbdfad9d5cdead2f1de`
+and `badrisnarayanan/antigravity-claude-proxy` at `7c672fdc6fa62fcd50e8f75df5644dad6a63c2dc`
+(MIT). Claude Web referenced `Xerxes-2/clewdr` at
+`14824f4eae60cedb76f06ee8a235e94d87712f04` (AGPL-3.0).
 
 Codex request/header fixtures and schema rules follow the MIT-licensed
 `raine/claude-code-proxy` revision `fe107180f7a69c6d63dd4421a6567cf641c1f103`.

@@ -1,10 +1,10 @@
-use llm_proxy::adapters::outbound::codex::{quota::classify, sse::Decoder};
+use llm_proxy::adapters::outbound::{codex::quota::classify, http::SseDecoder};
 use serde_json::json;
 
 #[test]
 fn sse_handles_every_byte_fragment_including_utf8_crlf_and_multiline_data() {
     let bytes = "event: delta\r\ndata: {\"type\":\"text\",\r\ndata: \"text\":\"Tiếng Việt 🦀\"}\r\n\r\n:data comment\n\ndata: [DONE]\n\n".as_bytes();
-    let mut decoder = Decoder::default();
+    let mut decoder = SseDecoder::default();
     let mut events = vec![];
     for byte in bytes {
         events.extend(decoder.push(&[*byte]).unwrap());
@@ -14,7 +14,7 @@ fn sse_handles_every_byte_fragment_including_utf8_crlf_and_multiline_data() {
 }
 #[test]
 fn partial_stream_frame_is_an_error_not_success() {
-    let mut decoder = Decoder::default();
+    let mut decoder = SseDecoder::default();
     decoder
         .push(b"data: {\"type\":\"response.completed\"}")
         .unwrap();

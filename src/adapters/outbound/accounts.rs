@@ -1,7 +1,10 @@
 //! Private, atomic account storage shared by CLI and server processes.
-use super::{Account, AccountStatus, Credential, LoginTicket, SelectionError, now};
 use crate::domain::account_usage::{
     ResetAttempt, ResetAttemptState, UsageObservation, UsageSource,
+};
+use crate::domain::{
+    account::{AccountSnapshot as Account, AccountStatus, Credential, LoginTicket, SelectionError},
+    time::now,
 };
 use crate::{
     domain::account::{AccountCatalog, AccountIdentity, AccountSelector, validate_name},
@@ -203,8 +206,7 @@ impl Store {
         if credential.subject.is_empty()
             || credential.account_id.is_empty()
             || credential.access_token.is_empty()
-            || (provider != crate::config::CLAUDE_WEB_PROVIDER
-                && credential.refresh_token.is_empty())
+            || credential.refresh_token.is_empty()
         {
             bail!("Incomplete account credential");
         }

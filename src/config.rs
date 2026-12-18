@@ -1,37 +1,21 @@
-//! Configuration and explicit model routing, independent of account selection.
-use crate::ports::request_routing::{CodexOptions, RequestRoute, RouteOptions, ServiceTier};
+//! File configuration. Routing and provider-specific model rules live outside the parser.
+use crate::adapters::outbound::codex::config::{
+    CodexConfig, DEFAULT_REVIEW_MODEL, normalize_provider_keys,
+};
+pub use crate::application::{RecoveryConfig, request_routing::ModelPolicy};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
-pub const DEFAULT_CODEX_EFFORT: crate::domain::ReasoningEffort =
-    crate::domain::ReasoningEffort::Medium;
-pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
-pub const CODEX_ACCOUNT_ENDPOINT: &str = "https://chatgpt.com/backend-api";
-pub const CLAUDE_WEB_PROVIDER: &str = "claude-web";
-pub const BUILTIN_MODELS: &[&str] = &[
-    "gpt-5.2",
-    "gpt-5.3-codex",
-    "gpt-5.3-codex-spark",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-];
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Providers {
+    pub codex: CodexConfig,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -43,8 +27,7 @@ pub struct Config {
     pub listen_address: IpAddr,
     #[serde(alias = "port")]
     pub listen_port: u16,
-    pub codex_endpoint: String,
-    pub codex_account_endpoint: String,
+    pub providers: Providers,
     pub log_level: String,
     pub auto_review: AutoReviewConfig,
     pub recovery: RecoveryConfig,
@@ -57,15 +40,14 @@ impl Default for Config {
             models: BTreeMap::new(),
             listen_address: Ipv4Addr::LOCALHOST.into(),
             listen_port: 18765,
-            codex_endpoint: CODEX_ENDPOINT.into(),
-            codex_account_endpoint: CODEX_ACCOUNT_ENDPOINT.into(),
+            providers: Providers::default(),
             log_level: "info".into(),
             auto_review: AutoReviewConfig::default(),
             recovery: RecoveryConfig::default(),
         }
     }
 }
-/// Action-review routing defaults to Luna; the provider inherits the default route.
+/// The review provider inherits the default route unless overridden.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoReviewConfig {
@@ -76,65 +58,11 @@ impl Default for AutoReviewConfig {
     fn default() -> Self {
         Self {
             provider: None,
-            model: Some("gpt-6-luna".into()),
+            model: Some(DEFAULT_REVIEW_MODEL.into()),
         }
     }
 }
 
-/// Hard request bounds, separate from any per-provider timeout or idle limits.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RecoveryConfig {
-    pub max_account_selections: usize,
-    pub max_inference_dispatches: usize,
-    pub pre_output_timeout_seconds: u64,
-}
-
-impl RecoveryConfig {
-    const MAX_SELECTIONS: usize = 64;
-    const MAX_DISPATCHES: usize = 128;
-    const MAX_TIMEOUT_SECONDS: u64 = 3600;
-
-    fn validate(self) -> Result<()> {
-        if !(1..=Self::MAX_SELECTIONS).contains(&self.max_account_selections) {
-            bail!(
-                "recovery.max_account_selections must be 1–{}",
-                Self::MAX_SELECTIONS
-            );
-        }
-        if !(1..=Self::MAX_DISPATCHES).contains(&self.max_inference_dispatches) {
-            bail!(
-                "recovery.max_inference_dispatches must be 1–{}",
-                Self::MAX_DISPATCHES
-            );
-        }
-        if !(1..=Self::MAX_TIMEOUT_SECONDS).contains(&self.pre_output_timeout_seconds) {
-            bail!(
-                "recovery.pre_output_timeout_seconds must be 1–{}",
-                Self::MAX_TIMEOUT_SECONDS
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Default for RecoveryConfig {
-    fn default() -> Self {
-        Self {
-            max_account_selections: Self::MAX_SELECTIONS,
-            max_inference_dispatches: Self::MAX_DISPATCHES,
-            pre_output_timeout_seconds: 300,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ModelPolicy {
-    /// Outbound provider for this canonical model; otherwise inherits default_provider.
-    pub provider: Option<String>,
-    pub search_model: Option<String>,
-}
 impl Config {
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("config.toml");
@@ -142,6 +70,7 @@ impl Config {
             Ok(text) => {
                 let mut table: toml::Table =
                     toml::from_str(&text).context("Invalid config.toml")?;
+                normalize_provider_keys(&mut table)?;
                 if table.remove("default_model").is_some() {
                     eprintln!(
                         "WARN config.toml: default_model is ignored. Remove it and configure Claude families in [aliases]."
@@ -184,8 +113,7 @@ impl Config {
             .parse::<tracing::level_filters::LevelFilter>()
             .context("Invalid log_level; use off, error, warn, info, debug or trace")?;
         self.recovery.validate()?;
-        validate_endpoint(&self.codex_endpoint)?;
-        validate_endpoint(&self.codex_account_endpoint)?;
+        self.providers.codex.validate()?;
         validate_route_provider(&self.default_provider).context("Invalid default_provider")?;
         for (model, policy) in &self.models {
             if let Some(provider) = &policy.provider {
@@ -208,148 +136,21 @@ impl Config {
             if model.trim().is_empty() {
                 bail!("auto_review.model cannot be empty");
             }
-            self.resolve_route(model, self.auto_review.provider.as_deref())
+            self.routing()
+                .resolve_route(model, self.auto_review.provider.as_deref())
                 .context("Invalid auto_review.model")?;
         }
         Ok(())
     }
-    /// Recognize aliases and registered models without provider capability or account checks.
-    pub fn recognize_model(&self, requested: &str) -> Result<()> {
-        self.model_target(requested).map(|_| ())
-    }
-
-    fn model_target<'a>(&'a self, requested: &'a str) -> Result<Cow<'a, str>> {
-        let requested = requested.strip_suffix("[1m]").unwrap_or(requested);
-        let base = base_model(requested);
-        if let Some(target) = self.aliases.get(requested) {
-            Ok(Cow::Borrowed(target))
-        } else if self.is_registered(requested) {
-            Ok(Cow::Borrowed(requested))
-        } else if let Some(family) = claude_family(requested) {
-            self.aliases
-                .get(family)
-                .map(|target| Cow::Borrowed(target.as_str()))
-                .with_context(|| format!("Missing Claude model alias '{family}' in [aliases]"))
-        } else if base != requested
-            && let Some(target) = self.aliases.get(base)
-        {
-            let suffix = &requested[base.len()..];
-            Ok(Cow::Owned(format!("{}{suffix}", base_model(target))))
-        } else if base != requested && self.is_registered(base) {
-            Ok(Cow::Borrowed(requested))
-        } else {
-            bail!("Unknown model '{requested}'; use GET /v1/models or configure a model alias")
-        }
-    }
-
-    /// Only configured IDs and known model families with numeric versions are loggable.
-    pub(crate) fn diagnostic_model<'a>(&self, requested: &'a str) -> Option<&'a str> {
-        if requested.len() > 128 {
-            return None;
-        }
-        let id = requested.strip_suffix("[1m]").unwrap_or(requested);
-        let known = self.is_registered(id) || self.is_registered(base_model(id));
-        let family = claude_family(id).is_some_and(|family| {
-            id == family
-                || id
-                    .strip_prefix("claude-")
-                    .and_then(|s| s.strip_prefix(family))
-                    .and_then(|s| s.strip_prefix('-'))
-                    .is_some_and(|version| {
-                        version.split(['-', '.']).all(|part| {
-                            (1..=8).contains(&part.len())
-                                && part.bytes().all(|b| b.is_ascii_digit())
-                        })
-                    })
-        });
-        (known || family).then_some(requested)
-    }
-
-    fn is_registered(&self, id: &str) -> bool {
-        BUILTIN_MODELS.contains(&id)
-            || self.models.contains_key(id)
-            || self.aliases.contains_key(id)
-            || self.aliases.values().any(|target| target == id)
-    }
-
-    /// Resolve the final provider before applying provider-specific model normalization.
-    pub fn resolve_route(
-        &self,
-        requested: &str,
-        provider_override: Option<&str>,
-    ) -> Result<RequestRoute> {
-        let target = self.model_target(requested)?;
-        let target = target.as_ref();
-        let policy = self
-            .models
-            .get(target)
-            .or_else(|| self.models.get(base_model(target)));
-        let provider = provider_override
-            .or_else(|| policy.and_then(|policy| policy.provider.as_deref()))
-            .unwrap_or(&self.default_provider);
-        if provider.trim().is_empty() || target.trim().is_empty() {
-            bail!("Request route provider and model must not be empty");
-        }
-        if provider != "codex" {
-            return Ok(RequestRoute {
-                provider: provider.into(),
-                model: target.into(),
-                options: RouteOptions::Standard,
-            });
-        }
-        let (id, service_tier) = if let Some(id) = target.strip_suffix("-ultrafast") {
-            (id, Some(ServiceTier::Ultrafast))
-        } else if let Some(id) = target.strip_suffix("-fast") {
-            (id, Some(ServiceTier::Priority))
-        } else {
-            (target, None)
-        };
-        let options = CodexOptions {
-            service_tier,
-            search_model: policy
-                .and_then(|policy| policy.search_model.clone())
-                .unwrap_or_else(|| id.replace("-luna", "-sol")),
-        };
-        Ok(RequestRoute {
-            provider: provider.into(),
-            model: id.into(),
-            options: RouteOptions::Codex(options),
-        })
-    }
-    pub fn catalog(&self) -> BTreeSet<String> {
-        let mut models: BTreeSet<String> = BUILTIN_MODELS.iter().map(|s| (*s).into()).collect();
-        models.extend(self.aliases.keys().cloned());
-        models.extend(self.aliases.values().cloned());
-        models.extend(self.models.keys().cloned());
-        models
-    }
 }
+
 fn validate_route_provider(provider: &str) -> Result<()> {
     if provider.trim().is_empty() {
         bail!("Provider cannot be empty");
     }
-    if matches!(provider, "agy" | CLAUDE_WEB_PROVIDER) {
-        bail!("Inference provider '{provider}' was removed; use Codex");
-    }
     Ok(())
 }
 
-fn base_model(id: &str) -> &str {
-    id.strip_suffix("-ultrafast")
-        .or_else(|| id.strip_suffix("-fast"))
-        .unwrap_or(id)
-}
-fn claude_family(id: &str) -> Option<&'static str> {
-    ["haiku", "sonnet", "opus", "fable"]
-        .into_iter()
-        .find(|family| {
-            id == *family
-                || id
-                    .strip_prefix("claude-")
-                    .and_then(|suffix| suffix.split_once('-'))
-                    .is_some_and(|(head, _)| head == *family)
-        })
-}
 pub fn state_dir() -> Result<PathBuf> {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(state).join("llm-proxy"));
@@ -359,26 +160,54 @@ pub fn state_dir() -> Result<PathBuf> {
             .join(".local/state/llm-proxy"),
     )
 }
-pub fn validate_endpoint(endpoint: &str) -> Result<()> {
-    let url = url::Url::parse(endpoint).context("Invalid upstream URL")?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        bail!("Upstream URL cannot contain credentials, query or fragment");
-    }
-    let loopback = url
-        .host_str()
-        .is_some_and(|s| s == "localhost" || s == "127.0.0.1" || s == "[::1]");
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        bail!("Upstream URL must use HTTPS (HTTP is only permitted on loopback)");
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::request_routing::RouteOptions;
+
+    #[test]
+    fn old_endpoint_keys_load_without_rewriting_and_serialize_as_nested_settings() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("config.toml");
+        let text = "codex_endpoint = 'http://localhost:8123/responses'\ncodex_account_endpoint = 'https://example.org/accounts'";
+        std::fs::write(&path, text).unwrap();
+        let config = Config::load(state.path()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let nested = toml::to_string(&config).unwrap();
+        assert!(nested.contains("[providers.codex]"));
+        assert!(!nested.contains("codex_endpoint") && !nested.contains("codex_account_endpoint"));
+        let parsed: Config = toml::from_str(&nested).unwrap();
+        assert_eq!(
+            parsed.providers.codex.endpoint,
+            "http://localhost:8123/responses"
+        );
+        assert_eq!(
+            parsed.providers.codex.account_endpoint,
+            "https://example.org/accounts"
+        );
+    }
+
+    #[test]
+    fn ambiguous_unknown_and_unsafe_provider_settings_are_rejected() {
+        let state = tempfile::tempdir().unwrap();
+        for text in [
+            "codex_endpoint='https://a'\n[providers.codex]\nendpoint='https://b'",
+            "codex_account_endpoint='https://a'\n[providers.codex]\naccount_endpoint='https://b'",
+            "[providers.unknown]",
+            "[providers.codex]\nendpont='https://a'",
+            "[providers.codex]\nendpoint='http://example.org'",
+            "[providers.codex]\naccount_endpoint='https://user@example.org'",
+        ] {
+            std::fs::write(state.path().join("config.toml"), text).unwrap();
+            assert!(
+                Config::load(state.path())
+                    .and_then(|config| config.validate())
+                    .is_err(),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn recovery_config_defaults_and_rejects_unbounded_settings() {
@@ -416,6 +245,7 @@ mod tests {
         .unwrap();
         let config = Config::load(state.path()).unwrap();
         config.validate().unwrap();
+        let config = config.routing();
         let error = config
             .resolve_route("claude-sonnet-4-6[1m]", None)
             .unwrap_err();
@@ -444,7 +274,7 @@ mod tests {
         "#;
         std::fs::write(&path, text).unwrap();
         let config = Config::load(state.path()).unwrap();
-        let route = config.resolve_route("small", None).unwrap();
+        let route = config.routing().resolve_route("small", None).unwrap();
         assert_eq!(route.model, "custom");
         assert!(
             matches!(route.options, RouteOptions::Codex(options) if options.search_model == "search")

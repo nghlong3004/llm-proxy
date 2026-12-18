@@ -1,8 +1,15 @@
-//! Shared OAuth refresh admission, locking, generation-safe publication and shutdown.
-use super::agy::AgyEndpoints;
-use crate::accounts::{Credential, Store, now};
+//! Codex OAuth: refresh admission, generation-safe publication and shutdown.
+mod callback;
+mod grants;
+mod tokens;
+
+use crate::{
+    adapters::outbound::accounts::Store,
+    domain::{account::Credential, time::now},
+};
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
+pub use grants::{CLIENT_ID, ISSUER};
 use serde::de::DeserializeOwned;
 use std::{
     sync::{
@@ -17,23 +24,9 @@ use tokio::{
 };
 
 #[derive(Clone)]
-pub(super) enum Flavor {
-    Codex,
-    Agy(AgyEndpoints),
-}
-impl Flavor {
-    fn provider(&self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Agy(_) => "agy",
-        }
-    }
-}
-#[derive(Clone)]
 pub struct AuthClient {
-    pub(super) client: reqwest::Client,
-    pub(super) flavor: Flavor,
-    pub(super) issuer: String,
+    client: reqwest::Client,
+    issuer: String,
     refresh_tasks: Arc<Mutex<JoinSet<()>>>,
     refresh_admission: Arc<Semaphore>,
     closing: Arc<AtomicBool>,
@@ -55,14 +48,8 @@ impl From<anyhow::Error> for RefreshError {
     }
 }
 impl AuthClient {
-    pub(super) fn ensure_refresh_open(&self) -> Result<()> {
-        if self.closing.load(Ordering::Acquire) {
-            bail!("OAuth client is shutting down");
-        }
-        Ok(())
-    }
-
-    pub(super) fn with_flavor(issuer: String, flavor: Flavor) -> Result<Self> {
+    pub fn with_issuer(issuer: String) -> Result<Self> {
+        crate::adapters::outbound::http::validate_endpoint(&issuer)?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -70,7 +57,6 @@ impl AuthClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             issuer,
-            flavor,
             refresh_tasks: Arc::new(Mutex::new(JoinSet::new())),
             refresh_admission: Arc::new(Semaphore::new(64)),
             closing: Arc::new(AtomicBool::new(false)),
@@ -191,7 +177,7 @@ impl AuthClient {
         .ok_or(RefreshError::AccountChanged)?;
         // Check the leased provider, including the fresh-credential fast path: a
         // miswired client must never send another provider's credential upstream.
-        if current.account.provider != self.flavor.provider() {
+        if current.account.provider != "codex" {
             return Err(anyhow::anyhow!("OAuth client provider does not match account").into());
         }
         let current = current.credential;
@@ -207,11 +193,7 @@ impl AuthClient {
             return Ok(current);
         }
         tracing::debug!(account_id = id, event = "credential_refresh_started");
-        let refreshed = match &self.flavor {
-            Flavor::Codex => self.codex_refresh(&current).await,
-            Flavor::Agy(_) => self.agy_refresh(&current).await,
-        };
-        let refreshed = match refreshed {
+        let refreshed = match self.codex_refresh(&current).await {
             Ok(credential) => credential,
             Err(RefreshError::Revoked) => {
                 let s = store.clone();
@@ -262,7 +244,7 @@ impl AuthClient {
     }
 }
 
-pub(super) async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -279,7 +261,7 @@ pub(super) async fn read_json<T: DeserializeOwned>(response: reqwest::Response) 
 mod tests {
     use super::*;
 
-    fn account(store: &Store) -> crate::accounts::Account {
+    fn account(store: &Store) -> crate::domain::account::AccountSnapshot {
         store
             .login(
                 "synthetic",

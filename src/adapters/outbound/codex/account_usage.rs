@@ -2,10 +2,10 @@
 //!
 //! Wire fields follow openai/codex@ee344ca9458351a6ea102795fa73110ad3ede5dc,
 //! backend-client/src/{types.rs,client/rate_limit_resets.rs}. No spending/Reserve opt-in.
+use super::auth::{AuthClient, RefreshError};
 use crate::{
-    accounts::{Credential, Store},
-    authentication::{AuthClient, RefreshError},
-    domain::account::AccountIdentity,
+    adapters::outbound::accounts::Store,
+    domain::account::{AccountIdentity, Credential},
     domain::account_usage::{
         Metric, PrepaidCredits, ResetCredits, ResetDispatchError, ResetOutcome, UsageCapabilities,
         UsageData, UsageError, UsageRead, UsageWindow,
@@ -39,7 +39,8 @@ impl CodexAccountUsage {
     }
 
     pub fn with_auth(store: Store, endpoint: String, auth: AuthClient) -> Result<Self, UsageError> {
-        crate::config::validate_endpoint(&endpoint).map_err(|_| UsageError::Protocol)?;
+        crate::adapters::outbound::http::validate_endpoint(&endpoint)
+            .map_err(|_| UsageError::Protocol)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

@@ -1,7 +1,9 @@
 use futures_util::future::BoxFuture;
 use llm_proxy::{
-    accounts::{Account, AccountStatus, Credential, Store, now},
+    adapters::outbound::accounts::Store,
     application::account_usage::AccountUsageService,
+    domain::account::{AccountSnapshot as Account, AccountStatus, Credential},
+    domain::time::now,
     domain::{account::AccountIdentity, account_usage::*},
     ports::account_usage::AccountUsageProvider,
 };

@@ -1,6 +1,6 @@
 //! Allowlisted JSON compatibility and bounded, terminal-safe usage presentation.
 use crate::{
-    accounts::{AccountStatus, Registry},
+    domain::account::{AccountSnapshot, AccountStatus},
     domain::account_usage::{Metric, ResetOutcome, ResetReport},
 };
 use serde::Serialize;
@@ -111,9 +111,14 @@ struct LegacyAccount<'a> {
     usage: Option<&'a serde_json::Value>,
 }
 
-pub(super) fn legacy_json(registry: &Registry) -> serde_json::Result<String> {
-    let accounts = registry
-        .accounts
+pub(super) fn legacy_json(
+    version: u32,
+    active: &BTreeMap<String, String>,
+    accounts: &[AccountSnapshot],
+    operation_sequence: u64,
+    identity_operations: &BTreeMap<String, u64>,
+) -> serde_json::Result<String> {
+    let accounts = accounts
         .iter()
         .map(|account| LegacyAccount {
             provider: &account.provider,
@@ -127,11 +132,11 @@ pub(super) fn legacy_json(registry: &Registry) -> serde_json::Result<String> {
         })
         .collect();
     serde_json::to_string_pretty(&LegacyRegistry {
-        version: registry.version,
-        active: &registry.active,
+        version,
+        active,
         accounts,
-        operation_sequence: registry.operation_sequence,
-        identity_operations: &registry.identity_operations,
+        operation_sequence,
+        identity_operations,
     })
 }
 

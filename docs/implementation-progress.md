@@ -1,5 +1,17 @@
 # Current checkpoint
 
+The application resolves aliases, model policies and review overrides. Codex
+owns endpoint defaults, direct GPT ID recognition, tier suffixes and search model
+selection. The [nested provider settings](reference/configuration.md#codex-endpoints)
+are optional; legacy flat endpoint keys still load. The catalog lists configured
+models and aliases only, not every directly usable GPT ID.
+
+HTTP inbounds are grouped by protocol family: `anthropic/` owns Messages and
+counting, `openai/` owns Responses and its client WebSocket. The shared HTTP
+listener requires both adapters. Persistence and bounded HTTP/SSE framing are
+outbound adapters. Codex owns OAuth, translation and native relay. [Login](reference/cli.md#add-or-renew)
+is Codex-only. Startup checks configured providers against the provider registry.
+
 [Codex CLI](inbounds/codex-cli.md) relays native Responses over HTTP/SSE or
 WebSocket. Native requests preserve explicit `service_tier` values. Idle upstream
 sockets answer Pings and use a 30 s heartbeat with a 5 s Pong timeout. A lost
@@ -15,16 +27,10 @@ Serving requires no default model. Unmapped Claude families return HTTP 400.
 
 | Check | Result |
 | --- | --- |
-| Rust | PASS. Formatting, strict Clippy, 307 tests including ignored cases, release build |
-| Mock WebSocket | PASS. Idle Ping/Pong, silent peer timeout, stale continuation rejection, full reconnect, explicit tiers, sanitized close, network and protocol errors, single dispatch. |
-| Configuration | PASS. Three examples parsed. Both client examples match their source files byte for byte. |
-| Routing | PASS. Isolated release CLI and HTTP checks covered empty state, legacy TOML, sample aliases, versioned IDs, catalog and missing mappings. |
-| Native systemd | PASS. Installed the release binary and updated user unit, restarted and verified the running executable. Health reported ready with four usable accounts. The catalog listed all four aliases and Astra. |
-| Docker | PASS. Compose config, image build and isolated smoke including catalog, missing alias, state persistence and shutdown. |
-| Mock Codex CLI 0.179.0 | PASS. HTTP and WebSocket, Full and Lite, tools, search and stream failures |
-| Mock Claude Code 2.1.352 | PASS. Classifier 503 produced a confirmed tool denial and exit 1. No command ran. |
-| Resources | PASS. Synthetic 10 s run with one worker, saturation and a near-limit request. |
-| Live inference | WebSocket and tier fixes verified with isolated mocks. Native checks covered health and model registration. |
+| Rust | PASS. Formatting and strict Clippy across all targets and features. |
+| Tests and release build | PASS. 260 tests including ignored loopback contracts, locked offline release build. |
+| Release HTTP smoke | PASS. Empty, legacy and nested configurations on disposable loopback listeners. Catalog matched registrations, a new versioned GPT ID reached the empty account pool (503), malformed ID returned 400. |
+| Deployment and live checks | Not run for this refactor. No service or existing account state changed. |
 
 ## Follow-up
 

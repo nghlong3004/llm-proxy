@@ -1,11 +1,11 @@
 //! Shared generation request → Codex Responses wire format.
 //! Protocol rules follow raine/claude-code-proxy; see LICENSE and schema.rs.
+use super::super::config::DEFAULT_EFFORT;
 use super::{
     reasoning::ReasoningSigner,
     schema::{normalize_strict_json_schema, strip_tool_schema_patterns},
 };
 use crate::{
-    config::DEFAULT_CODEX_EFFORT,
     domain::error::ProxyError,
     domain::*,
     ports::request_routing::{RequestRoute, RouteOptions},
@@ -157,7 +157,7 @@ pub fn translate(
     if let Some(tier) = &model.service_tier {
         body["service_tier"] = json!(tier.as_str());
     }
-    let effort = request.effort.unwrap_or(DEFAULT_CODEX_EFFORT);
+    let effort = request.effort.unwrap_or(DEFAULT_EFFORT);
     let effort =
         if request.compact && !matches!(effort, ReasoningEffort::None | ReasoningEffort::Low) {
             ReasoningEffort::Low

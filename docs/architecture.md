@@ -27,11 +27,23 @@ its own tools. The proxy preserves full tool results and rejects oversized input
 | `domain/`, `ports/` | Core types, errors and interfaces |
 | `application/` | Routing, account selection, recovery, generation and quota operations |
 | `adapters/inbound/cli/` | Parse commands and format output |
-| `adapters/inbound/http/` | Admission, client protocols, streaming, buffering and cancellation |
-| `adapters/outbound/codex/` | Shared credentials, dispatch, usage and reasoning signatures |
-| `codex/messages/` | Translate Messages, tools, hosted search and token estimates |
+| `adapters/inbound/http/` | Shared admission, streaming, buffering, cancellation, models and health |
+| `http/anthropic/` | Anthropic Messages, action-review detection and token counting routes |
+| `http/openai/` | OpenAI Responses over HTTP/SSE and WebSocket, not Chat Completions |
+| `adapters/outbound/accounts.rs` | Private account storage, leases and cross-process locking |
+| `adapters/outbound/http.rs` | Bounded HTTP bodies and SSE framing |
+| `adapters/outbound/codex/` | Dispatch, account usage, quota detection and reasoning signatures |
+| `codex/config.rs` | Provider defaults, endpoint validation and legacy endpoint keys |
+| `codex/models.rs` | Direct GPT ID recognition, service tiers and hosted search defaults |
+| `codex/auth/` | Codex browser/device OAuth, token identity and refresh lifecycle |
+| `codex/messages/` | Translate the domain message model, tools, hosted search and token estimates |
 | `codex/responses/` | Relay native requests and public events, manage upstream sockets |
-| `accounts/`, `authentication/` | Persistence, leases, OAuth and credential refresh |
+
+Inbound modules own the client-facing routes and wire formats. Bootstrap supplies
+both protocol adapters to the same HTTP listener. Outbound modules are organized
+by dependency, not by client. The Codex adapter has two paths because translated
+messages need reconstruction while native Responses must preserve item IDs and
+socket continuations. Both share the same credentials and dispatch policy.
 
 Inner layers (`domain`, `application`, `ports`) never import adapters, bootstrap,
 Axum or reqwest. Move blocking work to `spawn_blocking` and hold permits until it finishes.
@@ -39,7 +51,10 @@ Axum or reqwest. Move blocking work to `spawn_blocking` and hold permits until i
 ## Adding an outbound provider
 
 Implement `Provider` under `adapters/outbound/<provider>/` and register it in
-`bootstrap`. Keep auth and wire formats there. Reject unsupported protocols
+`bootstrap`. Keep auth, endpoint defaults and wire formats in the provider.
+Expose typed settings under `[providers.<provider>]` and supply any `ModelRules`
+when composing the routing policy. The application sees routing data and recovery
+limits, not the file configuration or provider URLs. Reject unsupported protocols
 in `validate_request` before leasing an account. Implement `websocket_session`
 for providers that support it. Codex is the only registered inference provider.
 
