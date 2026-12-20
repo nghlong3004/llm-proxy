@@ -39,6 +39,7 @@ fn interleaved_tool_chunks_preserve_ids_and_buffered_arguments() {
     assert!(
         matches!(&output.content[0],Content::ToolCall {id,arguments,..} if id=="t1" && arguments["path"]=="file")
     );
+    assert_eq!(output.usage.input, 100);
     assert_eq!(output.usage.cached, 40);
     assert_eq!(output.usage.output, 20);
 }
@@ -67,6 +68,7 @@ fn terminal_only_output_is_preserved_and_max_tokens_is_normal_completion() {
     }
     let output = a.finish().unwrap();
     assert_eq!(output.reason, StopReason::MaxTokens);
+    assert_eq!(output.usage.input, 10);
     assert!(matches!(&output.content[0],Content::Text(s) if s=="partial"));
 }
 

@@ -9,13 +9,14 @@ use super::{
 };
 use crate::adapters::outbound::http::{Frame, SseDecoder, encode_bounded, read_bounded};
 use crate::{
-    adapters::outbound::accounts::Store,
+    adapters::outbound::{accounts::Store, token_estimator::LocalTokenEstimator},
     domain::account::{AccountIdentity, Credential},
     domain::error::{FailureKind, ProxyError},
     domain::time::now,
     domain::*,
     ports::llm_provider::{DispatchBudget, Provider},
     ports::request_routing::{RequestRoute, RouteOptions},
+    ports::token_estimator::TokenEstimator,
 };
 use axum::{
     body::Bytes,
@@ -139,7 +140,7 @@ impl Codex {
             let _permit = preparation;
             // Native usage comes from the backend; the Anthropic lane retains its local estimate.
             let estimated = if count_request.transcript.is_none() {
-                request::estimate_tokens(&count_request)
+                LocalTokenEstimator.estimate(&count_request)
             } else {
                 0
             };
@@ -670,7 +671,7 @@ mod tests {
         assert!(matches!(result, Err(error) if error.code == "token_preparation_capacity"));
     }
     #[test]
-    fn cancelled_provider_keeps_capacity_until_tokenizer_finishes() {
+    fn cancelled_provider_keeps_capacity_until_preparation_finishes() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)

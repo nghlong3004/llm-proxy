@@ -4,7 +4,8 @@ use crate::{
         inbound::http::{AppState, anthropic::Messages, openai::Responses, router},
         outbound::{
             accounts::{Registry, Store},
-            codex::{CodexTokenEstimator, auth::AuthClient, client::Codex},
+            codex::{auth::AuthClient, client::Codex},
+            token_estimator::LocalTokenEstimator,
         },
     },
     application::{Application, account_commands},
@@ -145,7 +146,7 @@ pub fn http_state(store: Store, config: Config, providers: ProviderRegistry) -> 
         config.routing(),
         config.recovery,
         providers,
-        Arc::new(CodexTokenEstimator),
+        Arc::new(LocalTokenEstimator),
     );
     AppState::new(application, Arc::new(Messages), Arc::new(Responses))
 }

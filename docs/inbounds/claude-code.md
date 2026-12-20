@@ -28,7 +28,14 @@ Claude Code manages permissions, local tools and the conversation.
 | Output | JSON schema and reasoning summaries are supported. A positive `max_tokens` does not cap Codex output. |
 
 Documents, remote images, Anthropic sampling controls and hosted code execution
-are unsupported. `POST /v1/messages/count_tokens` returns a local estimate.
+are unsupported.
+
+`POST /v1/messages/count_tokens` estimates usage locally for any recognized
+model. It counts roughly one token per four UTF-8 bytes of text and adds
+allowances for messages, images and tools. It needs no account or upstream call.
+The same estimate supplies initial stream usage and fills in missing input usage.
+Reported upstream usage takes precedence at completion. The breakdown in
+`/context` can differ from actual usage, especially for code and multilingual text.
 
 ## Action review
 

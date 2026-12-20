@@ -1,5 +1,7 @@
 //! Bridge Claude Code's explicit hosted search subrequest to Codex /alpha/search.
-use crate::{domain::error::ProxyError, domain::*};
+use crate::{
+    adapters::outbound::token_estimator::text_tokens, domain::error::ProxyError, domain::*,
+};
 use serde_json::{Value, json};
 pub fn query(request: &GenerationRequest) -> Option<String> {
     let ToolChoice::Named(name) = &request.tool_choice else {
@@ -154,9 +156,7 @@ pub fn events(
         GenerationEvent::Finish {
             usage: Usage {
                 input: input_tokens,
-                output: tiktoken_rs::o200k_base_singleton()
-                    .encode_with_special_tokens(output)
-                    .len() as u64,
+                output: text_tokens(output),
                 ..Usage::default()
             },
             reason: StopReason::EndTurn,

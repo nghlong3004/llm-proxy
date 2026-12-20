@@ -107,6 +107,40 @@ fn admission_app() -> (tempfile::TempDir, axum::Router) {
 }
 
 #[tokio::test]
+async fn local_counts_work_without_providers_or_accounts_and_validate_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        default_provider: "other".into(),
+        aliases: [("sonnet".into(), "other-model".into())].into(),
+        ..Default::default()
+    };
+    let app = router(llm_proxy::bootstrap::http_state(
+        Store::open(dir.path()).unwrap(),
+        config,
+        ProviderRegistry::default(),
+    ));
+    let count = |model: &str, text: &str| {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": text}]
+        });
+        let request = Request::post("/v1/messages/count_tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let short = count("sonnet", "abcd").await.unwrap();
+    let long = count("other-model", &"a".repeat(404)).await.unwrap();
+    assert_eq!(short.status(), StatusCode::OK);
+    assert_eq!(long.status(), StatusCode::OK);
+    let base = response_json(short).await["input_tokens"].as_u64().unwrap();
+    assert_eq!(response_json(long).await["input_tokens"], base + 100);
+    let unknown = count("unknown-model", "abcd").await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn saturated_admission_rejects_generation_and_token_count_without_reading_body() {
     let (_dir, app) = admission_app();
     let mut active = vec![];

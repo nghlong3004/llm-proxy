@@ -12,7 +12,7 @@ flowchart LR
     G --> N["codex/responses"]
     T -->|"Full Responses over HTTP/SSE"| U["Codex"]
     N -->|"HTTP/SSE or dedicated WebSocket"| U
-    A -->|"POST /v1/messages/count_tokens"| L["Local estimate"]
+    A -->|"POST /v1/messages/count_tokens"| L["Recognize model and estimate locally"]
 ```
 
 [Claude Code](inbounds/claude-code.md) needs translation in both directions.
@@ -32,11 +32,12 @@ its own tools. The proxy preserves full tool results and rejects oversized input
 | `http/openai/` | OpenAI Responses over HTTP/SSE and WebSocket, not Chat Completions |
 | `adapters/outbound/accounts.rs` | Private account storage, leases and cross-process locking |
 | `adapters/outbound/http.rs` | Bounded HTTP bodies and SSE framing |
+| `adapters/outbound/token_estimator.rs` | Shared local estimates for normalized Messages |
 | `adapters/outbound/codex/` | Dispatch, account usage, quota detection and reasoning signatures |
 | `codex/config.rs` | Provider defaults, endpoint validation and legacy endpoint keys |
 | `codex/models.rs` | Direct GPT ID recognition, service tiers and hosted search defaults |
 | `codex/auth/` | Codex browser/device OAuth, token identity and refresh lifecycle |
-| `codex/messages/` | Translate the domain message model, tools, hosted search and token estimates |
+| `codex/messages/` | Translate the domain message model, tools and hosted search |
 | `codex/responses/` | Relay native requests and public events, manage upstream sockets |
 
 Inbound modules own the client-facing routes and wire formats. Bootstrap supplies
@@ -57,6 +58,11 @@ when composing the routing policy. The application sees routing data and recover
 limits, not the file configuration or provider URLs. Reject unsupported protocols
 in `validate_request` before leasing an account. Implement `websocket_session`
 for providers that support it. Codex is the only registered inference provider.
+
+The Messages token count endpoint checks the model and uses the local
+`TokenEstimator` supplied by bootstrap. It skips provider selection, account
+leases and network calls. New providers can reuse the same estimate for
+initial stream usage and missing usage fields. Prefer reported usage when available.
 
 ## Native Responses
 
@@ -95,7 +101,7 @@ clear exhaustion. Reset preserves preferred and revoked account state.
 | WebSockets / idle / write | 8 / 300 s / 30 s |
 | Body or socket message / SSE frame / retained output | 32 / 8 / 16 MiB |
 | Upload / connect / upstream idle / SSE heartbeat | 30 / 15 / 300 / 15 s |
-| Tokenizer jobs / tracked refresh tasks | 32 / 64 |
+| Codex request preparation jobs / tracked refresh tasks | 32 / 64 |
 | Unknown reset cooldown / shutdown grace in systemd and Compose | 60 / 45 s |
 | [Metadata logs](reference/configuration.md#reading-request-logs) | 1,024 queued events, three files of about 10 MiB each |
 

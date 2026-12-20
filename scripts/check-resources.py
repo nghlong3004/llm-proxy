@@ -249,9 +249,9 @@ def main():
                 time.sleep(0.1)
             cold_idle = sample(process.pid)
             post(port, count=True)
-            after_tokenizer = sample(process.pid)
-            print("START " + json.dumps({"idle": cold_idle, "tokenizer": after_tokenizer}), flush=True)
-            # Warm up all worker shapes, tokenizer cache, connection pool and allocator.
+            after_count = sample(process.pid)
+            print("START " + json.dumps({"idle": cold_idle, "after_count": after_count}), flush=True)
+            # Warm up all worker shapes, connection pool and allocator.
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 def warm(_):
                     post(port, count=True)
@@ -320,7 +320,7 @@ def main():
             elapsed = loaded["time"] - baseline["time"]
             summary = {
                 "duration_seconds": args.seconds, "workers": args.workers, "requests": counts,
-                "cold_idle": cold_idle, "after_tokenizer": after_tokenizer,
+                "cold_idle": cold_idle, "after_count": after_count,
                 "load_rss_mib": {"min": min(load_rss), "median": statistics.median(load_rss),
                                  "max": max(load_rss), "samples": len(load_rss)},
                 "after_saturation": after_saturation,

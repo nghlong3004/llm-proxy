@@ -27,7 +27,7 @@ python3 -I scripts/check-codex-live-harness.py
 ```
 
 These checks use disposable state and mock upstreams. Exit 2 means inconclusive.
-The resource smoke samples RSS every 100 ms across idle, tokenizer startup,
+The resource smoke samples RSS every 100 ms across idle, the first local count,
 load and a near-limit request. Use `--output PATH` for JSON.
 
 [Codex mock checks](inbounds/codex-cli.md#isolated-reproduction) require an

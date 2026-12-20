@@ -250,7 +250,14 @@ fn direct_search_preserves_normal_hosted_results_and_text() {
     let request = Messages
         .decode(json!({"model":"sonnet","messages":[{"role":"user","content":"search"}]}))
         .unwrap();
-    let events = llm_proxy::adapters::outbound::codex::messages::search::events(json!({"output":"answer [source](https://example.com)","results":[{"url":"https://example.com","title":"Source"}]}), &request, "q", 1).unwrap();
+    let answer = "answer [source](https://example.com)";
+    let response = json!({
+        "output": answer,
+        "results": [{"url": "https://example.com", "title": "Source"}]
+    });
+    let events =
+        llm_proxy::adapters::outbound::codex::messages::search::events(response, &request, "q", 1)
+            .unwrap();
     let mut accumulator = llm_proxy::domain::accumulator::Accumulator::default();
     for event in events {
         accumulator.accept(event).unwrap();
@@ -262,9 +269,8 @@ fn direct_search_preserves_normal_hosted_results_and_text() {
     assert!(
         matches!(&output.content[1], Content::HostedResult { results, .. } if results.as_array().unwrap().len() == 1 && results[0]["title"] == "Source")
     );
-    assert!(
-        matches!(&output.content[2], Content::Text(text) if text == "answer [source](https://example.com)")
-    );
+    assert!(matches!(&output.content[2], Content::Text(text) if text == answer));
+    assert_eq!(output.usage.output, answer.len().div_ceil(4) as u64);
 }
 
 #[test]

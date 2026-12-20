@@ -66,6 +66,25 @@ for local account eligibility and `/v1/models` for registered models and aliases
 
 ## Updating and rollback
 
+### Publish main and update the local user service
+
+For maintainers with push access and the native service already running, use
+[deploy-local.sh](../scripts/deploy-local.sh) from `main`. Pass the files to
+commit or stage them first and supply just the message. The checkout must match
+the staged changes. The script uses Bash, curl and Python 3. Set `LLM_PROXY_PORT`
+if the service listens on a different port.
+
+```sh
+./scripts/deploy-local.sh "fix: adjust model routing" src/application/request_routing.rs
+```
+
+The script runs the local checks and release build, commits, pushes to
+`origin/main`, replaces `~/.local/bin/llm-proxy` and restarts the systemd user
+service. It verifies the running executable and `/health`. Account readiness is
+reported separately. If restart or health verification fails, the script restores
+the previous binary and restarts it. The pushed commit stays on the remote.
+Run `./scripts/deploy-local.sh` without arguments on clean `main` to retry.
+
 ### Editing a running proxy
 
 Pulling changes leaves your active `config.toml` intact. To route Opus, for example,

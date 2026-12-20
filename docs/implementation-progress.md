@@ -34,14 +34,29 @@ logins on the selected account still fail. Codex CLI owns reconnect and
 full input recovery after `previous_response_not_found`. Messages keeps its
 existing summary fallback.
 
+## Local token estimates
+
+Bootstrap supplies a provider-independent byte estimate for Messages. Counting
+validates model recognition without requiring a provider, account or network.
+Codex uses it for initial Messages input usage, missing input usage and hosted
+search output. Native Responses still relies on upstream usage.
+
 ## Verification
 
 | Check | Result |
 | --- | --- |
+| [Native deployment script](installation.md#publish-main-and-update-the-local-user-service) | PASS. Bash syntax and disposable Git repositories with simulated systemd and health checks. Covered staged and explicit paths, check failure, rejected push, clean retry, unstaged edits and rollback on restart or health failure. |
 | Rust | PASS. Formatting and strict Clippy across all targets and features. |
-| Tests and release build | PASS. 261 tests including ignored loopback contracts, locked release build. |
-| Codex CLI | PASS. 0.179.0 on isolated loopback over HTTP and WebSocket, including two-account quota recovery with tool history. Additional GPT-5.5 and GPT-6.3 Astra mock probes passed, including CLI fallback to HTTP. |
-| Claude Code | PASS. Mock Messages failover preserves the summary and tool result in buffered and streaming requests. Claude Code 2.1.352 denied execution on a mock classifier error. |
+| Tests and release build | PASS. 264 tests including ignored loopback contracts, locked release build. |
+| Codex CLI | PASS. 0.179.0 on isolated loopback over HTTP and WebSocket, including two-account quota recovery with tool history. |
+| Claude Code | PASS. With a mock upstream, Claude Code 2.1.352 displayed `/context` (36 successful counts, proxy RSS 12.53 MiB), continued chatting and denied execution on a classifier error. |
+| Resource smoke | PASS. Eight workers for 15 s. RSS 11.27 MiB cold, 11.30 after one count, 21.03–54.70 sampled under load. A 31 MiB request peaked at 195.41 MiB with 164.83 after 30 s idle. |
+| Messages timing | Synthetic loopback, 18 samples per size per release. Median time from client send to mock upstream headers at 1 KiB, 100 KiB and 1 MiB was 2.95, 5.75 and 32.38 ms on 2cfe8e4 and 3.31, 3.58 and 10.59 ms with local estimates. |
+
+## Earlier checks before the local estimate change
+
+| Check | Result |
+| --- | --- |
 | Native install | PASS. Rust 1.100.0 installed 0.2.1 in a temporary root without warnings. Health and model catalog verified after a config edit and restart on loopback. |
 | Installation guide | PASS. Local links, shell syntax, JSON and TOML examples, Compose config. |
 | Docker editor | PASS. First use and repeat edits persisted aliases across automatic restarts in a disposable Compose project using the existing local image. |
@@ -53,6 +68,4 @@ existing summary fallback.
 - With authorization, check a live Codex continuation after an idle interval.
 - Natural quota exhaustion was not exercised. The live test used an injected
   `usage_limit_reached` signal to avoid draining an account.
-- Profile tokenizer and JSON allocations. Synthetic Messages RSS was 11.86 MiB
-  cold, 56.88 MiB after tokenizer setup and 77.27–116.89 MiB under eight workers
-  for 120 s. A 31 MiB input peaked at 222.41 MiB, with 191.79 MiB after 30 s idle.
+- Profile JSON allocations on large messages if peak RSS remains a concern.
