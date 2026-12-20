@@ -32,6 +32,7 @@ MODEL = "gpt-5.5"
 GPT6_MODEL = "gpt-6.2-sol"
 CLIENT_TOKEN = "synthetic-client-only"
 UPSTREAM_TOKEN = "synthetic-upstream-only"
+FALLBACK_TOKEN = "synthetic-fallback-only"
 MARKER = "CODEX_RESPONSES_SMOKE_DONE"
 PATCH = "*** Begin Patch\n*** Update File: fixture.txt\n@@\n-before\n+after\n*** End Patch"
 REASONING = {"type": "reasoning", "id": "rs_fixture", "summary": [],
@@ -95,20 +96,24 @@ def env_for(home):
     }
 
 
-def install_account(state):
-    account, generation = str(uuid.uuid4()), str(uuid.uuid4())
+def install_accounts(state):
     (state / "credentials").mkdir(mode=0o700)
-    private_write(state / "accounts.json", json.dumps({
-        "version": 1, "active": {"codex": account}, "accounts": [{
-            "provider": "codex", "id": account, "name": "mock-only",
-            "subject": "mock-user", "workspace": "mock-workspace",
+    accounts = []
+    for name, token in (("first", UPSTREAM_TOKEN), ("second", FALLBACK_TOKEN)):
+        account, generation = str(uuid.uuid4()), str(uuid.uuid4())
+        subject = f"mock-user-{name}"
+        accounts.append({
+            "provider": "codex", "id": account, "name": name,
+            "subject": subject, "workspace": "mock-workspace",
             "generation": generation, "status": {"kind": "available"},
-        }],
-    }))
-    private_write(state / "credentials" / f"{account}-{generation}.json", json.dumps({
-        "access_token": UPSTREAM_TOKEN, "refresh_token": "synthetic-refresh-only",
-        "id_token": None, "expires_at": int(time.time()) + 3600,
-        "subject": "mock-user", "account_id": "mock-workspace", "generation": generation,
+        })
+        private_write(state / "credentials" / f"{account}-{generation}.json", json.dumps({
+            "access_token": token, "refresh_token": "synthetic-refresh-only",
+            "id_token": None, "expires_at": int(time.time()) + 3600,
+            "subject": subject, "account_id": "mock-workspace", "generation": generation,
+        }))
+    private_write(state / "accounts.json", json.dumps({
+        "version": 1, "active": {"codex": accounts[0]["id"]}, "accounts": accounts,
     }))
 
 
@@ -152,7 +157,7 @@ wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = {str(websocket).lower()}
 request_max_retries = 0
-stream_max_retries = 0
+stream_max_retries = {1 if scenario == "gpt6_quota" and websocket else 0}
 stream_idle_timeout_ms = 5000
 {mcp}''')
 
@@ -321,6 +326,7 @@ def run(binary, codex, timeout, code_mode, websocket):
                 failures.append(type(error).__name__)
 
         def events(self, body):
+            nonlocal auth
             index = observed["attempts"]
             observed["attempts"] += 1
             scenario = observed["scenario"]
@@ -378,6 +384,25 @@ def run(binary, codex, timeout, code_mode, websocket):
                 self.check_namespace(body, index, search)
                 sessions.append(session)
                 events = namespace_events(index, search)
+            elif scenario == "gpt6_quota":
+                sessions.append(session)
+                self.check_code_mode(body, min(index, 1))
+                if index == 1:
+                    # Exhaust A on the tool result, before any public output for this request.
+                    require(not websocket or body.get("previous_response_id"), "missing_socket_delta")
+                    require(any(item.get("encrypted_content") == REASONING["encrypted_content"]
+                                for item in body["input"]), "missing_first_account_reasoning")
+                    observed["history"] = [item for item in body["input"] if item["type"] != "reasoning"]
+                    auth = FALLBACK_TOKEN
+                    return [{"type": "response.failed", "response": {
+                        "error": {"code": "usage_limit_reached", "resets_in_seconds": 3600}
+                    }}]
+                if index == 2:
+                    require(self.headers.get("authorization") == f"Bearer {FALLBACK_TOKEN}",
+                            "wrong_fallback_account")
+                    require("previous_response_id" not in body and body["input"] == observed.pop("history"),
+                            "changed_fallback_history")
+                events = code_mode_events(index, True)
             elif scenario in ("code_mode", "gpt6_code_mode"):
                 self.check_code_mode(body, index)
                 sessions.append(session)
@@ -536,7 +561,7 @@ def run(binary, codex, timeout, code_mode, websocket):
                         connection.send(json.dumps(event))
                         if event["type"] == "response.output_item.done":
                             history.append(event["item"])
-                    if observed["scenario"] == "dropped_stream":
+                    if observed["scenario"] == "dropped_stream" or events[-1]["type"] == "response.failed":
                         return
                     previous = events[-1]["response"]["id"]
             except ConnectionClosed:
@@ -567,9 +592,10 @@ def run(binary, codex, timeout, code_mode, websocket):
             try:
                 base = f"http://127.0.0.1:{mock.socket.getsockname()[1]}"
                 if binary is not None:
-                    install_account(state)
+                    install_accounts(state)
                     private_write(state / "config.toml", f'''default_provider = "codex"
 listen_address = "127.0.0.1"
+[models."{MODEL}"]
 [providers.codex]
 endpoint = "{base}/responses"
 account_endpoint = "{base}"
@@ -613,6 +639,9 @@ account_endpoint = "{base}"
                              "gpt6_code_mode": 2}
                 if code_mode:
                     workflows["code_mode"] = 2
+                if binary is not None and version == "codex-cli 0.179.0":
+                    workflows["gpt6_quota"] = 3
+                    prompts["gpt6_quota"] = prompts["gpt6_code_mode"]
                 for scenario in (*workflows, "http_error", "dropped_stream"):
                     observed.update(scenario=scenario, attempts=0)
                     sessions.clear()
@@ -657,7 +686,9 @@ account_endpoint = "{base}"
                         completed = sum(1 for record in map(json.loads, records)
                                         if record.get("fields", {}).get("route") == "openai_responses_ws"
                                         and record["fields"].get("event") == "request_completed")
-                        require(completed == sum(workflows.values()), "websocket_turn_count_mismatch")
+                        # The quota rejection is an upstream attempt, not a completed turn.
+                        expected = sum(workflows.values()) - int("gpt6_quota" in workflows)
+                        require(completed == expected, "websocket_turn_count_mismatch")
                     observed.update(scenario="raw_compaction_probe", attempts=0)
                     # The command in this synthetic history is never executed.
                     body = {

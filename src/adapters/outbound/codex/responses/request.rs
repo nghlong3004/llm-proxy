@@ -1,5 +1,5 @@
 //! Prepare native input by rewriting only gateway-owned fields.
-use super::reasoning::ReasoningSigner;
+use super::reasoning::{ItemReplay, ReasoningSigner};
 use crate::{
     domain::{GenerationRequest, NativeRequest, error::ProxyError},
     ports::request_routing::{RequestRoute, RouteOptions},
@@ -57,10 +57,28 @@ pub(crate) fn prepare(
         Value::String(text) => vec![json!({
             "type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]
         })],
-        Value::Array(items) => items
-            .iter()
-            .map(|item| prepare_item(item, account, generation, &route.model, signer))
-            .collect::<Result<Vec<_>, _>>()?,
+        Value::Array(items) => {
+            // Only a full transcript can stand on its own after account failover.
+            let full_history = native
+                .body
+                .get("previous_response_id")
+                .is_none_or(Value::is_null)
+                && items.iter().any(|item| item["type"] != "reasoning");
+            let mut input = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(wire) = prepare_item(
+                    item,
+                    account,
+                    generation,
+                    &route.model,
+                    signer,
+                    full_history,
+                )? {
+                    input.push(wire);
+                }
+            }
+            input
+        }
         _ => return Err(ProxyError::protocol("Invalid validated native input")),
     };
     let mut body: Map<_, _> = native
@@ -105,7 +123,8 @@ fn prepare_item(
     generation: &str,
     model: &str,
     signer: &ReasoningSigner,
-) -> Result<Value, ProxyError> {
+    full_history: bool,
+) -> Result<Option<Value>, ProxyError> {
     let kind = item
         .get("type")
         .and_then(Value::as_str)
@@ -123,11 +142,23 @@ fn prepare_item(
         );
     }
     if let Some(encrypted) = item.get("encrypted_content").filter(|v| !v.is_null()) {
-        let replay = encrypted.as_str().filter(|_| kind == "reasoning")
-            .and_then(|signature| signer.verify(signature, account, generation, model))
-            .filter(|replay| Some(replay.id.as_str()) == item.get("id").and_then(Value::as_str))
-            .ok_or_else(|| ProxyError::validation("Reasoning state does not belong to the selected model and login; resend without encrypted reasoning")
-                .with_code("incompatible_reasoning_state"))?;
+        let replay = encrypted
+            .as_str()
+            .filter(|_| kind == "reasoning")
+            .zip(item.get("id").and_then(Value::as_str))
+            .and_then(|(signature, id)| {
+                signer.verify_item(signature, account, generation, model, id)
+            });
+        let encrypted_content = match replay {
+            Some(ItemReplay::Current(content)) => content,
+            Some(ItemReplay::OtherAccount) if full_history => return Ok(None),
+            _ => {
+                return Err(ProxyError::validation(
+                    "Incompatible reasoning state. Resend without encrypted reasoning.",
+                )
+                .with_code("incompatible_reasoning_state"));
+            }
+        };
         let mut wire = item
             .as_object()
             .ok_or_else(|| ProxyError::protocol("Invalid validated reasoning item"))?
@@ -135,11 +166,8 @@ fn prepare_item(
             .filter(|(key, _)| key.as_str() != "encrypted_content")
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<Map<_, _>>();
-        wire.insert(
-            "encrypted_content".into(),
-            Value::String(replay.encrypted_content),
-        );
-        return Ok(Value::Object(wire));
+        wire.insert("encrypted_content".into(), Value::String(encrypted_content));
+        return Ok(Some(Value::Object(wire)));
     }
     let mut wire = item.clone();
     if kind == "message" && item.get("role").is_some() {
@@ -155,7 +183,7 @@ fn prepare_item(
             wire["type"] = json!("message");
         }
     }
-    Ok(wire)
+    Ok(Some(wire))
 }
 
 #[cfg(test)]
@@ -362,6 +390,75 @@ mod tests {
             assert_eq!(body["model"], "target");
             assert_eq!(body["tools"], tools);
             assert_eq!(body["input"], input);
+        }
+    }
+
+    #[test]
+    fn account_switch_omits_only_verified_foreign_reasoning_from_full_history() {
+        let signer = ReasoningSigner::new([7; 32]);
+        let route = Config::default()
+            .routing()
+            .resolve_route("gpt-5.5", None)
+            .unwrap();
+        let previous = signer.sign("a", "old", "gpt-5.5", "rs_a", "first").unwrap();
+        let current = signer
+            .sign("b", "new", "gpt-5.5", "rs_b", "second")
+            .unwrap();
+        let call = json!({"type":"function_call","call_id":"c","name":"read","arguments":"{}"});
+        let output = json!({"type":"function_call_output","call_id":"c","output":"fixture"});
+        let history = request(json!({
+            "model":"gpt-5.5",
+            "input":[
+                {"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":previous},
+                call, output,
+                {"type":"reasoning","id":"rs_b","summary":[],"encrypted_content":current}
+            ]
+        }));
+        let prepare_for_b =
+            |history: &GenerationRequest| prepare(history, &route, "b", "new", &signer, None);
+        let prepared = prepare_for_b(&history).unwrap();
+        assert_eq!(
+            prepared["input"],
+            json!([
+                call, output,
+                {"type":"reasoning","id":"rs_b","summary":[],"encrypted_content":"second"}
+            ])
+        );
+        let mut delta = history.clone();
+        delta
+            .transcript
+            .as_mut()
+            .unwrap()
+            .body
+            .insert("previous_response_id".into(), json!("resp_old"));
+        assert_eq!(
+            prepare_for_b(&delta).unwrap_err().code,
+            "incompatible_reasoning_state"
+        );
+        let forged = ReasoningSigner::new([8; 32])
+            .sign("a", "old", "gpt-5.5", "rs_a", "first")
+            .unwrap();
+        let invalid = [
+            ("id", json!("rs_wrong")),
+            ("content", json!([])),
+            ("encrypted_content", json!("invalid")),
+            ("encrypted_content", json!(forged)),
+            (
+                "encrypted_content",
+                json!(signer.sign("a", "old", "gpt-5.4", "rs_a", "first").unwrap()),
+            ),
+            (
+                "encrypted_content",
+                json!(signer.sign("b", "old", "gpt-5.5", "rs_a", "first").unwrap()),
+            ),
+        ];
+        for (field, value) in invalid {
+            let mut changed = history.clone();
+            changed.transcript.as_mut().unwrap().body["input"][0][field] = value;
+            assert_eq!(
+                prepare_for_b(&changed).unwrap_err().code,
+                "incompatible_reasoning_state"
+            );
         }
     }
 

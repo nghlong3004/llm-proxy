@@ -71,6 +71,8 @@ for providers that support it. Codex is the only registered inference provider.
   Retire failed sockets before dispatch. Only full requests can reconnect.
 - Delay public handshakes until output, filter private metadata and reconcile
   terminal items. Verify encrypted reasoning against account, generation, model and item ID.
+  Full input with other items can omit authenticated reasoning from another account
+  when model and item ID match. The client reconstructs history after a lost continuation.
 - Follow [recovery limits](reference/configuration.md#recovery). Disconnect cancels
   inference. The proxy never retries a WebSocket turn over HTTP.
 

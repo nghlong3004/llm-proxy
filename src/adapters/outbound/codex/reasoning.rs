@@ -13,6 +13,13 @@ pub struct Replay {
     pub id: String,
     pub encrypted_content: String,
 }
+
+/// A verified item from another account can be omitted, but never replayed.
+pub(super) enum ItemReplay {
+    Current(String),
+    OtherAccount,
+}
+
 #[derive(Clone)]
 pub struct ReasoningSigner {
     key: [u8; 32],
@@ -59,6 +66,30 @@ impl ReasoningSigner {
         generation: &str,
         model: &str,
     ) -> Option<Replay> {
+        let replay = self.authenticated(signature)?;
+        (replay.account == account && replay.generation == generation && replay.model == model)
+            .then_some(replay)
+    }
+
+    pub(super) fn verify_item(
+        &self,
+        signature: &str,
+        account: &str,
+        generation: &str,
+        model: &str,
+        id: &str,
+    ) -> Option<ItemReplay> {
+        let replay = self.authenticated(signature)?;
+        if replay.model != model || replay.id != id {
+            return None;
+        }
+        if replay.account != account {
+            return Some(ItemReplay::OtherAccount);
+        }
+        (replay.generation == generation).then_some(ItemReplay::Current(replay.encrypted_content))
+    }
+
+    fn authenticated(&self, signature: &str) -> Option<Replay> {
         if signature.len() > MAX_SIGNATURE {
             return None;
         }
@@ -68,8 +99,6 @@ impl ReasoningSigner {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).ok()?;
         mac.update(&payload);
         mac.verify_slice(&tag).ok()?;
-        let replay: Replay = serde_json::from_slice(&payload).ok()?;
-        (replay.account == account && replay.generation == generation && replay.model == model)
-            .then_some(replay)
+        serde_json::from_slice(&payload).ok()
     }
 }

@@ -25,7 +25,12 @@ when the tier is absent. It controls credentials, model, streaming and storage.
   The client request determines the format. An empty WebSocket warmup can signal Lite.
 - Stored responses, HTTP continuation and remote compaction are unsupported.
   Start a new conversation if the client requests compaction.
-- Encrypted reasoning requires the same account, login generation, model and item ID.
+- The proxy replays encrypted reasoning only for the same account, login generation,
+  model and item ID. When the selected account changes, it omits verified reasoning
+  items from other accounts in full requests that also contain other input.
+  Messages, tool calls and tool results retain their original order.
+  Invalid signatures, mismatched models or item IDs, and stale logins on the selected
+  account still return `incompatible_reasoning_state`.
 
 ## WebSocket
 
@@ -39,7 +44,9 @@ request can open a new upstream connection.
 
 Use the last completed `previous_response_id` on the same socket, model and login.
 Continuations keep the original format. If the original connection is gone, the
-proxy returns `previous_response_not_found`. Send the full transcript to resume.
+proxy returns `previous_response_not_found`. This also happens when quota exhaustion
+moves a continuation to a different account. The client must send full input to
+resume. Codex CLI 0.179.0 did so automatically in isolated quota tests.
 For HTTP-only networks set `supports_websockets = false`.
 
 A terminal socket error uses outer status 400 to discourage client retries.
@@ -51,6 +58,9 @@ Match `request_id` to [request logs](../reference/configuration.md#reading-reque
 The Linux smoke uses disposable state, a mock upstream and Codex CLI 0.175.0,
 0.178.0 or 0.179.0. Add `--websocket` for both socket hops (Python `websockets` 15)
 or `--code-mode` for the extra Code Mode case.
+With 0.179.0 the proxy smoke also exhausts one account on a tool result and
+checks the full history received by a second account. The WebSocket case
+allows one CLI stream retry to reconnect and resend that history.
 
 ```sh
 cargo build --release --locked

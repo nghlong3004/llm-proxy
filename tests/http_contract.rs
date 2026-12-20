@@ -433,6 +433,7 @@ async fn refresh_revocation_marks_only_the_rejected_account() {
 #[tokio::test]
 #[ignore = "requires loopback sockets; run cargo test -- --include-ignored on the host"]
 async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() {
+    use llm_proxy::adapters::outbound::codex::reasoning::ReasoningSigner;
     use llm_proxy::{adapters::inbound::http::router, ports::llm_provider::ProviderRegistry};
     let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
     async fn upstream(
@@ -449,7 +450,16 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
             body["input"][1]["content"][0]["text"],
             "in-turn instruction"
         );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[3]["type"], "function_call");
+        assert_eq!(input[3]["call_id"], "call_read");
+        assert_eq!(input[4]["type"], "function_call_output");
+        assert_eq!(input[4]["call_id"], "call_read");
+        assert_eq!(input[4]["output"], "fixture result");
         if authorization == "Bearer access-a" {
+            assert_eq!(input[2]["type"], "reasoning");
+            assert_eq!(input[2]["encrypted_content"], "synthetic reasoning");
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({"error":{"code":"usage_limit_reached","resets_in_seconds":3600}})),
@@ -457,6 +467,16 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
                 .into_response();
         }
         assert_eq!(authorization, "Bearer access-b");
+        assert!(
+            input
+                .iter()
+                .all(|item| item.get("encrypted_content").is_none())
+        );
+        assert_eq!(input[2]["role"], "assistant");
+        assert_eq!(
+            input[2]["content"][0]["text"],
+            "Prior reasoning summary:\nRead fixture"
+        );
         ([("content-type", "text/event-stream")], concat!(
             "data: {\"type\":\"response.created\"}\n\n",
             "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ACCOUNT_B_OK\"}\n\n",
@@ -471,8 +491,17 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
     .await;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    store.login("a", credential("a", u64::MAX)).unwrap();
+    let a = store.login("a", credential("a", u64::MAX)).unwrap();
     let b = store.login("b", credential("b", u64::MAX)).unwrap();
+    let signature = ReasoningSigner::new(store.reasoning_key().unwrap())
+        .sign(
+            &a.id,
+            &a.generation,
+            "gpt-5.5",
+            "rs_read",
+            "synthetic reasoning",
+        )
+        .unwrap();
     let config = Config {
         aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         providers: Providers {
@@ -495,10 +524,27 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
     .await;
     let client = reqwest::Client::new();
     for stream in [false, true] {
-        let response = client.post(format!("{proxy_url}/v1/messages"))
+        let response = client
+            .post(format!("{proxy_url}/v1/messages"))
             .bearer_auth("INCOMING_LOCAL_SECRET")
-            .json(&json!({"model":"sonnet","stream":stream,"messages":[{"role":"user","content":"hello"},{"role":"system","content":[{"type":"text","text":"in-turn instruction"}]}]}))
-            .send().await.unwrap();
+            .json(&json!({
+                "model": "sonnet",
+                "stream": stream,
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "system", "content": [{"type": "text", "text": "in-turn instruction"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "Read fixture", "signature": signature},
+                        {"type": "tool_use", "id": "call_read", "name": "Read", "input": {}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "call_read", "content": "fixture result"}
+                    ]}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().contains_key("x-request-id"));
         let text = response.text().await.unwrap();
