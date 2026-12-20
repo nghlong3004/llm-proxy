@@ -157,7 +157,7 @@ wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = {str(websocket).lower()}
 request_max_retries = 0
-stream_max_retries = {1 if scenario == "gpt6_quota" and websocket else 0}
+stream_max_retries = {1 if scenario in ("gpt6_quota", "upgrade_retry", "early_close") and websocket else 0}
 stream_idle_timeout_ms = 5000
 {mcp}''')
 
@@ -359,7 +359,12 @@ def run(binary, codex, timeout, code_mode, websocket):
                         "unexpected_hosted_search")
             if scenario == "http_error":
                 return None
-            if scenario == "dropped_stream":
+            if scenario == "upgrade_retry":
+                sessions.append(session)
+                events = fixture_events(3)
+            elif scenario == "early_close":
+                return []
+            elif scenario == "dropped_stream":
                 events = fixture_events(3)[:3]
             elif scenario == "raw_compaction_probe":
                 require(body.get("future_option") == {"version": 2}, "unknown_option_dropped")
@@ -553,6 +558,9 @@ def run(binary, codex, timeout, code_mode, websocket):
                         continue
                     tools = body.get("tools")
                     events = self.events(body)
+                    if observed["scenario"] == "early_close":
+                        connection.close(code=1011, reason="PRIVATE_CLOSE_FIXTURE")
+                        return
                     if events is None:
                         connection.send(json.dumps({"type": "error", "status": 503, "error": {"type": "server_error"}}))
                         return
@@ -561,7 +569,10 @@ def run(binary, codex, timeout, code_mode, websocket):
                         connection.send(json.dumps(event))
                         if event["type"] == "response.output_item.done":
                             history.append(event["item"])
-                    if observed["scenario"] == "dropped_stream" or events[-1]["type"] == "response.failed":
+                    if observed["scenario"] == "dropped_stream":
+                        connection.close(code=1011, reason="PRIVATE_CLOSE_FIXTURE")
+                        return
+                    if events[-1]["type"] == "response.failed":
                         return
                     previous = events[-1]["response"]["id"]
             except ConnectionClosed:
@@ -583,7 +594,16 @@ def run(binary, codex, timeout, code_mode, websocket):
         attempts = {}
         if websocket:
             from websockets.sync.server import serve
-            backend = serve(SocketMock, "127.0.0.1", 0, max_size=MAX_BODY)
+
+            def reject_first_upgrade(connection, _request):
+                if observed["scenario"] == "upgrade_retry":
+                    observed["upgrades"] += 1
+                    if observed["upgrades"] == 1:
+                        return connection.respond(503, "Temporary fixture outage")
+                return None
+
+            backend = serve(SocketMock, "127.0.0.1", 0, max_size=MAX_BODY,
+                            process_request=reject_first_upgrade)
         else:
             backend = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
         with backend as mock:
@@ -642,8 +662,12 @@ account_endpoint = "{base}"
                 if binary is not None and version == "codex-cli 0.179.0":
                     workflows["gpt6_quota"] = 3
                     prompts["gpt6_quota"] = prompts["gpt6_code_mode"]
-                for scenario in (*workflows, "http_error", "dropped_stream"):
-                    observed.update(scenario=scenario, attempts=0)
+                terminal_cases = ["http_error", "dropped_stream"]
+                if websocket and version == "codex-cli 0.179.0":
+                    workflows["upgrade_retry"] = 1
+                    terminal_cases.append("early_close")
+                for scenario in (*workflows, *terminal_cases):
+                    observed.update(scenario=scenario, attempts=0, upgrades=0)
                     sessions.clear()
                     configure_client(codex_home, base + "/v1", scenario, websocket)
                     fixture.write_text("before\n", encoding="utf-8")
@@ -676,6 +700,8 @@ account_endpoint = "{base}"
                             require(len(search) == 1 and search[0].get("action") == WEB_SEARCH_CALL["action"],
                                     "codex_did_not_complete_hosted_search")
                         require(observed["attempts"] == workflows[scenario], scenario + "_request_count_mismatch")
+                        if scenario == "upgrade_retry":
+                            require(observed["upgrades"] == 2, "unexpected_upgrade_count")
                         require(len(set(sessions)) == 1, scenario + "_session_not_stable")
                     else:
                         require(client.returncode != 0 and observed["attempts"] == 1, scenario + "_was_not_terminal")
@@ -689,6 +715,26 @@ account_endpoint = "{base}"
                         # The quota rejection is an upstream attempt, not a completed turn.
                         expected = sum(workflows.values()) - int("gpt6_quota" in workflows)
                         require(completed == expected, "websocket_turn_count_mismatch")
+                        require(not any("PRIVATE_CLOSE_FIXTURE" in line for line in records),
+                                "close_reason_leaked")
+                        summary = subprocess.run(
+                            [str(binary), "--state-dir", str(state), "logs", "--json",
+                             "--client", "codex", "--errors", "--model", MODEL],
+                            env=environment, cwd=work, capture_output=True, check=True, timeout=timeout,
+                        )
+                        errors = list(map(json.loads, summary.stdout.splitlines()))
+                        if "upgrade_retry" in workflows:
+                            require(any(row["upstream_status"] == 503 and not row["committed"]
+                                        and row["attempts"][-1]["attempt_dispatches"] == 0
+                                        for row in errors), "missing_failed_upgrade")
+                        closed = [row for row in errors if row.get("websocket_close_code") == 1011]
+                        commits = [True, False] if "early_close" in terminal_cases else [True]
+                        require([row["committed"] for row in closed] == commits
+                                and all(row["actual_model"] == MODEL
+                                        and row["attempts"][-1]["attempt_dispatches"] == 1
+                                        and row["error"]["code"] == "upstream_transport_error"
+                                        for row in closed),
+                                "websocket_close_metadata_mismatch")
                     observed.update(scenario="raw_compaction_probe", attempts=0)
                     # The command in this synthetic history is never executed.
                     body = {

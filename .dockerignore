@@ -20,3 +20,6 @@
 **/locks
 **/logs
 **/*.log
+
+# Re-include only Rust sources in the logging adapter.
+!src/adapters/outbound/logs/*.rs

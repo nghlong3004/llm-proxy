@@ -222,7 +222,7 @@ impl Session {
             connect_async_with_config(request, Some(config), true),
         )
         .await
-        .map_err(|_| transport("Codex WebSocket handshake timed out"))?
+        .map_err(|_| connection_error("Codex WebSocket handshake timed out"))?
         .map_err(handshake_error)?;
         tracing::info!(
             event = "upstream_response_headers",
@@ -265,8 +265,11 @@ impl Session {
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    Some(Ok(Message::Close(_))) => {
-                        Err(transport("Codex closed the WebSocket before completion"))?
+                    Some(Ok(Message::Close(frame))) => {
+                        // Never retain a peer-supplied close reason.
+                        let code = frame.map(|frame| u16::from(frame.code));
+                        Err(transport("Codex closed the WebSocket before completion")
+                            .websocket_close(code))?
                     }
                     Some(Err(error)) => Err(socket_error(error))?,
                     None => Err(transport("Codex WebSocket connection lost before completion"))?,
@@ -325,6 +328,12 @@ fn socket_error(error: Error) -> ProxyError {
     }
 }
 
+fn connection_error(message: &'static str) -> ProxyError {
+    let mut error = ProxyError::new(502, FailureKind::Transport, message).describe(message);
+    error.retry_before_dispatch = true;
+    error
+}
+
 fn handshake_error(error: Error) -> ProxyError {
     match error {
         Error::Http(response) => {
@@ -334,16 +343,27 @@ fn handshake_error(error: Error) -> ProxyError {
                 .filter(|b| b.len() <= 1024 * 1024)
                 .and_then(|b| serde_json::from_slice(b).ok())
                 .unwrap_or(Value::Null);
-            quota::classify(
-                response.status().as_u16(),
+            let status = response.status().as_u16();
+            let mut error = quota::classify(
+                status,
                 &body,
                 response.headers(),
                 crate::domain::time::now(),
             )
-            .unwrap_or_else(|| ProxyError::protocol("Codex rejected the WebSocket upgrade"))
+            .unwrap_or_else(|| ProxyError::protocol("Codex rejected the WebSocket upgrade"));
+            if matches!(status, 500 | 502..=504)
+                && error.kind == FailureKind::Upstream
+                && error.upstream_status == Some(status)
+            {
+                error.retry_before_dispatch = true;
+            }
+            error
         }
-        Error::Tls(_) => transport("Codex WebSocket TLS handshake failed"),
-        Error::Io(_) => transport("Could not connect to Codex WebSocket"),
+        Error::Tls(_) => connection_error("Codex WebSocket TLS handshake failed"),
+        Error::Io(_) => connection_error("Could not connect to Codex WebSocket"),
+        Error::Protocol(ProtocolError::HandshakeIncomplete) => {
+            connection_error("Codex closed the connection during the WebSocket handshake")
+        }
         _ => ProxyError::protocol("Invalid Codex WebSocket handshake"),
     }
 }

@@ -19,8 +19,11 @@ is Codex-only. Startup checks configured providers against the provider registry
 [Codex CLI](inbounds/codex-cli.md) relays native Responses over HTTP/SSE or
 WebSocket. Native requests preserve explicit `service_tier` values. Idle upstream
 sockets answer Pings and use a 30 s heartbeat with a 5 s Pong timeout. A lost
-socket requires full input to reconnect. Dispatched requests are never replayed
-after a transport failure.
+socket requires full input to reconnect. Transient upstream handshake failures
+allow native Codex CLI retry only with zero inference dispatches across all
+selected accounts and no output. Codex CLI controls backoff and HTTP fallback
+with WebSocket enabled. A failed write or a close after submission remains
+terminal even before the first output.
 [Claude Code](inbounds/claude-code.md) translates Messages to full Responses.
 Both paths preserve tool output. The [examples](installation.md#configuration-examples)
 use `gpt-6.3-astra` directly in Codex and via Opus in Claude Code.
@@ -41,19 +44,30 @@ validates model recognition without requiring a provider, account or network.
 Codex uses it for initial Messages input usage, missing input usage and hosted
 search output. Native Responses still relies on upstream usage.
 
+## Request logs
+
+[Request logs](reference/cli.md#request-logs) join dispatch, attempt and terminal
+records by request ID. The reader follows the retained JSONL files across
+rotation. The application filters before taking the last N matching requests.
+The CLI owns table and JSON presentation. No server endpoint or database is
+required. Account names are resolved locally when opening the viewer.
+Older records may omit client, actual model or WebSocket close code. The
+writer discards close reason text and records numeric codes when available.
+
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| [Native deployment script](installation.md#publish-main-and-update-the-local-user-service) | PASS. Bash syntax and disposable Git repositories with simulated systemd and health checks. Covered staged and explicit paths, check failure, rejected push, clean retry, unstaged edits and rollback on restart or health failure. |
-| Rust | PASS. Formatting and strict Clippy across all targets and features. |
-| Tests and release build | PASS. 264 tests including ignored loopback contracts, locked release build. |
-| Codex CLI | PASS. 0.179.0 on isolated loopback over HTTP and WebSocket, including two-account quota recovery with tool history. |
-| Claude Code | PASS. With a mock upstream, Claude Code 2.1.352 displayed `/context` (36 successful counts, proxy RSS 12.53 MiB), continued chatting and denied execution on a classifier error. |
-| Resource smoke | PASS. Eight workers for 15 s. RSS 11.27 MiB cold, 11.30 after one count, 21.03–54.70 sampled under load. A 31 MiB request peaked at 195.41 MiB with 164.83 after 30 s idle. |
-| Messages timing | Synthetic loopback, 18 samples per size per release. Median time from client send to mock upstream headers at 1 KiB, 100 KiB and 1 MiB was 2.95, 5.75 and 32.38 ms on 2cfe8e4 and 3.31, 3.58 and 10.59 ms with local estimates. |
+| Rust | PASS. Formatting, strict Clippy, 270 tests including ignored loopback contracts and locked release build. |
+| WebSocket recovery | PASS. Isolated Codex CLI 0.179.0 recovered after an upstream upgrade returned 503. With repeated upgrade failures and default client settings, the CLI completed over HTTP with one inference dispatch. The interactive TUI displayed the answer after a transient failure. Loopback contracts cover connection loss, Retry-After, 403, 429 and a failed upgrade after quota reselection. |
+| Viewer | PASS. Offline historical records, filters, interleaved attempts, follow during rotation and restart without duplicate IDs. |
+| Docker | PASS for the request viewer before the handshake change. Compose config, image build and isolated smoke including Docker log retention. Disposable volume removed. |
+| Codex CLI | PASS. 0.179.0, isolated loopback HTTP and WebSocket, two-account quota recovery, native client detection, close code 1011 before and after output, one dispatch per dropped stream and private reason exclusion. |
+| Direct Codex comparison | Mock upstream. An early or partial WebSocket close caused a new create without the proxy. Repeated closes exhausted five retries then switched to HTTP. Closing after an output item completed produced duplicate messages. Through the proxy the dispatched request failed once. A separate resume succeeded. |
+| Claude Code | PASS. 2.1.352 against a mock upstream. Interactive /context made 36 successful counts. Conversation requests showed the alias mapping. Follow-up chat succeeded and a classifier failure denied execution. |
+| Resource smoke | PASS. Eight workers for 15 s. RSS 11.18 MiB cold, 11.23 after one count, 23.78–54.73 sampled under load. A near-limit request peaked at 209.18 MiB with 178.63 after 30 s idle. |
 
-## Earlier checks before the local estimate change
+## Earlier checks
 
 | Check | Result |
 | --- | --- |
@@ -65,6 +79,9 @@ search output. Native Responses still relies on upstream usage.
 
 ## Follow-up
 
+- No authenticated provider tests were run for the viewer or handshake recovery.
+  Earlier builds did not record close codes for two observed disconnects.
+  Check `llm-proxy logs --errors -v` for the numeric code on a future failure.
 - With authorization, check a live Codex continuation after an idle interval.
 - Natural quota exhaustion was not exercised. The live test used an injected
   `usage_limit_reached` signal to avoid draining an account.

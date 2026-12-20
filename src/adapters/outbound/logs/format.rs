@@ -12,7 +12,7 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-pub(super) struct JsonLog;
+pub(crate) struct JsonLog;
 
 impl<S, N> FormatEvent<S, N> for JsonLog
 where

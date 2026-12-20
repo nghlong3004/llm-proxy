@@ -33,6 +33,9 @@ its own tools. The proxy preserves full tool results and rejects oversized input
 | `adapters/outbound/accounts.rs` | Private account storage, leases and cross-process locking |
 | `adapters/outbound/http.rs` | Bounded HTTP bodies and SSE framing |
 | `adapters/outbound/token_estimator.rs` | Shared local estimates for normalized Messages |
+| `logging/` | Request lifecycle and safe diagnostics |
+| `adapters/outbound/logs/` | Background JSONL writer, formatting, rotation and read-only cursors |
+| `application/logs.rs` | Join attempts, filter and tail request summaries through `LogRepository` |
 | `adapters/outbound/codex/` | Dispatch, account usage, quota detection and reasoning signatures |
 | `codex/config.rs` | Provider defaults, endpoint validation and legacy endpoint keys |
 | `codex/models.rs` | Direct GPT ID recognition, service tiers and hosted search defaults |
@@ -75,6 +78,10 @@ initial stream usage and missing usage fields. Prefer reported usage when availa
   models, account and login generation. Keep no server-side transcript.
 - One idle reader per client socket handles upstream control frames and heartbeats.
   Retire failed sockets before dispatch. Only full requests can reconnect.
+- The outbound adapter identifies transient WebSocket handshake errors.
+  Application recovery permits client retry only with zero dispatches across
+  all account selections and no output. The inbound exposes the retryable
+  status to Codex CLI, which owns reconnect and transport fallback.
 - Delay public handshakes until output, filter private metadata and reconcile
   terminal items. Verify encrypted reasoning against account, generation, model and item ID.
   Full input with other items can omit authenticated reasoning from another account
@@ -94,6 +101,13 @@ Only confirmed availability with matching generation and status revision can
 clear exhaustion. Reset preserves preferred and revoked account state.
 
 ## Resource ownership
+
+Each [log viewer](reference/cli.md#request-logs) owns a cursor and runs its
+blocking reads separately from inference. No HTTP log endpoint is exposed.
+The reader follows file identity across rotation, skips malformed records
+and lines over 16 KiB, and waits for a newline before parsing a partial write.
+The query retains at most 128 pending request IDs, the last 16 attempts per ID
+and 1,000 matching rows. Missing events can leave gaps in a summary.
 
 | Resource | Limit |
 | --- | --- |

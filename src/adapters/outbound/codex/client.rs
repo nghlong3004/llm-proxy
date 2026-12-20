@@ -24,7 +24,7 @@ use axum::{
 };
 use futures_util::{StreamExt, future::BoxFuture};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 enum InferenceBody {
     Encoded(Bytes),
     Messages(Value),
@@ -39,6 +39,7 @@ pub struct Codex {
     signer: ReasoningSigner,
     preparation: Arc<tokio::sync::Semaphore>,
     socket: Option<websocket::Session>,
+    log_models: Arc<BTreeSet<String>>,
 }
 impl Codex {
     pub fn new(store: Store, config: CodexConfig) -> anyhow::Result<Self> {
@@ -61,9 +62,16 @@ impl Codex {
             http,
             signer,
             socket: None,
+            log_models: Arc::default(),
             preparation: Arc::new(tokio::sync::Semaphore::new(32)),
         })
     }
+    /// Only configured models and their derived wire IDs are safe to record.
+    pub(crate) fn with_log_models(mut self, models: BTreeSet<String>) -> Self {
+        self.log_models = Arc::new(models);
+        self
+    }
+
     async fn send(
         &self,
         url: &str,
@@ -255,6 +263,7 @@ impl Codex {
             request_id = %context.request_id,
             account_id = %account.id,
             provider = "codex",
+            actual_model = self.log_models.get(&actual_model).map(String::as_str),
             endpoint = if query.is_some() { "search" } else { "responses" },
             request_purpose = request.purpose.as_str(),
             reasoning_effort = effort.as_deref().filter(|s| s.parse::<ReasoningEffort>().is_ok()),

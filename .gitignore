@@ -22,3 +22,8 @@ registry.lock
 locks/
 logs/
 *.log
+
+# Source for the log reader and writer.
+!/src/adapters/outbound/logs/
+/src/adapters/outbound/logs/*
+!/src/adapters/outbound/logs/*.rs

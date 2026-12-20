@@ -47,6 +47,7 @@ pub fn classify(status: u16, body: &Value, headers: &HeaderMap, now: u64) -> Opt
             status: 429,
             kind: FailureKind::Quota { reset_at },
             message: "Codex subscription quota exhausted".into(),
+            retry_before_dispatch: false,
             retry_after: Some(reset_at.saturating_sub(now).max(1)),
             upstream_status: Some(status),
             upstream_parameter: None,

@@ -3,6 +3,7 @@ pub mod account_commands;
 mod account_failover;
 pub use account_failover::RecoveryConfig;
 pub mod account_usage;
+pub mod logs;
 pub mod request_routing;
 mod session_affinity;
 

@@ -1,6 +1,6 @@
 //! Sequential Responses creates, with provider sessions scoped to the client socket.
 use super::super::{
-    AppState, MAX_BODY, Wire, admit, decode_request, log_model, request_log, valid_identifier,
+    AppState, MAX_BODY, Wire, admit, client_identity, decode_request, log_model, valid_identifier,
 };
 use crate::{
     domain::{GenerationRequest, RequestContext, error::ProxyError},
@@ -36,10 +36,7 @@ pub(super) async fn upgrade(
     };
     state.application.providers = state.application.providers.websocket_session();
     let session_id = Wire::Responses.session(&headers);
-    let mut metadata = HeaderMap::new();
-    if let Some(agent) = headers.get("user-agent") {
-        metadata.insert("user-agent", agent.clone());
-    }
+    let client = client_identity(&headers);
     ws.max_frame_size(MAX_BODY)
         .max_message_size(MAX_BODY)
         .max_write_buffer_size(MAX_BODY + 1024)
@@ -47,7 +44,7 @@ pub(super) async fn upgrade(
             let _slot = slot;
             tokio::select! {
                 _ = state.application.cancelled() => {}
-                _ = serve(socket, &state, metadata, session_id) => {}
+                _ = serve(socket, &state, client, session_id) => {}
             }
         })
 }
@@ -55,7 +52,7 @@ pub(super) async fn upgrade(
 async fn serve(
     socket: WebSocket,
     state: &AppState,
-    headers: HeaderMap,
+    client: (&'static str, Option<String>),
     session_id: Option<String>,
 ) {
     let (mut writer, mut reader) = socket.split();
@@ -66,7 +63,8 @@ async fn serve(
             _ => break,
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut log = request_log(&id, "openai_responses_ws", &headers);
+        let mut log = RequestLog::for_route(id.clone(), "openai_responses_ws");
+        (log.client, log.client_version) = client.clone();
         let context = RequestContext {
             request_id: id,
             session_id: session_id.clone(),
@@ -98,10 +96,16 @@ async fn serve(
                 log.fail(&error);
                 let mut frame = state.responses.encode_error(&error);
                 frame["type"] = json!("error");
-                // Codex CLI 0.179 falls back to POST on a retryable socket
-                // error even after output and with both retry limits at zero.
-                // Reject replay of this create. Preserve the actual cause below.
-                frame["status"] = json!(400);
+                // The CLI can retry over HTTP even with zero stream retries.
+                // Only allow native recovery when the create was definitely never sent.
+                if error.retry_before_dispatch {
+                    frame["status"] = json!(error.status);
+                    if let Some(seconds) = error.retry_after {
+                        frame["headers"] = json!({"retry-after": seconds.to_string()});
+                    }
+                } else {
+                    frame["status"] = json!(400);
+                }
                 frame["error"]["status"] = json!(error.status);
                 if let Some(status) = error.upstream_status {
                     frame["error"]["upstream_status"] = json!(status);

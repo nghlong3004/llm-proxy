@@ -92,6 +92,11 @@ impl Wire {
 
 fn request_log(id: &str, route: &'static str, headers: &axum::http::HeaderMap) -> RequestLog {
     let mut log = RequestLog::for_route(id.to_owned(), route);
+    (log.client, log.client_version) = client_identity(headers);
+    log
+}
+
+fn client_identity(headers: &axum::http::HeaderMap) -> (&'static str, Option<String>) {
     let product = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -103,18 +108,22 @@ fn request_log(id: &str, route: &'static str, headers: &axum::http::HeaderMap) -
             ("codex_cli", version)
         }
         _ if headers.contains_key("x-claude-code-session-id") => ("claude_code", ""),
+        _ if matches!(
+            headers.get("originator").and_then(|v| v.to_str().ok()),
+            Some("codex_exec" | "codex_tui" | "codex_cli_rs" | "codex-cli" | "codex")
+        ) || (headers.contains_key("x-codex-window-id")
+            && headers.contains_key("x-codex-turn-metadata")) =>
+        {
+            ("codex_cli", "")
+        }
         _ => ("unknown", ""),
     };
-    log.client = name;
-    if version.len() <= 24
+    let valid = version.len() <= 24
         && version.split('.').count() == 3
         && version
             .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        log.client_version = Some(version.to_owned());
-    }
-    log
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    (name, valid.then(|| version.to_owned()))
 }
 
 fn log_model(
@@ -440,4 +449,29 @@ fn valid_identifier(s: &str) -> bool {
         && s.len() <= 256
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::client_identity;
+    use axum::http::HeaderMap;
+
+    #[test]
+    fn recognize_cli_hints_without_retaining_raw_headers_or_guessing_from_route() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "other/1.0.1".parse().unwrap());
+        headers.insert("session-id", "mock".parse().unwrap());
+        assert_eq!(client_identity(&headers), ("unknown", None));
+        headers.insert("originator", "codex_tui".parse().unwrap());
+        assert_eq!(client_identity(&headers), ("codex_cli", None));
+        headers.remove("originator");
+        headers.insert("x-codex-window-id", "mock".parse().unwrap());
+        headers.insert("x-codex-turn-metadata", "mock".parse().unwrap());
+        assert_eq!(client_identity(&headers), ("codex_cli", None));
+        headers.insert("user-agent", "claude-cli/2.1.352".parse().unwrap());
+        assert_eq!(
+            client_identity(&headers),
+            ("claude_code", Some("2.1.352".into()))
+        );
+    }
 }

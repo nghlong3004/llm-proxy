@@ -69,6 +69,9 @@ def start():
     container = compose("ps", "--quiet", "proxy")
     details = json.loads(run(["docker", "inspect", container]))[0]
     assert details["HostConfig"]["NetworkMode"] == "host"
+    logging = details["HostConfig"]["LogConfig"]
+    assert logging["Type"] == "json-file"
+    assert logging["Config"]["max-size"] == "10m" and logging["Config"]["max-file"] == "3"
     assert not details["HostConfig"]["PortBindings"]
     command = details["Config"]["Cmd"]
     assert command[command.index("--listen-address") + 1] == "127.0.0.1"
@@ -133,6 +136,10 @@ def main():
         for stream in (False, True):
             status, error = request(base, "/v1/messages", {**payload, "stream": stream})
             assert status == 503 and error["type"] == "error", (status, error)
+        rows = shell("llm-proxy logs --errors --tail 2 --json")
+        assert "synthetic-docker-prompt" not in rows
+        assert [json.loads(row)["status"] for row in rows.splitlines()] == [503, 503]
+        assert "COUNT" in shell("llm-proxy logs --model sonnet")
         assert json.loads(shell("llm-proxy accounts list --output-format json"))["accounts"] == []
         permissions = shell(
             'test "$(stat -c %a "$LLM_PROXY_STATE_DIR/credentials")" = 700; '

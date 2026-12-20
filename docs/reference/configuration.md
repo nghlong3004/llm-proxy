@@ -89,23 +89,32 @@ run without session identity or encrypted replay. Errors remain errors.
 Before output, confirmed quota exhaustion, definite credential rejection or a
 pre-dispatch account change may trigger reselection. Generic 429, 5xx, model,
 permission, storage and network errors do not. No replay after output or uncertain dispatch.
+Codex CLI may retry [WebSocket connection failures](../inbounds/codex-cli.md#connection-failures)
+before any inference submission. This uses the client's existing retry settings.
 
 ## Reading request logs
 
-Match `x-request-id` to `request_id` in stderr or `<state-dir>/logs/proxy.jsonl`.
+Use [the request viewer](cli.md#request-logs) for summaries. For raw events,
+match `x-request-id` to `request_id` in stderr or `<state-dir>/logs/proxy.jsonl`.
 
 ```sh
-grep -F 'REQUEST_ID' "$HOME/.local/state/llm-proxy/logs/proxy.jsonl"
+grep -aF 'REQUEST_ID' "$HOME/.local/state/llm-proxy/logs/proxy.jsonl"
+journalctl --user -u llm-proxy -f -o cat
+docker compose logs -f --tail 50 proxy
 ```
 
 | Event | What to check |
 | --- | --- |
 | `request_validation_failed` | `stage`, `error.code`, `error.message`, `error.field`, `error.received` and `error.supported`. Indices start at zero. |
 | `request_route_selected` (debug) | Requested and routed model IDs when safe to log |
-| `upstream_attempt` | Provider, endpoint, transport and Responses format |
+| `upstream_attempt` | Provider, endpoint, transport, effort and actual outbound model when allowlisted |
+| `provider_attempt_finished` | Account ID, selection number, dispatch count, timing and outcome such as `reselect` |
 | `upstream_response_headers` | HTTP status and time to headers for each send |
 | `upstream_websocket_idle_closed` | Why a socket was retired between turns, such as `peer_closed`, `connection_lost` or `pong_timeout` |
-| `request_failed` | `upstream_status`, `upstream_parameter` and whether output was `committed`. A stream can fail after HTTP 200. |
+| `request_failed` | `upstream_status`, `upstream_parameter`, optional numeric `websocket_close_code` and whether output was `committed`. A stream can fail after HTTP 200. |
 
 Failures have top-level fields. Other events use `fields`. Terminal `elapsed_ms`
 covers the full request. Logs omit credentials, prompts, tool payloads and reasoning.
+The writer retains the active file and two archives of about 10 MiB each.
+Compose separately caps the Docker JSON log at three 10 MB files when the
+container is created. The systemd journal uses the host retention policy.

@@ -1,4 +1,5 @@
 //! Resource/action CLI parsing and presentation, with hidden legacy account shortcuts.
+mod logs;
 mod status;
 mod usage;
 use crate::{
@@ -24,6 +25,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// View local request history or follow new requests.
+    Logs(logs::LogArgs),
     /// Xem trạng thái account.
     #[command(hide = true)]
     Status(StatusArgs),
@@ -166,8 +169,9 @@ impl From<LoginMethod> for bootstrap::LoginMethod {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let store = bootstrap::open_store(cli.state_dir);
+    let store = bootstrap::open_store(cli.state_dir.clone());
     match cli.command {
+        Command::Logs(args) => logs::run(cli.state_dir, args).await?,
         Command::Status(StatusArgs {
             provider,
             refresh,

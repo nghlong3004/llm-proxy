@@ -10,6 +10,26 @@ pub const RULES: ModelRules = ModelRules {
     resolve,
 };
 
+/// Derive the diagnostic allowlist from trusted configuration, never from a request.
+pub(crate) fn loggable_ids(
+    routing: &crate::application::request_routing::ConfiguredRequestRoutingPolicy,
+) -> std::collections::BTreeSet<String> {
+    let mut models = std::collections::BTreeSet::new();
+    for id in routing.catalog().iter().chain(routing.review_model.iter()) {
+        let search = routing
+            .models
+            .get(id)
+            .and_then(|policy| policy.search_model.as_deref());
+        let route = resolve(id, search);
+        models.insert(route.model);
+        if let RouteOptions::Codex(options) = route.options {
+            models.insert(options.search_model);
+        }
+    }
+    models.retain(|id| id.len() <= 128);
+    models
+}
+
 // Accept versioned GPT IDs without advertising an account-specific list of models.
 fn accepts(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("gpt-") else {

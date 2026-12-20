@@ -1304,13 +1304,103 @@ async fn websocket_warmup_and_continuation_are_local_to_one_connection_and_model
     server.abort();
 }
 
+async fn websocket_proxy(
+    store: Store,
+    upstream: &tokio::net::TcpListener,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use llm_proxy::{
+        adapters::inbound::http::router, bootstrap, ports::llm_provider::ProviderRegistry,
+    };
+    let config = Config {
+        providers: Providers {
+            codex: CodexConfig {
+                endpoint: format!("http://{}/responses", upstream.local_addr().unwrap()),
+                ..Default::default()
+            },
+        },
+        ..Config::default()
+    };
+    let mut providers = ProviderRegistry::default();
+    providers.register(Arc::new(
+        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
+    ));
+    let (url, server) = serve(router(bootstrap::http_state(store, config, providers))).await;
+    let endpoint = format!("{}/v1/responses", url.replace("http://", "ws://"));
+    (endpoint, server)
+}
+
+#[tokio::test]
+#[ignore = "requires loopback sockets"]
+async fn websocket_retries_require_a_transient_handshake_and_zero_dispatches() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.login("a", credential("a", u64::MAX)).unwrap();
+    store.login("b", credential("b", u64::MAX)).unwrap();
+    let (endpoint, server) = websocket_proxy(store, &listener).await;
+    let (mut client, _) = connect_async(endpoint).await.unwrap();
+    let full = json!({"type": "response.create", "model": "gpt-5.5", "input": "fixture"});
+
+    timeout(Duration::from_secs(5), async {
+        client.send(Message::text(full.to_string())).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        drop(tcp);
+        let frame = client.next().await.unwrap().unwrap();
+        let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(error["status"], 502);
+        assert_eq!(error["error"]["code"], "upstream_transport_error");
+
+        for (status, dispatched, outer) in [
+            (503, false, 502),
+            (403, false, 400),
+            (429, false, 400),
+            (503, true, 400),
+        ] {
+            client.send(Message::text(full.to_string())).await.unwrap();
+            if dispatched {
+                // A quota rejection moves this create to another account. Its new
+                // handshake must not reset the shared inference dispatch counter.
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut first = accept_async(tcp).await.unwrap();
+                assert!(first.next().await.unwrap().unwrap().is_text());
+                let quota = json!({
+                    "type": "response.failed",
+                    "response": {"error": {"code": "usage_limit_reached", "resets_in_seconds": 3600}}
+                });
+                first.send(Message::text(quota.to_string())).await.unwrap();
+            }
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let rejection =
+                format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nRetry-After: 2\r\n\r\n");
+            tcp.write_all(rejection.as_bytes()).await.unwrap();
+            let frame = client.next().await.unwrap().unwrap();
+            let error: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(error["status"], outer);
+            assert_eq!(error["error"]["upstream_status"], status);
+            if outer == 502 {
+                assert_eq!(error["headers"]["retry-after"], "2");
+            } else {
+                assert!(error.get("headers").is_none());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires loopback sockets"]
 async fn idle_websocket_answers_pings_and_reconnects_only_for_full_input() {
     use futures_util::{SinkExt, StreamExt};
-    use llm_proxy::{
-        adapters::inbound::http::router, bootstrap, ports::llm_provider::ProviderRegistry,
-    };
     use tokio::{
         net::TcpListener,
         time::{Duration, timeout},
@@ -1318,24 +1408,10 @@ async fn idle_websocket_answers_pings_and_reconnects_only_for_full_input() {
     use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config {
-        providers: Providers {
-            codex: CodexConfig {
-                endpoint: format!("http://{}/responses", listener.local_addr().unwrap()),
-                ..Default::default()
-            },
-        },
-        ..Config::default()
-    };
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.login("a", credential("a", u64::MAX)).unwrap();
-    let mut providers = ProviderRegistry::default();
-    providers.register(Arc::new(
-        Codex::new(store.clone(), config.providers.codex.clone()).unwrap(),
-    ));
-    let (url, server) = serve(router(bootstrap::http_state(store, config, providers))).await;
-    let endpoint = format!("{}/v1/responses", url.replace("http://", "ws://"));
+    let (endpoint, server) = websocket_proxy(store, &listener).await;
     let (mut client, _) = connect_async(endpoint).await.unwrap();
     let full = json!({
         "type": "response.create", "model": "gpt-5.5", "input": "fixture",

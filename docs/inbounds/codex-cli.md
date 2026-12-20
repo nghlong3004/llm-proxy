@@ -34,7 +34,8 @@ when the tier is absent. It controls credentials, model, streaming and storage.
 
 ## WebSocket
 
-With `supports_websockets = true`, the CLI upgrades `GET /v1/responses`.
+Keep `supports_websockets = true` as in the example. The CLI upgrades
+`GET /v1/responses` and handles reconnects without an extra proxy setting.
 The proxy opens a dedicated upstream socket on the first `response.create`.
 It forwards warmups and sequential turns without replaying failures over HTTP.
 
@@ -47,11 +48,32 @@ Continuations keep the original format. If the original connection is gone, the
 proxy returns `previous_response_not_found`. This also happens when quota exhaustion
 moves a continuation to a different account. The client must send full input to
 resume. Codex CLI 0.179.0 did so automatically in isolated quota tests.
-For HTTP-only networks set `supports_websockets = false`.
 
-A terminal socket error uses outer status 400 to discourage client retries.
+### Connection failures
+
+If the upstream handshake times out, loses its connection, fails TLS or returns
+HTTP 500, 502, 503 or 504, the proxy can return a retryable WebSocket error
+with outer status 502. This requires zero inference dispatches across all
+account selections for the request and no committed output. The CLI controls
+backoff, reconnects and HTTP fallback. A numeric `Retry-After` is forwarded on
+retryable handshake errors.
+
+After a write begins, the proxy uses outer status 400 for transport errors
+to discourage automatic replay, even if no output arrived.
 Read `error.status`, `error.code` and `error.upstream_status` for the cause.
 Match `request_id` to [request logs](../reference/configuration.md#reading-request-logs).
+If the upstream closes a stream mid-turn, `llm-proxy logs --errors -v`
+shows whether output was committed and the numeric WebSocket close code when
+available. Close reason text is discarded. The proxy never replays a dispatched
+turn after a transport failure. Check any tool effects before asking the CLI to continue.
+
+Codex CLI 0.179.0 treats a direct WebSocket close before completion as a
+[stream error](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L1319-L1323).
+Its [retry loop](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/responses_retry.rs#L177-L205)
+can submit the request again even after partial output. In isolated tests,
+repeated closes caused five WebSocket retries by default, followed by HTTP.
+Setting `stream_max_retries = 0` still allowed the switch to HTTP. Even when
+`committed=false`, a sent request may already be running upstream.
 
 ## Isolated reproduction
 
@@ -59,8 +81,9 @@ The Linux smoke uses disposable state, a mock upstream and Codex CLI 0.175.0,
 0.178.0 or 0.179.0. Add `--websocket` for both socket hops (Python `websockets` 15)
 or `--code-mode` for the extra Code Mode case.
 With 0.179.0 the proxy smoke also exhausts one account on a tool result and
-checks the full history received by a second account. The WebSocket case
-allows one CLI stream retry to reconnect and resend that history.
+checks the full history received by a second account. WebSocket checks cover
+native recovery after a rejected upgrade and a single dispatch when the
+upstream closes before or after the first text delta.
 
 ```sh
 cargo build --release --locked

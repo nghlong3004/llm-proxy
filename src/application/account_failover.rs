@@ -233,7 +233,7 @@ pub(super) fn generate(
                 },
                 Ok(Err(error)) | Err(error) => error,
             };
-            let failure = match await_step(
+            let mut failure = match await_step(
                 handle_failure(&state, &account, &error, affinity, permit.clone()),
                 &mut shutdown,
                 deadline.as_mut(),
@@ -260,6 +260,8 @@ pub(super) fn generate(
                 Ok(Ok(_)) => error,
                 Ok(Err(terminal)) | Err(terminal) => terminal,
             };
+            // A fresh connection can fail after another selection already submitted this turn.
+            failure.retry_before_dispatch &= budget.dispatches.used() == 0 && !log.committed();
             log.finish("failed", Some(&failure));
             yield Err(failure);
             return;

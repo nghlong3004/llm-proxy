@@ -187,7 +187,8 @@ pub async fn serve(
     let provider_config = config.providers.codex.clone();
     let codex =
         tokio::task::spawn_blocking(move || Codex::new(provider_store, provider_config)).await??;
-    providers.register(Arc::new(codex));
+    let models = crate::adapters::outbound::codex::models::loggable_ids(&config.routing());
+    providers.register(Arc::new(codex.with_log_models(models)));
     providers.get(&config.default_provider)?;
     for policy in config.models.values() {
         if let Some(provider) = &policy.provider {
@@ -221,4 +222,17 @@ pub async fn serve(
     application.providers.shutdown().await;
     tracing::info!(event = "proxy_stopped");
     result
+}
+
+pub fn log_query(
+    state_dir: Option<PathBuf>,
+    filter: crate::domain::log::LogFilter,
+) -> Result<crate::application::logs::LogQuery<impl crate::ports::log_repository::LogRepository>> {
+    use crate::adapters::outbound::logs::{JsonLogs, account_names};
+    let root = state_dir.map(Ok).unwrap_or_else(config::state_dir)?;
+    Ok(crate::application::logs::LogQuery::new(
+        JsonLogs::new(&root),
+        account_names(&root),
+        filter,
+    ))
 }

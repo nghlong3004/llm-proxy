@@ -19,6 +19,7 @@ pub enum FailureKind {
 pub(crate) struct Diagnostic {
     pub message: &'static str,
     pub field: String,
+    pub websocket_close_code: Option<u16>,
     pub received: Option<&'static str>,
     pub supported: &'static [&'static str],
 }
@@ -32,6 +33,8 @@ pub struct ProxyError {
     pub status: u16,
     pub kind: FailureKind,
     pub message: String,
+    /// The provider explicitly identified a transient failure before inference submission.
+    pub(crate) retry_before_dispatch: bool,
     pub retry_after: Option<u64>,
     pub upstream_status: Option<u16>,
     /// Only recognized wire field names; never retain an upstream-supplied value.
@@ -57,6 +60,7 @@ impl ProxyError {
             status,
             kind,
             message: message.into(),
+            retry_before_dispatch: false,
             retry_after: None,
             upstream_status: None,
             upstream_parameter: None,
@@ -76,6 +80,11 @@ impl ProxyError {
 
     pub(crate) fn describe(mut self, message: &'static str) -> Self {
         self.diagnostic.get_or_insert_default().message = message;
+        self
+    }
+
+    pub(crate) fn websocket_close(mut self, code: Option<u16>) -> Self {
+        self.diagnostic.get_or_insert_default().websocket_close_code = code;
         self
     }
 
@@ -145,6 +154,7 @@ impl From<crate::domain::account::SelectionError> for ProxyError {
                     reset_at: crate::domain::time::now().saturating_add(retry_after),
                 },
                 message: "All signed-in accounts have exhausted their quota".into(),
+                retry_before_dispatch: false,
                 retry_after: Some(retry_after),
                 upstream_status: None,
                 upstream_parameter: None,
