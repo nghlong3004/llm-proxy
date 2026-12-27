@@ -1,8 +1,6 @@
 //! File configuration. Routing and provider-specific model rules live outside the parser.
-use crate::adapters::outbound::codex::config::{
-    CodexConfig, DEFAULT_REVIEW_MODEL, normalize_provider_keys,
-};
-pub use crate::application::{RecoveryConfig, request_routing::ModelPolicy};
+use crate::adapters::outbound::codex::config::CodexConfig;
+pub use crate::application::RecoveryConfig;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,20 +10,18 @@ use std::{
 };
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Providers {
+    #[serde(flatten)]
+    pub compatible: BTreeMap<String, crate::adapters::outbound::openai_compatible::Settings>,
     pub codex: CodexConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    #[serde(alias = "default_backend")]
     pub default_provider: String,
-    pub aliases: BTreeMap<String, String>,
-    pub models: BTreeMap<String, ModelPolicy>,
     pub listen_address: IpAddr,
-    #[serde(alias = "port")]
     pub listen_port: u16,
     pub providers: Providers,
     pub log_level: String,
@@ -36,8 +32,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_provider: "codex".into(),
-            aliases: BTreeMap::new(),
-            models: BTreeMap::new(),
             listen_address: Ipv4Addr::LOCALHOST.into(),
             listen_port: 18765,
             providers: Providers::default(),
@@ -47,19 +41,21 @@ impl Default for Config {
         }
     }
 }
-/// The review provider inherits the default route unless overridden.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// An omitted classifier is independent of the active conversation provider.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoReviewConfig {
     pub provider: Option<String>,
     pub model: Option<String>,
 }
-impl Default for AutoReviewConfig {
-    fn default() -> Self {
-        Self {
-            provider: None,
-            model: Some(DEFAULT_REVIEW_MODEL.into()),
-        }
+
+impl Providers {
+    pub(crate) fn mappings(&self) -> impl Iterator<Item = (&str, &BTreeMap<String, String>)> {
+        std::iter::once(("codex", &self.codex.models)).chain(
+            self.compatible
+                .iter()
+                .map(|(id, settings)| (id.as_str(), &settings.models)),
+        )
     }
 }
 
@@ -68,38 +64,34 @@ impl Config {
         let path = directory.join("config.toml");
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                let mut table: toml::Table =
-                    toml::from_str(&text).context("Invalid config.toml")?;
-                normalize_provider_keys(&mut table)?;
-                if table.remove("default_model").is_some() {
-                    eprintln!(
-                        "WARN config.toml: default_model is ignored. Remove it and configure Claude families in [aliases]."
-                    );
+                let table: toml::Table = toml::from_str(&text).context("Invalid config.toml")?;
+                for (old, new) in [
+                    ("default_backend", "default_provider"),
+                    ("port", "listen_port"),
+                    ("codex_endpoint", "providers.codex.endpoint"),
+                    ("codex_account_endpoint", "providers.codex.account_endpoint"),
+                ] {
+                    if table.contains_key(old) {
+                        bail!("config.toml: replace {old} with {new}");
+                    }
                 }
-                if table.contains_key("model_mappings") {
-                    bail!(
-                        "config.toml: model_mappings was removed. Move Codex targets to \
-                         [aliases], e.g. sonnet = \"gpt-6.2-sol\""
-                    );
+                for key in [
+                    "aliases",
+                    "models",
+                    "profiles",
+                    "model_mappings",
+                    "default_model",
+                ] {
+                    if table.contains_key(key) {
+                        bail!(
+                            "config.toml: remove {key}. Put model mappings under [providers.<id>.models], e.g. [providers.codex.models] with sonnet = 'gpt-6.2-sol'"
+                        );
+                    }
                 }
                 if table.contains_key("tool_result_compaction") {
                     bail!(
                         "config.toml: remove [tool_result_compaction]. The proxy now preserves full tool results"
                     );
-                }
-                if let Some(models) = table.get_mut("models").and_then(toml::Value::as_table_mut) {
-                    for key in ["responses_lite", "native_web_search"] {
-                        let removed = models
-                            .iter_mut()
-                            .filter_map(|(_, value)| value.as_table_mut())
-                            .filter_map(|policy| policy.remove(key))
-                            .count();
-                        if removed > 0 {
-                            eprintln!(
-                                "WARN config.toml: remove models.*.{key}. This setting is ignored. Responses follows the client format and web search settings."
-                            );
-                        }
-                    }
                 }
                 table.try_into().context("Invalid config.toml")
             }
@@ -114,32 +106,41 @@ impl Config {
             .context("Invalid log_level; use off, error, warn, info, debug or trace")?;
         self.recovery.validate()?;
         self.providers.codex.validate()?;
+        for (id, settings) in &self.providers.compatible {
+            if id.is_empty()
+                || id == "codex"
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                bail!("Invalid compatible provider instance ID");
+            }
+            settings
+                .validate()
+                .with_context(|| format!("Invalid providers.{id}"))?;
+        }
         validate_route_provider(&self.default_provider).context("Invalid default_provider")?;
-        for (model, policy) in &self.models {
-            if let Some(provider) = &policy.provider {
-                validate_route_provider(provider)
-                    .with_context(|| format!("Invalid provider for model '{model}'"))?;
+        for (provider, mappings) in self.providers.mappings() {
+            for (alias, model) in mappings {
+                if alias.trim().is_empty() || model.trim().is_empty() {
+                    bail!("providers.{provider}.models requires nonblank aliases and model IDs");
+                }
+                if mappings.get(model).is_some_and(|other| other != model) {
+                    bail!(
+                        "providers.{provider}.models must point directly to model IDs, not other aliases"
+                    );
+                }
             }
         }
         if self.listen_port == 0 {
             bail!("Port must be between 1 and 65535");
         }
-        for (name, target) in &self.aliases {
-            if name.trim().is_empty() || target.trim().is_empty() {
-                bail!("Model aliases require nonblank names and targets");
-            }
-        }
         if let Some(provider) = &self.auto_review.provider {
             validate_route_provider(provider).context("Invalid auto_review.provider")?;
         }
-        if let Some(model) = &self.auto_review.model {
-            if model.trim().is_empty() {
-                bail!("auto_review.model cannot be empty");
-            }
-            self.routing()
-                .resolve_route(model, self.auto_review.provider.as_deref())
-                .context("Invalid auto_review.model")?;
-        }
+        self.classifier_route()
+            .context("Invalid auto_review configuration")?;
         Ok(())
     }
 }
@@ -163,13 +164,22 @@ pub fn state_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::request_routing::RouteOptions;
 
     #[test]
-    fn old_endpoint_keys_load_without_rewriting_and_serialize_as_nested_settings() {
+    fn nested_endpoints_roundtrip_and_obsolete_keys_are_rejected_without_rewriting() {
         let state = tempfile::tempdir().unwrap();
         let path = state.path().join("config.toml");
-        let text = "codex_endpoint = 'http://localhost:8123/responses'\ncodex_account_endpoint = 'https://example.org/accounts'";
+        for text in [
+            "codex_endpoint = 'https://example.org/responses'",
+            "codex_account_endpoint = 'https://example.org/accounts'",
+            "default_backend = 'codex'",
+            "port = 18765",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(Config::load(state.path()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        let text = "[providers.codex]\nendpoint = 'http://localhost:8123/responses'\naccount_endpoint = 'https://example.org/accounts'";
         std::fs::write(&path, text).unwrap();
         let config = Config::load(state.path()).unwrap();
         config.validate().unwrap();
@@ -236,55 +246,43 @@ mod tests {
     }
 
     #[test]
-    fn legacy_default_neither_registers_a_model_nor_routes_unmapped_families() {
+    fn removed_routing_tables_fail_without_rewriting_configuration() {
         let state = tempfile::tempdir().unwrap();
-        std::fs::write(
-            state.path().join("config.toml"),
-            "default_model = 'legacy'\n[aliases]\nopus = 'custom'",
-        )
-        .unwrap();
-        let config = Config::load(state.path()).unwrap();
-        config.validate().unwrap();
-        let config = config.routing();
-        let error = config
-            .resolve_route("claude-sonnet-4-6[1m]", None)
-            .unwrap_err();
-        assert!(error.to_string().contains("'sonnet' in [aliases]"));
-        assert!(config.resolve_route("legacy", None).is_err());
-        assert!(!config.catalog().contains("legacy"));
-        assert_eq!(config.resolve_route("opus", None).unwrap().model, "custom");
+        let path = state.path().join("config.toml");
+        for text in [
+            "default_model = 'legacy'",
+            "[aliases]\nopus = 'custom'",
+            "[models.custom]\nprovider = 'codex'",
+            "[profiles.custom.aliases]\nsonnet = 'custom'",
+            "[models.custom]\nresponses_lite = true\nnative_web_search = false",
+            "[models.custom]\nunknown_setting = true",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = Config::load(state.path()).unwrap_err();
+            assert!(error.to_string().contains("[providers.<id>.models]"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert!(toml::from_str::<Config>(text).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_models_resolve_without_implicit_legacy_defaults() {
+        let config: Config = toml::from_str("[providers.codex.models]\nopus='custom'").unwrap();
+        let routing = config.routing();
+        assert!(
+            routing
+                .resolve_route("claude-sonnet-4-6[1m]", None)
+                .is_err()
+        );
+        assert!(routing.resolve_route("legacy", None).is_err());
+        assert!(!routing.catalog().contains("legacy"));
+        assert_eq!(routing.resolve_route("opus", None).unwrap().model, "custom");
         assert_eq!(
-            config.resolve_route("gpt-5.4", None).unwrap().model,
+            routing.resolve_route("gpt-5.4", None).unwrap().model,
             "gpt-5.4"
         );
     }
-    #[test]
-    fn obsolete_model_flags_are_ignored_without_accepting_unknown_keys() {
-        let state = tempfile::tempdir().unwrap();
-        let path = state.path().join("config.toml");
-        let text = r#"
-            [models.custom]
-            responses_lite = true
-            native_web_search = false
-            search_model = "search"
-            [models.other]
-            responses_lite = false
-            [aliases]
-            small = "custom"
-        "#;
-        std::fs::write(&path, text).unwrap();
-        let config = Config::load(state.path()).unwrap();
-        let route = config.routing().resolve_route("small", None).unwrap();
-        assert_eq!(route.model, "custom");
-        assert!(
-            matches!(route.options, RouteOptions::Codex(options) if options.search_model == "search")
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        let encoded = toml::to_string(&config).unwrap();
-        assert!(!encoded.contains("responses_lite") && !encoded.contains("native_web_search"));
-        std::fs::write(&path, "[models.custom]\nunknown_setting = true").unwrap();
-        assert!(Config::load(state.path()).is_err());
-    }
+
     #[test]
     fn listen_address_defaults_to_loopback_and_can_be_explicitly_set_for_containers() {
         let default = serde_json::to_value(Config::default()).unwrap();

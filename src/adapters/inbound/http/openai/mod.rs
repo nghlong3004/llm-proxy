@@ -1,4 +1,5 @@
 //! OpenAI Responses client boundary. No account or upstream transport selection.
+mod normalize;
 mod request;
 mod stream;
 mod websocket;
@@ -35,6 +36,9 @@ async fn responses(State(state): State<AppState>, request: Request) -> Response 
 pub struct Responses;
 
 impl ProtocolAdapter for Responses {
+    fn normalize(&self, request: GenerationRequest) -> Result<GenerationRequest, ProxyError> {
+        normalize::translate(request)
+    }
     fn decode(&self, value: Value) -> Result<GenerationRequest, ProxyError> {
         request::decode(value)
     }

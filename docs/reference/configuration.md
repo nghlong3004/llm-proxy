@@ -1,5 +1,8 @@
 # Proxy configuration
 
+For API-key routes see [Chat Completions providers](../reference/openai-compatible.md).
+The provider ID selects an instance. Codex OAuth applies only to the codex instance.
+
 [Proxy example](../config/.local/state/llm-proxy/config.toml.example) ·
 [Client examples](../installation.md#configuration-examples) · [CLI](cli.md)
 
@@ -36,47 +39,71 @@ account_endpoint = "https://chatgpt.com/backend-api"
 ```
 
 `endpoint` serves inference and determines the hosted search URL. `account_endpoint`
-serves account usage and quota resets. The loader still accepts the old top-level
-`codex_endpoint` and `codex_account_endpoint` keys without rewriting the file.
-Specifying the same setting in both formats is an error.
+serves account usage and quota resets. Codex is built in. Its optional
+`type` field can only be `"codex"`.
 
 **Only use trusted endpoints.** They receive account credentials. URLs require
 HTTPS except on loopback and must omit credentials, query and fragment.
 
 ## Model routing
 
+Set aliases directly under the provider. A minimal Codex mapping looks like this.
+
+```toml
+[providers.codex.models]
+opus = "gpt-6.3-astra"
+sonnet = "gpt-6.2-sol"
+haiku = "gpt-6-luna"
+```
+
+[Select a provider](cli.md#switch-providers) to change the active alias map.
+Both protocols use the same map. Values are upstream model IDs. To register a
+direct-only ID, map it to itself. Aliases cannot point at other aliases.
+
 The proxy strips a trailing `[1m]` and checks in order
 
-1. Exact `[aliases]` entry pointing directly to a model ID.
-2. Registered ID (`[models]` entry or alias target).
-3. Configured Claude family alias (`haiku`, `sonnet`, `opus`, `fable`).
+1. Exact alias on the active provider.
+2. Direct ID registered as a model value. If several providers declare it,
+   the active one wins when it declares the ID. Otherwise the request fails.
+3. Claude family alias on the active provider (haiku, sonnet, opus or fable).
 4. Recognized ID or alias with a service-tier suffix.
-5. A versioned GPT ID, for example `gpt-5.5` or `gpt-6.3-astra`.
+5. A versioned GPT ID, such as `gpt-5.5`, on the active provider.
 
-Direct GPT IDs work without a config file. They start with `gpt-` and a numeric
-version (optionally dot-separated), followed by optional hyphen-separated
-lowercase alphanumeric parts, up to 128 bytes total. This checks syntax only;
-Codex decides availability and account access. Register other IDs in `[models]`
-or as alias targets. Missing mappings and unrecognized IDs return HTTP 400.
-For example, `claude-sonnet-4-6[1m]` needs `sonnet = "gpt-6.2-sol"` in `[aliases]`
-unless registered explicitly. Responses keep the requested model ID.
+To keep a GPT ID on Codex while another provider is active, include it in
+the Codex map. `GET /v1/models` lists the active aliases and registered IDs.
+A missing mapping or unrecognized ID returns HTTP 400.
 
-`GET /v1/models` lists `[models]` IDs, alias names and alias targets only. An
-empty catalog is valid and does not prevent direct GPT requests.
-
-- `-fast` supplies `priority` and `-ultrafast` supplies `ultrafast` when
-  `service_tier` is absent. Native Responses forwards an explicit value
-  unchanged for the provider to validate.
-- `[models."MODEL_ID"]` registers a model. Optional `provider` overrides
-  `default_provider`. An exact policy takes precedence over the base model policy.
-- `search_model` in that table selects the Messages hosted search model.
-  By default, `-luna` becomes `-sol`. [Codex CLI](../inbounds/codex-cli.md) controls native search.
+Codex interprets `-fast` and `-ultrafast` as priority and ultrafast when the
+client omits service_tier. To override the Messages hosted search model,
+map a canonical ID to a search ID under `[providers.codex.search_models]`.
+By default, `-luna` becomes `-sol`.
 
 ## Action review
 
-`[auto_review]` accepts `model` (default `gpt-6-luna`) and optional `provider`.
-Recognized [Claude Code](../inbounds/claude-code.md#action-review) classifier requests
-run without session identity or encrypted replay. Errors remain errors.
+Action review defaults to Codex with `gpt-6-luna`, even when conversation
+traffic uses another provider. To set a different starting route, use
+an explicit provider and a direct ID or an alias from that provider.
+
+```toml
+[auto_review]
+provider = "example"
+model = "haiku"
+```
+
+If only `model` is set, it resolves once using the configured `default_provider`
+and normal direct-ID ownership. Switching conversations never changes that route.
+[Switch the classifier](cli.md#switch-providers) with
+`llm-proxy use --classifier <provider>`. Returning to the configured classifier
+provider restores its explicit model. For other providers or an omitted model,
+the proxy uses the provider's `classifier` alias first, then `gpt-6-luna` for
+Codex or the provider's `sonnet` alias for Chat. A Chat provider without either
+alias needs an explicit review model. The CLI rejects an unusable selection
+before writing it.
+
+Recognized [Claude Code](../inbounds/claude-code.md#action-review) reviews and
+their token counts use the classifier selection. Reviews run without session
+identity or encrypted replay. Errors remain errors. Verify structured output
+support before sending reviews that require a JSON schema to a Chat provider.
 
 ## Recovery
 

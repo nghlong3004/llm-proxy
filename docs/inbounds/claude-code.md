@@ -1,5 +1,8 @@
 # Claude Code
 
+For API-key routes see [Chat Completions providers](../reference/openai-compatible.md).
+The Codex OAuth setup below applies only to native Codex upstreams.
+
 1. [Start the proxy](../installation.md) with a signed-in Codex account.
 2. Merge the proxy environment and model settings from
    [settings.json.example](../config/.claude/settings.json.example) into
@@ -27,11 +30,14 @@ Claude Code manages permissions, local tools and the conversation.
 | WebSearch | Codex runs hosted search with supported domain filters. `max_uses` is unenforced. |
 | Output | JSON schema and reasoning summaries are supported. A positive `max_tokens` does not cap Codex output. |
 
-Documents, remote images, Anthropic sampling controls and hosted code execution
-are unsupported.
+The native Codex route does not implement Anthropic sampling controls.
+[Chat routes](../reference/openai-compatible.md#optional-capabilities) translate
+temperature, top_p and stop sequences. Documents, remote images and hosted
+code execution are unsupported.
 
-`POST /v1/messages/count_tokens` estimates usage locally for any recognized
-model. It counts roughly one token per four UTF-8 bytes of text and adds
+`POST /v1/messages/count_tokens` uses a local estimate by default. Chat providers
+can opt into [vLLM tokenization](../reference/openai-compatible.md#optional-capabilities).
+The local estimator counts roughly one token per four UTF-8 bytes of text and adds
 allowances for messages, images and tools. It needs no account or upstream call.
 The same estimate supplies initial stream usage and fills in missing input usage.
 Reported upstream usage takes precedence at completion. The breakdown in
@@ -42,6 +48,7 @@ Reported upstream usage takes precedence at completion. The breakdown in
 For clients that support a separate classifier, run
 `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude --model sonnet --permission-mode auto`.
 The proxy routes recognized reviews via [auto_review](../reference/configuration.md#action-review).
+Use `llm-proxy use --classifier codex` to switch reviews independently of chat.
 Errors never grant approval. Use regular permission prompts if review is unavailable.
 
 ## Verify

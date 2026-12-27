@@ -26,11 +26,13 @@ async fn main() -> Result<()> {
     })
     .await??;
     // Use the requested test model without changing any saved config.
-    config.aliases.clear();
-    if let Some(client_model) = client_model {
-        config.aliases.insert(client_model, model.clone());
-    }
-    config.models.entry(model).or_default();
+    config.default_provider = "codex".into();
+    config.providers.codex.models.clear();
+    config
+        .providers
+        .codex
+        .models
+        .insert(client_model.unwrap_or_else(|| model.clone()), model);
     config.validate()?;
     let provider_store = store.clone();
     let provider_config = config.providers.codex.clone();

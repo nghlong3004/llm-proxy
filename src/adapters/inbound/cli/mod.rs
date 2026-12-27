@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Local coding-agent proxy for Codex")]
+#[command(version, about = "Local coding-agent proxy")]
 struct Cli {
     /// Private state/config directory; defaults to $XDG_STATE_HOME/llm-proxy.
     #[arg(long, global = true, env = "LLM_PROXY_STATE_DIR", value_name = "PATH")]
@@ -25,6 +25,14 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Switch the active provider for new requests.
+    Use {
+        /// Select the action review provider independently of conversations.
+        #[arg(long)]
+        classifier: bool,
+        #[arg(value_name = "PROVIDER")]
+        provider: String,
+    },
     /// View local request history or follow new requests.
     Logs(logs::LogArgs),
     /// Xem trạng thái account.
@@ -171,6 +179,24 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let store = bootstrap::open_store(cli.state_dir.clone());
     match cli.command {
+        Command::Use {
+            provider,
+            classifier,
+        } => {
+            use crate::domain::RequestPurpose;
+            let purpose = if classifier {
+                RequestPurpose::ActionReview
+            } else {
+                RequestPurpose::Conversation
+            };
+            bootstrap::use_provider(store.await?, provider.clone(), purpose).await?;
+            let label = if classifier {
+                "classifier provider"
+            } else {
+                "provider"
+            };
+            println!("Selected {label} {provider}.");
+        }
         Command::Logs(args) => logs::run(cli.state_dir, args).await?,
         Command::Status(StatusArgs {
             provider,

@@ -13,6 +13,7 @@ fn cli(args: &[&str]) -> std::process::Output {
 #[test]
 fn resource_commands_and_flags_match_documented_convention() {
     for (args, expected) in [
+        (vec!["use", "--help"], vec!["--classifier", "<PROVIDER>"]),
         (vec!["--help"], vec!["accounts", "serve", "--state-dir"]),
         (
             vec!["accounts", "--help"],
@@ -53,11 +54,24 @@ fn resource_commands_and_flags_match_documented_convention() {
 }
 
 #[test]
-fn removed_routing_command_and_legacy_mappings_fail_before_serving() {
+fn provider_switch_works_and_legacy_mappings_still_fail_before_serving() {
     let state = tempfile::tempdir().unwrap();
     let root = state.path().to_str().unwrap();
-    let removed = cli(&["--state-dir", root, "use", "codex"]);
-    assert_eq!(removed.status.code(), Some(2));
+    let selected = cli(&["--state-dir", root, "use", "codex"]);
+    assert!(selected.status.success());
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("active-provider")).unwrap(),
+        "codex"
+    );
+    assert!(
+        !cli(&["--state-dir", root, "use", "unknown"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("active-provider")).unwrap(),
+        "codex"
+    );
     for group in ["claude_code", "codex"] {
         let config = format!("[model_mappings.{group}]\nsonnet = {{ codex = 'gpt-5.5' }}");
         std::fs::write(state.path().join("config.toml"), config).unwrap();
@@ -65,7 +79,7 @@ fn removed_routing_command_and_legacy_mappings_fail_before_serving() {
         assert!(!output.status.success());
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(
-            message.contains("model_mappings") && message.contains("[aliases]"),
+            message.contains("model_mappings") && message.contains("[providers.codex.models]"),
             "{message}"
         );
     }
@@ -812,4 +826,186 @@ fn example_config_and_codex_endpoint_remain_valid_after_rust_module_renames() {
         config.providers.codex.endpoint,
         "https://chatgpt.com/backend-api/codex/responses"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires synthetic loopback sockets"]
+async fn use_switches_both_clients_on_one_running_server() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    use std::{process::Stdio, time::Duration};
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let mock = Router::new().route(
+        "/api/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["messages"][0]["role"] == "system" {
+                assert_eq!(body["model"], "example-classifier");
+                return Err(axum::http::StatusCode::FORBIDDEN);
+            }
+            assert_eq!(body["model"], "example-large");
+            Ok(Json(
+                json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
+            ))
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(upstream, mock).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_str().unwrap();
+    let config = include_str!("../docs/config/openai-compatible.toml.example")
+        .replace("https://gateway.example.com", &format!("http://{addr}"))
+        + "\nclassifier='example-classifier'\n[providers.example.options]\nreasoning_effort=true\neffort_map.example-large={medium='high'}\n";
+    assert!(!config.contains("https://"));
+    let path = state.path().join("config.toml");
+    std::fs::write(&path, &config).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = socket.local_addr().unwrap();
+    drop(socket);
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    assert!(cli(&["--state-dir", root, "use", "codex"]).status.success());
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+            .args([
+                "--state-dir",
+                root,
+                "serve",
+                "--listen-port",
+                &listen.port().to_string(),
+            ])
+            .env("UPSTREAM_API_KEY", "mock-value")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let health = format!("http://{listen}/health");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.get(&health).send().await.is_err() {
+            assert!(server.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (switch, expected) in [
+        (None, "codex"),
+        (Some("example"), "example"),
+        (Some("codex"), "codex"),
+    ] {
+        if let Some(name) = switch {
+            assert!(cli(&["--state-dir", root, "use", name]).status.success());
+        }
+        let status: Value = client
+            .get(&health)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["provider"], expected);
+        for (endpoint, body) in [
+            (
+                "messages",
+                json!({"model":"sonnet","messages":[{"role":"user","content":"hello"}],
+                    "output_config":{"effort":"medium"}}),
+            ),
+            ("responses", json!({"model":"agent","input":"hello"})),
+        ] {
+            let response = client
+                .post(format!("http://{listen}/v1/{endpoint}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                if expected == "codex" { 503 } else { 200 }
+            );
+        }
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = cli(&[
+                "--state-dir",
+                root,
+                "logs",
+                "--provider",
+                "example",
+                "--json",
+            ]);
+            assert!(output.status.success());
+            let rows: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            if rows.len() == 2 {
+                assert_eq!(rows[0]["reasoning_effort"], "high");
+                assert!(rows[1]["reasoning_effort"].is_null());
+                for row in rows {
+                    assert_eq!(row["actual_model"], "example-large");
+                    assert_eq!(row["endpoint"], "chat_completions");
+                    assert!(row["account_id"].is_null());
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // An empty Codex registry yields 503. The mock classifier deliberately
+    // rejects with 403 so no test ever fabricates a permission verdict.
+    let review = || {
+        client
+            .post(format!("http://{listen}/v1/messages"))
+            .json(&json!({
+                "model":"sonnet",
+                "system":"You are a security monitor for autonomous AI coding agents.",
+                "messages":[{"role":"user","content":"synthetic review"}]
+            }))
+    };
+    assert!(
+        cli(&["--state-dir", root, "use", "example"])
+            .status
+            .success()
+    );
+    assert_eq!(review().send().await.unwrap().status(), 503);
+    let select = |name| {
+        cli(&["--state-dir", root, "use", "--classifier", name])
+            .status
+            .success()
+    };
+    assert!(select("example"));
+    assert_eq!(review().send().await.unwrap().status(), 403);
+    assert!(cli(&["--state-dir", root, "use", "codex"]).status.success());
+    assert!(!select("unknown"));
+    assert_eq!(review().send().await.unwrap().status(), 403);
+    let saved = state.path().join("active-classifier");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "example");
+    std::fs::write(&saved, "removed").unwrap();
+    assert!(review().send().await.unwrap().status().is_server_error());
+    assert!(select("codex"));
+    assert_eq!(review().send().await.unwrap().status(), 503);
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("active-provider")).unwrap(),
+        "codex"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("config.toml")).unwrap(),
+        config
+    );
+    task.abort();
 }

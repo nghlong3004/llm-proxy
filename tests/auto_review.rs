@@ -1,4 +1,5 @@
 //! Client-side review routing uses the same Provider contract as conversation generation.
+mod support;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -110,7 +111,7 @@ fn fixture(config: Config) -> (tempfile::TempDir, AppState, Arc<Mutex<Vec<Seen>>
 }
 fn config() -> Config {
     Config {
-        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
+        providers: support::mapped("codex", &[("sonnet", "gpt-6.1-sol")]),
         auto_review: AutoReviewConfig {
             provider: Some("review-test".into()),
             model: Some("gpt-5.5-fast".into()),
@@ -188,23 +189,19 @@ async fn unknown_review_provider_does_not_fall_back_to_conversation() {
 #[test]
 fn omitted_review_model_defaults_to_luna_without_changing_conversation() {
     for input in [
-        "aliases.sonnet = 'gpt-6.1-sol'",
-        "aliases.sonnet = 'gpt-6.1-sol'\n[auto_review]",
-        "aliases.sonnet = 'gpt-6.1-sol'\n[auto_review]\nprovider = 'codex'",
+        "providers.codex.models.sonnet = 'gpt-6.1-sol'",
+        "providers.codex.models.sonnet = 'gpt-6.1-sol'\n[auto_review]",
+        "providers.codex.models.sonnet = 'gpt-6.1-sol'\n[auto_review]\nprovider = 'codex'",
     ] {
         let config: Config = toml::from_str(input).unwrap();
         config.validate().unwrap();
-        assert_eq!(config.auto_review.model.as_deref(), Some("gpt-6-luna"));
+        assert!(config.auto_review.model.is_none());
         let policy = config.routing();
         let mut request = Messages.decode(payload(false)).unwrap();
         assert_eq!(policy.route(&request).unwrap().model, "gpt-6.1-sol");
         request.purpose = RequestPurpose::ActionReview;
         assert_eq!(policy.route(&request).unwrap().model, "gpt-6-luna");
     }
-    assert_eq!(
-        AutoReviewConfig::default().model.as_deref(),
-        Some("gpt-6-luna")
-    );
 }
 
 #[test]
@@ -212,7 +209,10 @@ fn configured_policy_inherits_each_override_independently_and_keeps_model_tiers(
     for provider in [None, Some("review-test")] {
         for model in [None, Some("gpt-5.5-ultrafast")] {
             let config = Config {
-                aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
+                providers: llm_proxy::config::Providers {
+                    codex: support::mapped("codex", &[("sonnet", "gpt-6.1-sol")]).codex,
+                    ..support::mapped("review-test", &[("classifier", "test-classifier")])
+                },
                 auto_review: AutoReviewConfig {
                     provider: provider.map(str::to_owned),
                     model: model.map(str::to_owned),
@@ -231,9 +231,9 @@ fn configured_policy_inherits_each_override_independently_and_keeps_model_tiers(
             assert_eq!(
                 review.model,
                 if provider.is_some() {
-                    model.unwrap_or("gpt-6.1-sol")
+                    model.unwrap_or("test-classifier")
                 } else {
-                    model.map(|_| "gpt-5.5").unwrap_or("gpt-6.1-sol")
+                    model.map(|_| "gpt-5.5").unwrap_or("gpt-6-luna")
                 }
             );
         }
@@ -254,7 +254,7 @@ fn review_config_rejects_blank_unknown_and_unregistered_models() {
         assert!(invalid, "accepted {snippet}");
     }
     let config: Config =
-        toml::from_str("[auto_review]\nmodel = 'custom-review'\n[models.custom-review]\n").unwrap();
+        toml::from_str("[auto_review]\nmodel = 'custom-review'\n[providers.codex.models]\ncustom-review='custom-review'\n").unwrap();
     config.validate().unwrap();
 }
 struct InjectedPolicy(std::sync::atomic::AtomicUsize);
@@ -392,7 +392,7 @@ async fn native_default_classifier_codex_fast_route_is_frozen_across_account_fai
     use llm_proxy::ports::request_routing::ServiceTier;
     let config = Config {
         default_provider: "test-provider".into(),
-        aliases: [("sonnet".into(), "claude-sonnet-4-6".into())].into(),
+        providers: support::mapped("test-provider", &[("sonnet", "claude-sonnet-4-6")]),
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),
             model: Some("gpt-5.5-fast".into()),

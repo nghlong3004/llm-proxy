@@ -1,0 +1,27 @@
+# The default is codex. Select another provider with llm-proxy use example.
+[providers.codex.models]
+opus = "gpt-6.3-astra"
+sonnet = "gpt-6.2-sol"
+haiku = "gpt-6-luna"
+agent = "gpt-6.2-sol"
+
+[providers.example]
+type = "openai_compatible"
+base_url = "https://gateway.example.com/api/v1/"
+api_key_env = "UPSTREAM_API_KEY"
+
+[providers.example.models]
+opus = "example-large"
+sonnet = "example-large"
+haiku = "example-small"
+agent = "example-large"
+# Optional model for llm-proxy use --classifier example. Defaults to sonnet.
+# classifier = "example-small"
+
+# Optional scaling of older tool screenshots on this provider.
+# [providers.example.options.image_history]
+# enabled = true
+# keep_original = 3
+# medium_count = 7
+# medium_scale = 0.5
+# old_scale = 0.25

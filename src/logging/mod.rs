@@ -72,7 +72,7 @@ impl RequestLog {
         );
     }
 
-    pub fn counted(&mut self, tokens: u64) {
+    pub fn counted(&mut self, tokens: u64, token_source: &'static str) {
         self.finished = true;
         tracing::info!(
             request_id = %self.id,
@@ -82,6 +82,7 @@ impl RequestLog {
             model = self.model.as_deref(),
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             input_tokens = tokens,
+            token_source,
             event = "request_completed"
         );
     }
@@ -138,7 +139,7 @@ impl RequestLog {
 // Never log ProxyError.message, even for unclassified client or upstream errors.
 fn failure_message(error: &ProxyError) -> &'static str {
     match error.code {
-        "unknown_model" => return "Unknown model. Check [aliases] and GET /v1/models",
+        "unknown_model" => return "Unknown model. Check [providers.<id>.models] and GET /v1/models",
         "token_preparation_capacity" => return "Provider request preparation is at capacity",
         "inference_dispatch_limit" => return "Inference dispatch limit reached",
         "account_selection_limit" => return "Account selection limit reached",

@@ -3,21 +3,25 @@
 ```mermaid
 flowchart LR
     A["Claude Code"] -->|"POST /v1/messages"| M["Messages"]
-    C["Codex CLI"] -->|"POST or WebSocket /v1/responses"| R["Native Responses"]
+    C["Codex CLI"] -->|"POST or WebSocket /v1/responses"| R["Responses"]
     M --> P["Resolve model and provider"]
     R --> P
-    P --> G["Select account"]
+    P -->|Codex| G["Select account"]
+    P -->|API key| K["Normalize full history"]
+    K --> H["Chat Completions HTTP/SSE"]
     S[("Private account store")] -.-> G
     G --> T["codex/messages"]
     G --> N["codex/responses"]
     T -->|"Full Responses over HTTP/SSE"| U["Codex"]
     N -->|"HTTP/SSE or dedicated WebSocket"| U
-    A -->|"POST /v1/messages/count_tokens"| L["Recognize model and estimate locally"]
+    A -->|"POST /v1/messages/count_tokens"| L["Optional provider count or local estimate"]
 ```
 
 [Claude Code](inbounds/claude-code.md) needs translation in both directions.
 [Codex CLI](inbounds/codex-cli.md) already speaks Responses. Each client runs
-its own tools. The proxy preserves full tool results and rejects oversized input.
+its own tools. The proxy rejects oversized input. Chat providers can opt into
+[scaling older tool screenshots](reference/openai-compatible.md#tool-screenshot-history).
+Direct user images and native routes retain their original data.
 
 ## Dependencies
 
@@ -36,8 +40,9 @@ its own tools. The proxy preserves full tool results and rejects oversized input
 | `logging/` | Request lifecycle and safe diagnostics |
 | `adapters/outbound/logs/` | Background JSONL writer, formatting, rotation and read-only cursors |
 | `application/logs.rs` | Join attempts, filter and tail request summaries through `LogRepository` |
+| `adapters/outbound/openai_compatible/` | API-key transport, Chat requests and stateful JSON/SSE translation |
 | `adapters/outbound/codex/` | Dispatch, account usage, quota detection and reasoning signatures |
-| `codex/config.rs` | Provider defaults, endpoint validation and legacy endpoint keys |
+| `codex/config.rs` | Endpoint validation, model mappings and hosted search overrides |
 | `codex/models.rs` | Direct GPT ID recognition, service tiers and hosted search defaults |
 | `codex/auth/` | Codex browser/device OAuth, token identity and refresh lifecycle |
 | `codex/messages/` | Translate the domain message model, tools and hosted search |
@@ -60,12 +65,37 @@ Expose typed settings under `[providers.<provider>]` and supply any `ModelRules`
 when composing the routing policy. The application sees routing data and recovery
 limits, not the file configuration or provider URLs. Reject unsupported protocols
 in `validate_request` before leasing an account. Implement `websocket_session`
-for providers that support it. Codex is the only registered inference provider.
+for providers that support it.
 
-The Messages token count endpoint checks the model and uses the local
-`TokenEstimator` supplied by bootstrap. It skips provider selection, account
-leases and network calls. New providers can reuse the same estimate for
-initial stream usage and missing usage fields. Prefer reported usage when available.
+## Provider selection
+
+Bootstrap builds a routing policy per provider from its own model map and
+the direct IDs registered by all providers. The [use command](reference/cli.md#switch-providers)
+persists the selected name under a cross-process lock with atomic replacement.
+Conversation and classifier preferences use separate files. Each request reads
+only the selection for its purpose and keeps that snapshot through retries.
+Standalone Codex conversations skip the lookup. Review requests still check
+for a saved classifier so a removed provider cannot silently redirect a review.
+
+## Compatible dispatch
+
+Bootstrap registers each [compatible instance](reference/openai-compatible.md)
+under its configured ID. Socket registries preserve these IDs. The application
+resolves the route before credential selection. API-key routes bypass account
+leases, affinity, refresh and quota recovery. One lazy dispatch shares the
+deadline, admission permit, shutdown signal and attempt log.
+
+Messages already provides normalized content. For compatible Responses routes,
+the inbound adapter normalizes the native envelope via ProtocolAdapter before
+dispatch. Native Codex still receives its original envelope. The Chat adapter
+emits GenerationEvent blocks or ordered transcript items for the existing
+stream encoders and buffered accumulator. It owns no client session state.
+
+The Messages token count endpoint validates the model and checks the configured
+route for an optional API-key provider counter. Native counting stays local.
+No account lease or inference dispatch is needed. The bootstrap `TokenEstimator`
+supplies counts when the provider counter is unavailable. During inference,
+reported usage takes precedence over estimates.
 
 ## Native Responses
 

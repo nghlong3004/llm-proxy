@@ -1,4 +1,5 @@
 //! Real loopback wire verification with synthetic credentials, never provider traffic.
+mod support;
 use axum::{
     Json, Router,
     body::Body,
@@ -75,12 +76,13 @@ async fn classifier_wire_uses_own_model_without_session_state_and_preserves_erro
         )
         .unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         providers: Providers {
             codex: CodexConfig {
+                models: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
                 endpoint: format!("http://{address}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),
@@ -207,12 +209,12 @@ async fn native_default_with_codex_classifier_normalizes_fast_lane_on_actual_wir
         .unwrap();
     let config = Config {
         default_provider: "test-provider".into(),
-        aliases: [("sonnet".into(), "claude-sonnet-4-6".into())].into(),
         providers: Providers {
             codex: CodexConfig {
                 endpoint: format!("http://{address}/responses"),
                 ..Default::default()
             },
+            ..support::mapped("test-provider", &[("sonnet", "claude-sonnet-4-6")])
         },
         auto_review: AutoReviewConfig {
             provider: Some("codex".into()),

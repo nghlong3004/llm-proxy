@@ -13,8 +13,10 @@ use crate::{
         account::AccountStatus, error::ProxyError, time::now,
     },
     ports::{
-        account_repository::InferenceAccountRepository, llm_provider::ProviderRegistry,
-        request_routing::RequestRoutingPolicy, token_estimator::TokenEstimator,
+        account_repository::InferenceAccountRepository,
+        llm_provider::{Authentication, ProviderRegistry},
+        request_routing::RequestRoutingPolicy,
+        token_estimator::TokenEstimator,
     },
 };
 use futures_util::StreamExt;
@@ -25,8 +27,13 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 /// Keeps admitted work bounded while blocking jobs outlive their HTTP waiter.
 pub type WorkPermit = Arc<OwnedSemaphorePermit>;
 
+pub(crate) type Selection =
+    dyn Fn(RequestPurpose) -> Result<Arc<ConfiguredRequestRoutingPolicy>, ProxyError> + Send + Sync;
+
 #[derive(Clone)]
 pub struct Application {
+    pub(crate) fixed_conversation: bool,
+    pub(crate) selection: Option<Arc<Selection>>,
     pub store: Arc<dyn InferenceAccountRepository>,
     pub routing: Arc<ConfiguredRequestRoutingPolicy>,
     recovery: RecoveryConfig,
@@ -55,6 +62,8 @@ impl Application {
         let routing = Arc::new(routing);
         let (shutdown, _) = watch::channel(false);
         Self {
+            selection: None,
+            fixed_conversation: false,
             store: Arc::new(store),
             request_policy: routing.clone(),
             routing,
@@ -64,6 +73,27 @@ impl Application {
             shutdown,
             session_affinity: Arc::default(),
         }
+    }
+    /// Each admitted request owns its routing snapshot through dispatch and retries.
+    pub(crate) async fn refresh_routing(
+        &mut self,
+        permit: Option<WorkPermit>,
+        purpose: RequestPurpose,
+    ) -> Result<(), ProxyError> {
+        if self.fixed_conversation && purpose == RequestPurpose::Conversation {
+            return Ok(());
+        }
+        if let Some(select) = self.selection.clone() {
+            let routing = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                select(purpose)
+            })
+            .await
+            .map_err(|_| ProxyError::storage())??;
+            self.request_policy = routing.clone();
+            self.routing = routing;
+        }
+        Ok(())
     }
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
@@ -77,12 +107,22 @@ impl Application {
     pub async fn generate(
         &self,
         request: GenerationRequest,
+        context: RequestContext,
+        permit: WorkPermit,
+    ) -> Result<EventStream, ProxyError> {
+        self.generate_for(request, context, permit, None).await
+    }
+
+    pub(crate) async fn generate_for(
+        &self,
+        request: GenerationRequest,
         mut context: RequestContext,
         permit: WorkPermit,
+        protocol: Option<Arc<dyn crate::ports::protocol_adapter::ProtocolAdapter>>,
     ) -> Result<EventStream, ProxyError> {
         let budget = account_failover::RecoveryBudget::new(self.recovery);
         self.routing
-            .recognize_model(&request.model)
+            .recognize_input(&request)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
         let route = Arc::new(self.request_policy.route(&request)?);
         let provider = self.providers.get(&route.provider)?;
@@ -108,6 +148,34 @@ impl Application {
                 Err(account_failover::shutdown_error())
             })
             .boxed());
+        }
+        if provider.authentication() == Authentication::ApiKey {
+            let ordered = request.transcript.is_some();
+            let request = if ordered {
+                let protocol =
+                    protocol.ok_or_else(|| ProxyError::validation("Missing transcript decoder"))?;
+                let job = permit.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = job;
+                    protocol.normalize(request)
+                })
+                .await
+                .map_err(|_| ProxyError::protocol("Transcript decoding failed"))??
+            } else {
+                request
+            };
+            let purpose = request.purpose;
+            let events = provider.generate_with_key(
+                request,
+                route.clone(),
+                context.request_id.clone(),
+                ordered,
+                budget.dispatches.clone(),
+                permit,
+            );
+            return Ok(account_failover::single_dispatch(
+                events, purpose, route, context, budget, shutdown,
+            ));
         }
         let affinity_key = session_affinity::Key::new(&request, &context, &route);
         let cache = self.session_affinity.clone();
@@ -161,13 +229,32 @@ impl Application {
         request: GenerationRequest,
         permit: WorkPermit,
     ) -> Result<u64, ProxyError> {
+        Ok(self.count_with_source(request, permit).await?.0)
+    }
+
+    pub(crate) async fn count_with_source(
+        &self,
+        request: GenerationRequest,
+        permit: WorkPermit,
+    ) -> Result<(u64, &'static str), ProxyError> {
         self.routing
-            .recognize_model(&request.model)
+            .recognize_input(&request)
             .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))?;
+        let request = Arc::new(request);
+        // Native and unregistered providers retain account-free local counting.
+        if let Ok(route) = self.routing.route(&request)
+            && let Ok(provider) = self.providers.get(&route.provider)
+            && provider.authentication() == Authentication::ApiKey
+            && let Some(count) = provider
+                .count_prompt(request.clone(), route.model, permit.clone())
+                .await?
+        {
+            return Ok((count, "upstream"));
+        }
         let estimator = self.token_estimator.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            estimator.estimate(&request)
+            (estimator.estimate(&request), "local_estimate")
         })
         .await
         .map_err(|_| ProxyError::protocol("Token estimator failed"))
@@ -186,7 +273,10 @@ impl Application {
             .count();
         Ok(HealthStatus {
             status: "ok",
-            ready: usable > 0 && self.providers.get(&provider).is_ok(),
+            ready: self
+                .providers
+                .get(&provider)
+                .is_ok_and(|p| usable > 0 || p.authentication() == Authentication::ApiKey),
             accounts: registry.accounts.len(),
             usable_accounts: usable,
             provider,

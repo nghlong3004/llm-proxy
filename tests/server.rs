@@ -1,3 +1,4 @@
+mod support;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -79,7 +80,7 @@ fn success() -> Vec<Result<GenerationEvent, ProxyError>> {
 }
 fn sonnet_config() -> Config {
     Config {
-        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
+        providers: support::mapped("codex", &[("sonnet", "gpt-5.5")]),
         ..Default::default()
     }
 }
@@ -111,7 +112,7 @@ async fn local_counts_work_without_providers_or_accounts_and_validate_models() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         default_provider: "other".into(),
-        aliases: [("sonnet".into(), "other-model".into())].into(),
+        providers: support::mapped("other", &[("sonnet", "other-model")]),
         ..Default::default()
     };
     let app = router(llm_proxy::bootstrap::http_state(

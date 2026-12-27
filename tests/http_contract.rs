@@ -1,4 +1,5 @@
 //! Loopback HTTP contracts. Run with --include-ignored outside socket-restricted sandboxes.
+mod support;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -338,12 +339,13 @@ async fn http_sse_transport_headers_and_fragmented_utf8_follow_the_native_contra
     let store = Store::open(dir.path()).unwrap();
     let a = store.login("a", credential("a", u64::MAX)).unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         providers: Providers {
             codex: CodexConfig {
+                models: [("sonnet".into(), "gpt-5.5".into())].into(),
                 endpoint: format!("{url}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -503,12 +505,13 @@ async fn anthropic_http_request_fails_over_to_codex_account_b_and_stays_there() 
         )
         .unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
         providers: Providers {
             codex: CodexConfig {
+                models: [("sonnet".into(), "gpt-5.5".into())].into(),
                 endpoint: format!("{upstream_url}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -608,12 +611,13 @@ async fn messages_http_requests_use_full_responses_contract() {
         let store = Store::open(dir.path()).unwrap();
         let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
         let config = Config {
-            aliases: [("sonnet".into(), fixture["model"].as_str().unwrap().into())].into(),
             providers: Providers {
                 codex: CodexConfig {
+                    models: [("sonnet".into(), fixture["model"].as_str().unwrap().into())].into(),
                     endpoint: format!("{url}/responses"),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -661,7 +665,7 @@ async fn corrupt_selected_credential_is_storage_failure_not_reselection_or_trans
         .join(format!("{}-{}.json", account.id, account.generation));
     std::fs::write(path, b"invalid json").unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
+        providers: support::mapped("codex", &[("sonnet", "gpt-5.5")]),
         ..Default::default()
     };
     let provider = Codex::new(store, config.providers.codex.clone()).unwrap();
@@ -717,12 +721,13 @@ async fn selected_removed_or_replaced_account_is_not_transport_or_refreshed() {
             store.login("replacement", credential("a", 0)).unwrap();
         }
         let config = Config {
-            aliases: [("sonnet".into(), "gpt-5.5".into())].into(),
             providers: Providers {
                 codex: CodexConfig {
+                    models: [("sonnet".into(), "gpt-5.5".into())].into(),
                     endpoint: format!("{url}/responses"),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -775,12 +780,13 @@ async fn native_validation_failure_preserves_status_and_safe_parameter_without_b
     let store = Store::open(dir.path()).unwrap();
     let account = store.login("fake", credential("fake", u64::MAX)).unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
         providers: Providers {
             codex: CodexConfig {
+                models: [("sonnet".into(), "gpt-6.1-sol".into())].into(),
                 endpoint: format!("{url}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -870,6 +876,7 @@ async fn definite_401_refresh_resend_spends_the_same_http_request_budget() {
                     endpoint: format!("{url}/responses"),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             recovery: llm_proxy::config::RecoveryConfig {
                 max_inference_dispatches: max_sends,
@@ -939,6 +946,7 @@ async fn malformed_sse_after_semantic_output_stays_postcommit_even_in_one_chunk(
                 endpoint: format!("{url}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1068,7 +1076,8 @@ async fn native_relay_rotates_only_before_output_and_returns_the_same_public_jso
         let store = Store::open(dir.path()).unwrap();
         store.login("a", credential("a", u64::MAX)).unwrap();
         store.login("b", credential("b", u64::MAX)).unwrap();
-        let mut config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
+        let mut config: Config =
+            toml::from_str("[providers.codex.models]\nclient = 'target'").unwrap();
         config.providers.codex.endpoint = format!("{url}/responses");
         let mut providers = llm_proxy::ports::llm_provider::ProviderRegistry::default();
         providers.register(Arc::new(
@@ -1219,6 +1228,7 @@ async fn websocket_warmup_and_continuation_are_local_to_one_connection_and_model
                 endpoint: format!("{origin}/responses"),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Config::default()
     };
@@ -1317,6 +1327,7 @@ async fn websocket_proxy(
                 endpoint: format!("http://{}/responses", upstream.local_addr().unwrap()),
                 ..Default::default()
             },
+            ..Default::default()
         },
         ..Config::default()
     };

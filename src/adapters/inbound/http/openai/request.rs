@@ -65,6 +65,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
         effort: None,
         thinking: false,
         max_output_tokens: None,
+        sampling: Default::default(),
         output_format: None,
         compact: false,
     })

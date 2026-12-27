@@ -4,17 +4,15 @@ use crate::{
     ports::request_routing::{ModelRules, RequestRoute, RequestRoutingPolicy, RouteOptions},
 };
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
 };
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub struct ModelPolicy {
-    /// Outbound provider for this canonical model; otherwise inherits default_provider.
-    pub provider: Option<String>,
+    /// A direct ID can be registered by multiple upstreams.
+    pub providers: BTreeSet<String>,
     pub search_model: Option<String>,
 }
 
@@ -23,8 +21,8 @@ pub struct ConfiguredRequestRoutingPolicy {
     pub default_provider: String,
     pub aliases: BTreeMap<String, String>,
     pub models: BTreeMap<String, ModelPolicy>,
-    pub review_model: Option<String>,
-    pub review_provider: Option<String>,
+    pub review_route: Option<RequestRoute>,
+    pub(crate) review_inputs: BTreeSet<String>,
     pub rules: &'static [ModelRules],
 }
 
@@ -42,6 +40,20 @@ impl ConfiguredRequestRoutingPolicy {
         self.model_target(requested).map(|_| ())
     }
 
+    pub(crate) fn recognize_input(&self, request: &GenerationRequest) -> Result<()> {
+        if request.purpose == RequestPurpose::ActionReview {
+            let id = request.model.strip_suffix("[1m]").unwrap_or(&request.model);
+            let base = self.base_model(id);
+            if self.review_inputs.contains(id)
+                || self.review_inputs.contains(base)
+                || claude_family(id).is_some_and(|name| self.review_inputs.contains(name))
+            {
+                return Ok(());
+            }
+        }
+        self.recognize_model(&request.model)
+    }
+
     fn model_target<'a>(&'a self, requested: &'a str) -> Result<Cow<'a, str>> {
         let requested = requested.strip_suffix("[1m]").unwrap_or(requested);
         let base = self.base_model(requested);
@@ -53,7 +65,12 @@ impl ConfiguredRequestRoutingPolicy {
             self.aliases
                 .get(family)
                 .map(|target| Cow::Borrowed(target.as_str()))
-                .with_context(|| format!("Missing Claude model alias '{family}' in [aliases]"))
+                .with_context(|| {
+                    format!(
+                        "Missing Claude model alias '{family}' in [providers.{}.models]",
+                        self.default_provider
+                    )
+                })
         } else if base != requested
             && let Some(target) = self.aliases.get(base)
         {
@@ -109,9 +126,16 @@ impl ConfiguredRequestRoutingPolicy {
             .models
             .get(target)
             .or_else(|| self.models.get(self.base_model(target)));
-        let provider = provider_override
-            .or_else(|| policy.and_then(|policy| policy.provider.as_deref()))
-            .unwrap_or(&self.default_provider);
+        let provider = match (provider_override, policy) {
+            (Some(provider), _) => provider,
+            (None, Some(policy)) if !policy.providers.contains(&self.default_provider) => {
+                if policy.providers.len() > 1 {
+                    bail!("Ambiguous model ID. Select one of its providers with llm-proxy use");
+                }
+                policy.providers.first().context("Missing model provider")?
+            }
+            (None, _) => &self.default_provider,
+        };
         if provider.trim().is_empty() || target.trim().is_empty() {
             bail!("Request route provider and model must not be empty");
         }
@@ -151,21 +175,13 @@ fn claude_family(id: &str) -> Option<&'static str> {
 
 impl RequestRoutingPolicy for ConfiguredRequestRoutingPolicy {
     fn route(&self, request: &GenerationRequest) -> Result<RequestRoute, ProxyError> {
-        let review = request.purpose == RequestPurpose::ActionReview;
-        let model = if review {
-            self.review_model.as_deref()
-        } else {
-            None
+        if request.purpose == RequestPurpose::ActionReview {
+            return self
+                .review_route
+                .clone()
+                .ok_or_else(|| ProxyError::invalid("Classifier route unavailable"));
         }
-        .unwrap_or(&request.model);
-        self.resolve_route(
-            model,
-            if review {
-                self.review_provider.as_deref()
-            } else {
-                None
-            },
-        )
-        .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))
+        self.resolve_route(&request.model, None)
+            .map_err(|error| ProxyError::invalid(error.to_string()).with_code("unknown_model"))
     }
 }

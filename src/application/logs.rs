@@ -31,7 +31,7 @@ impl Requests {
         row.request_id = id;
         row.provider = Some(provider);
         row.account_name = self.names.get(&account).cloned();
-        row.account_id = Some(account);
+        row.account_id = (!account.is_empty()).then_some(account);
         if self.pending.len() == MAX_PENDING {
             self.pending.pop_front();
         }

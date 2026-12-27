@@ -257,7 +257,8 @@ mod tests {
                 "ws_request_header_x_openai_internal_codex_responses_lite":"true"
             }
         }));
-        let config: Config = toml::from_str("[models.fixture-model]").unwrap();
+        let config: Config =
+            toml::from_str("[providers.codex.models]\nfixture-model='fixture-model'").unwrap();
         let route = config
             .routing()
             .resolve_route("fixture-model", None)
@@ -284,7 +285,7 @@ mod tests {
     fn lite_keeps_ordered_batches_with_signed_history() {
         let config: Config = toml::from_str(
             r#"
-            [aliases]
+            [providers.codex.models]
             client = "target"
             "#,
         )
@@ -328,7 +329,8 @@ mod tests {
 
     #[test]
     fn preserves_nonconvertible_catalogs_and_unknown_fields_for_upstream() {
-        let config: Config = toml::from_str("[models.full]\n[models.lite]").unwrap();
+        let config: Config =
+            toml::from_str("[providers.codex.models]\nfull='full'\nlite='lite'").unwrap();
         let first =
             json!({"type":"additional_tools", "role":"developer","tools":[{"type":"future_tool"}]});
         let message = json!({"type":"message","role":"user","content":[{"type":"future_content"}]});
@@ -377,7 +379,7 @@ mod tests {
 
     #[test]
     fn hosted_search_and_history_need_no_model_policy() {
-        let config: Config = toml::from_str("[aliases]\nclient = 'target'").unwrap();
+        let config: Config = toml::from_str("[providers.codex.models]\nclient = 'target'").unwrap();
         let route = config.routing().resolve_route("client", None).unwrap();
         let signer = ReasoningSigner::new([0; 32]);
         for access in [false, true] {

@@ -86,8 +86,39 @@ pub(crate) fn recovery_deadline_error() -> ProxyError {
     .with_code("recovery_deadline_exceeded")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Authentication {
+    Account,
+    ApiKey,
+}
+
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
+    fn authentication(&self) -> Authentication {
+        Authentication::Account
+    }
+    /// Return None when this provider has no compatible preflight counter.
+    fn count_prompt(
+        &self,
+        _request: Arc<GenerationRequest>,
+        _model: String,
+        _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> BoxFuture<'_, Result<Option<u64>, ProxyError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn generate_with_key(
+        &self,
+        _request: GenerationRequest,
+        _route: Arc<RequestRoute>,
+        _request_id: String,
+        _ordered: bool,
+        _budget: DispatchBudget,
+        _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> EventStream {
+        Box::pin(futures_util::stream::once(async {
+            Err(ProxyError::protocol("Provider requires an account"))
+        }))
+    }
     /// Return a provider instance scoped to one client socket, if supported.
     fn websocket_session(&self) -> Option<Arc<dyn Provider>> {
         None
@@ -105,11 +136,13 @@ pub trait Provider: Send + Sync {
     }
     fn generate(
         &self,
-        request: Arc<GenerationRequest>,
-        route: Arc<RequestRoute>,
-        account: AccountIdentity,
-        context: RequestContext,
-    ) -> BoxFuture<'static, Result<EventStream, ProxyError>>;
+        _request: Arc<GenerationRequest>,
+        _route: Arc<RequestRoute>,
+        _account: AccountIdentity,
+        _context: RequestContext,
+    ) -> BoxFuture<'static, Result<EventStream, ProxyError>> {
+        Box::pin(async { Err(ProxyError::protocol("Provider does not accept accounts")) })
+    }
 
     /// Providers with preparation or retries override this to count actual dispatches.
     /// The default supports single-dispatch implementations and existing mocks.
@@ -135,11 +168,14 @@ impl ProviderRegistry {
     pub fn register(&mut self, provider: Arc<dyn Provider>) {
         self.providers.insert(provider.name().into(), provider);
     }
+    pub fn register_instance(&mut self, id: String, provider: Arc<dyn Provider>) {
+        self.providers.insert(id, provider);
+    }
     pub(crate) fn websocket_session(&self) -> Self {
         let mut registry = Self::default();
-        for provider in self.providers.values() {
+        for (id, provider) in &self.providers {
             if let Some(session) = provider.websocket_session() {
-                registry.register(session);
+                registry.register_instance(id.clone(), session);
             }
         }
         registry

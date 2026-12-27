@@ -209,8 +209,8 @@ async fn count_tokens(State(state): State<AppState>, request: Request) -> Respon
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut log = request_log(&request_id, "anthropic_count_tokens", request.headers());
     let response = match token_count(&state, request, &mut log).await {
-        Ok(count) => {
-            log.counted(count);
+        Ok((count, source)) => {
+            log.counted(count, source);
             Json(json!({"input_tokens":count})).into_response()
         }
         Err(error) => {
@@ -224,13 +224,18 @@ async fn token_count(
     state: &AppState,
     request: Request,
     log: &mut RequestLog,
-) -> Result<u64, ProxyError> {
+) -> Result<(u64, &'static str), ProxyError> {
     let permit = admit(state)?;
+    let mut state = state.clone();
     log.stage = "request_body";
-    let value = read_json(state, request).await?;
+    let value = read_json(&state, request).await?;
     log.stage = "request_translation";
+    state
+        .application
+        .refresh_routing(Some(permit.clone()), state.messages.request_purpose(&value))
+        .await?;
     log.model = log_model(&state.application.routing, &value);
     let request = decode_request(state.messages.as_ref(), value)?;
     log.stage = "token_count";
-    state.application.count_tokens(request, permit).await
+    state.application.count_with_source(request, permit).await
 }

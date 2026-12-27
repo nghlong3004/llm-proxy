@@ -115,7 +115,7 @@ def main():
             'test "$(stat -c %a "$LLM_PROXY_STATE_DIR")" = 700; '
             'grep -q "Raine Virta" /usr/share/licenses/llm-proxy/LICENSE; '
             'umask 077; tee "$LLM_PROXY_STATE_DIR/config.toml" >/dev/null',
-            data='listen_address = "192.0.2.1"\nlisten_port = 9\n[aliases]\nsonnet = "gpt-5.4"\n',
+            data='listen_address = "192.0.2.1"\nlisten_port = 9\n[providers.codex.models]\nsonnet = "gpt-5.4"\n',
         )
         container, base, health = start()
         assert health["status"] == "ok" and not health["ready"], health

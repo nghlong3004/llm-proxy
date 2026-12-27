@@ -14,6 +14,36 @@ Flags override the listener settings in [config.toml](configuration.md) for one 
 The listener defaults to `127.0.0.1:18765` and has no client
 authentication. Run one server per state directory.
 
+## Switch providers
+
+With the [combined example](../config/openai-compatible.toml.example) loaded at startup, run
+
+```sh
+llm-proxy use example
+llm-proxy use --classifier codex
+llm-proxy use --classifier example
+llm-proxy use codex
+```
+
+Plain `use` switches conversations. `use --classifier` switches only recognized
+Claude Code [action reviews](configuration.md#action-review). The example ends
+with conversations on Codex and reviews on example. A classifier receives the
+review context, so choose a provider you trust with that information.
+Use the server's state directory. New requests and WebSocket turns pick up
+the selection immediately. Start a fresh conversation when switching to avoid
+sending history to a different provider. In-flight requests keep their route.
+Private files `active-provider` and `active-classifier` persist the two
+selections independently across restarts. An unavailable saved classifier
+causes review requests to fail. Choose a configured classifier to recover.
+The command leaves config.toml and OAuth accounts intact. Use
+`llm-proxy accounts use NAME` to prefer a particular account.
+
+Define the same alias on both providers to switch without changing the
+client model. The combined example uses `agent`, `sonnet`, `opus` and `haiku`.
+A unique direct model ID always selects its owner. The server loads model
+maps and keys at startup. Restart after editing them. Codex alone requires
+no API key or selection command.
+
 ## Request logs
 
 Use a second terminal in the same state directory as the server. The viewer

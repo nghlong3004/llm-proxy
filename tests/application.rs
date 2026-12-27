@@ -1,9 +1,10 @@
 //! Exercise application use cases without any transport or concrete LLM adapter.
+mod support;
 use futures_util::{StreamExt, future::BoxFuture};
 use llm_proxy::{
     adapters::outbound::accounts::Store,
     application::Application,
-    config::{AutoReviewConfig, Config, ModelPolicy},
+    config::{AutoReviewConfig, Config},
     domain::{
         account::{
             AccountCatalog, AccountIdentity, AccountSnapshot, AccountStatus, SelectionError,
@@ -164,6 +165,7 @@ fn request(purpose: RequestPurpose) -> GenerationRequest {
         effort: Some(ReasoningEffort::High),
         thinking: false,
         max_output_tokens: None,
+        sampling: Default::default(),
         output_format: None,
         stream: true,
         compact: false,
@@ -200,7 +202,11 @@ async fn inference_and_token_counting_keep_the_full_tool_result() {
         providers.register(Arc::new(FakeProvider(seen.clone())));
         let config = Config {
             default_provider: "fake".into(),
-            aliases: [("sonnet".into(), "main-model".into())].into(),
+            auto_review: AutoReviewConfig {
+                provider: Some("fake".into()),
+                model: Some("sonnet".into()),
+            },
+            providers: support::mapped("fake", &[("sonnet", "main-model")]),
             ..Default::default()
         };
         let app = Application::new(
@@ -257,7 +263,7 @@ async fn count_endpoint_keeps_review_history_even_without_current_tool_declarati
     use tower::ServiceExt;
 
     let config = Config {
-        aliases: [("sonnet".into(), "main-model".into())].into(),
+        providers: support::mapped("codex", &[("sonnet", "main-model")]),
         ..Default::default()
     };
     let app = Application::new(
@@ -307,12 +313,14 @@ async fn application_routes_reviews_and_counts_through_injected_ports_without_ht
     providers.register(Arc::new(FakeProvider(seen.clone())));
     let config = Config {
         default_provider: "fake".into(),
-        aliases: BTreeMap::from([("sonnet".into(), "main-model".into())]),
+        providers: support::mapped(
+            "fake",
+            &[("sonnet", "main-model"), ("review-model", "review-model")],
+        ),
         auto_review: AutoReviewConfig {
             provider: None,
             model: Some("review-model".into()),
         },
-        models: BTreeMap::from([("review-model".into(), ModelPolicy::default())]),
         ..Default::default()
     };
     let estimates = Arc::new(AtomicUsize::new(0));
@@ -394,7 +402,7 @@ async fn cancelled_selection_retains_admission_until_repository_work_finishes() 
     providers.register(Arc::new(FakeProvider(seen.clone())));
     let config = Config {
         default_provider: "fake".into(),
-        aliases: [("sonnet".into(), "main-model".into())].into(),
+        providers: support::mapped("fake", &[("sonnet", "main-model")]),
         ..Config::default()
     };
     let app = Application::new(
@@ -552,7 +560,7 @@ async fn recovery_test_stream(
     }));
     let config = Config {
         default_provider: "fake".into(),
-        aliases: [("sonnet".into(), "main-model".into())].into(),
+        providers: support::mapped("fake", &[("sonnet", "main-model")]),
         recovery,
         ..Default::default()
     };

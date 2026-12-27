@@ -69,7 +69,7 @@ impl Default for RecoveryConfig {
 pub(super) struct RecoveryBudget {
     pub(super) deadline: Instant,
     max_selections: usize,
-    dispatches: DispatchBudget,
+    pub(super) dispatches: DispatchBudget,
 }
 
 impl RecoveryBudget {
@@ -101,6 +101,43 @@ pub(super) async fn await_step<T>(
         _ = deadline, if !committed => Err(recovery_deadline_error()),
         result = work => Ok(result),
     }
+}
+
+/// Instance credentials never participate in account selection, affinity or recovery.
+pub(super) fn single_dispatch(
+    mut events: EventStream,
+    purpose: RequestPurpose,
+    route: Arc<RequestRoute>,
+    context: RequestContext,
+    budget: RecoveryBudget,
+    mut shutdown: watch::Receiver<bool>,
+) -> EventStream {
+    Box::pin(async_stream::stream! {
+        let mut log = AttemptLog::new(
+            &context.request_id, "", &route, purpose, 1, &budget.dispatches,
+        );
+        let deadline = tokio::time::sleep_until(budget.deadline);
+        tokio::pin!(deadline);
+        let error = loop {
+            match await_step(events.next(), &mut shutdown, deadline.as_mut(), log.committed()).await {
+                Ok(Some(Ok(event))) => {
+                    if event.commits_generation() {
+                        log.commit();
+                    }
+                    if let Some((_, reason)) = event.completion() {
+                        log.finish(if reason.incomplete() { "incomplete" } else { "completed" }, None);
+                        yield Ok(event);
+                        return;
+                    }
+                    yield Ok(event);
+                }
+                Ok(Some(Err(error))) | Err(error) => break error,
+                Ok(None) => break ProxyError::protocol("Provider ended before reporting completion"),
+            }
+        };
+        log.finish("failed", Some(&error));
+        yield Err(error);
+    })
 }
 
 pub(super) fn generate(

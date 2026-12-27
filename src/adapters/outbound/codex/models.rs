@@ -15,7 +15,13 @@ pub(crate) fn loggable_ids(
     routing: &crate::application::request_routing::ConfiguredRequestRoutingPolicy,
 ) -> std::collections::BTreeSet<String> {
     let mut models = std::collections::BTreeSet::new();
-    for id in routing.catalog().iter().chain(routing.review_model.iter()) {
+    for id in routing.catalog().iter().chain(
+        routing
+            .review_route
+            .iter()
+            .filter(|r| r.provider == "codex")
+            .map(|r| &r.model),
+    ) {
         let search = routing
             .models
             .get(id)

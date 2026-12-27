@@ -1,5 +1,8 @@
 # Codex CLI
 
+For API-key routes use the [separate HTTP client configuration](../reference/openai-compatible.md#verify-and-troubleshoot).
+The Codex OAuth setup below applies only to native Codex upstreams.
+
 1. [Start the proxy](../installation.md) with a signed-in Codex account.
 2. Merge the model and provider settings from
    [config.toml.example](../config/.codex/config.toml.example) into
@@ -77,10 +80,13 @@ Setting `stream_max_retries = 0` still allowed the switch to HTTP. Even when
 
 ## Isolated reproduction
 
-The Linux smoke uses disposable state, a mock upstream and Codex CLI 0.175.0,
-0.178.0 or 0.179.0. Add `--websocket` for both socket hops (Python `websockets` 15)
+The Linux smoke uses disposable state, a mock upstream and the installed Codex CLI.
+It reports the CLI version and checks the wire behavior on every release.
+With multi-agent mode disabled, Tool Search may be present or absent. Its
+declaration must stay consistent across requests and match the schema when present.
+Add `--websocket` for both socket hops (Python `websockets` 15)
 or `--code-mode` for the extra Code Mode case.
-With 0.179.0 the proxy smoke also exhausts one account on a tool result and
+The proxy smoke also exhausts one account on a tool result and
 checks the full history received by a second account. WebSocket checks cover
 native recovery after a rejected upgrade and a single dispatch when the
 upstream closes before or after the first text delta.

@@ -16,10 +16,16 @@ impl TokenEstimator for LocalTokenEstimator {
         for tool in &request.tools {
             total += match tool {
                 Tool::Function {
+                    namespace,
                     name,
                     description,
                     parameters,
-                } => 16 + text_tokens(name) + text_tokens(description) + json_tokens(parameters),
+                } => {
+                    16 + namespace.as_deref().map_or(0, text_tokens)
+                        + text_tokens(name)
+                        + text_tokens(description)
+                        + json_tokens(parameters)
+                }
                 Tool::WebSearch { .. } => 64,
             };
         }

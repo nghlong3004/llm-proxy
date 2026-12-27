@@ -32,6 +32,15 @@ pub trait ProtocolAdapter: Send + Sync + 'static {
     fn request_purpose(&self, _value: &Value) -> RequestPurpose {
         RequestPurpose::Conversation
     }
+    /// Convert a native envelope only when the selected provider needs normalized input.
+    fn normalize(&self, request: GenerationRequest) -> Result<GenerationRequest, ProxyError> {
+        if request.transcript.is_some() {
+            return Err(ProxyError::validation(
+                "Native request cannot be translated",
+            ));
+        }
+        Ok(request)
+    }
     fn decode(&self, value: Value) -> Result<GenerationRequest, ProxyError>;
     fn encode_event(&self, event: GenerationEvent) -> Vec<(String, Value)>;
     fn encode_response(&self, response: GenerationOutput) -> Value;

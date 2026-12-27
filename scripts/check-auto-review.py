@@ -260,7 +260,7 @@ def run(binary, claude, timeout):
         config.write_text(
             '[providers.codex]\n'
             f'endpoint = "http://127.0.0.1:{mock.server_port}/responses"\n'
-            '[aliases]\nsonnet = "gpt-6.1-sol"\n[auto_review]\nprovider = "codex"\nmodel = "gpt-5.5"\n'
+            '[providers.codex.models]\nsonnet = "gpt-6.1-sol"\n[auto_review]\nprovider = "codex"\nmodel = "gpt-5.5"\n'
         )
         config.chmod(0o600)
         # Whitelist instead of inheriting account, host-app, cloud or settings env.

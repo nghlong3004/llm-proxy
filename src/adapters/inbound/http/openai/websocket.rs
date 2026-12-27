@@ -181,6 +181,14 @@ async fn turn(
     text: Utf8Bytes,
 ) -> Result<(), ProxyError> {
     let permit = admit(state)?;
+    let mut state = state.clone();
+    state
+        .application
+        .refresh_routing(
+            Some(permit.clone()),
+            crate::domain::RequestPurpose::Conversation,
+        )
+        .await?;
     log.stage = "request_translation";
     let config = state.application.routing.clone();
     let decoder = adapter.clone();
@@ -196,10 +204,10 @@ async fn turn(
     log.model = model;
     let (request, generate) = decoded?;
     log.stage = "generation_preflight";
-    let mut encoder = adapter.stream_encoder(&request);
+    let mut encoder = adapter.clone().stream_encoder(&request);
     let mut events = state
         .application
-        .generate(request, context, permit.clone())
+        .generate_for(request, context, permit.clone(), Some(adapter.clone()))
         .await?;
     log.stage = "inference";
     while let Some(event) = events.next().await {

@@ -1,4 +1,5 @@
 //! Composition root for concrete adapters and the proxy process lifecycle.
+mod selection;
 use crate::{
     adapters::{
         inbound::http::{AppState, anthropic::Messages, openai::Responses, router},
@@ -10,10 +11,11 @@ use crate::{
     },
     application::{Application, account_commands},
     config::{self, Config},
-    domain::account::AccountSnapshot,
-    ports::llm_provider::ProviderRegistry,
+    domain::{RequestPurpose, account::AccountSnapshot},
+    ports::{llm_provider::ProviderRegistry, request_routing::RequestRoute},
 };
 use anyhow::{Context, Result};
+pub use selection::use_provider;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -129,12 +131,73 @@ pub async fn reset_quota(
 impl Config {
     /// Compose pure routing rules without creating a client or opening the account store.
     pub fn routing(&self) -> crate::application::request_routing::ConfiguredRequestRoutingPolicy {
-        crate::application::request_routing::ConfiguredRequestRoutingPolicy {
-            default_provider: self.default_provider.clone(),
-            aliases: self.aliases.clone(),
-            models: self.models.clone(),
-            review_model: self.auto_review.model.clone(),
-            review_provider: self.auto_review.provider.clone(),
+        let mut policy = self.routing_for(&self.default_provider);
+        // Config::validate reports invalid settings. Unvalidated callers fail closed.
+        policy.review_route = self.classifier_route().ok();
+        policy
+    }
+
+    pub(crate) fn classifier_route(&self) -> Result<RequestRoute> {
+        match (&self.auto_review.provider, &self.auto_review.model) {
+            (None, Some(model)) => self
+                .routing_for(&self.default_provider)
+                .resolve_route(model, None),
+            (provider, model) => {
+                self.classifier_for(provider.as_deref().unwrap_or("codex"), model.as_deref())
+            }
+        }
+    }
+
+    fn classifier_for(&self, provider: &str, configured: Option<&str>) -> Result<RequestRoute> {
+        let policy = self.routing_for(provider);
+        let model = match configured {
+            Some(model) => model,
+            None if policy.aliases.contains_key("classifier") => "classifier",
+            None if provider == "codex" => {
+                crate::adapters::outbound::codex::config::DEFAULT_REVIEW_MODEL
+            }
+            None if policy.aliases.contains_key("sonnet") => "sonnet",
+            None => {
+                anyhow::bail!("Configure classifier or sonnet under providers.{provider}.models")
+            }
+        };
+        policy.resolve_route(model, Some(provider))
+    }
+
+    fn routing_for(
+        &self,
+        provider: &str,
+    ) -> crate::application::request_routing::ConfiguredRequestRoutingPolicy {
+        use crate::application::request_routing::{ConfiguredRequestRoutingPolicy, ModelPolicy};
+        let mut aliases = std::collections::BTreeMap::new();
+        let mut models = std::collections::BTreeMap::<String, ModelPolicy>::new();
+        for (id, mapping) in self.providers.mappings() {
+            if id == provider {
+                aliases.clone_from(mapping);
+            }
+            for model in mapping.values() {
+                models
+                    .entry(model.clone())
+                    .or_default()
+                    .providers
+                    .insert(id.to_owned());
+            }
+        }
+        for (model, search) in &self.providers.codex.search_models {
+            let policy = models.entry(model.clone()).or_default();
+            policy.search_model = Some(search.clone());
+            policy.providers.insert("codex".into());
+        }
+        ConfiguredRequestRoutingPolicy {
+            default_provider: provider.to_owned(),
+            aliases,
+            models,
+            review_route: None,
+            review_inputs: self
+                .providers
+                .mappings()
+                .flat_map(|(_, map)| map.keys().cloned())
+                .collect(),
             rules: &[crate::adapters::outbound::codex::models::RULES],
         }
     }
@@ -187,19 +250,36 @@ pub async fn serve(
     let provider_config = config.providers.codex.clone();
     let codex =
         tokio::task::spawn_blocking(move || Codex::new(provider_store, provider_config)).await??;
-    let models = crate::adapters::outbound::codex::models::loggable_ids(&config.routing());
+    let mut codex_policy = config.routing_for("codex");
+    codex_policy.review_route = Some(config.classifier_route()?);
+    let models = crate::adapters::outbound::codex::models::loggable_ids(&codex_policy);
     providers.register(Arc::new(codex.with_log_models(models)));
-    providers.get(&config.default_provider)?;
-    for policy in config.models.values() {
-        if let Some(provider) = &policy.provider {
-            providers.get(provider)?;
-        }
+    for (id, settings) in config.providers.compatible.clone() {
+        let client = tokio::task::spawn_blocking(move || {
+            crate::adapters::outbound::openai_compatible::Client::new(settings)
+        })
+        .await??;
+        providers.register_instance(id, Arc::new(client));
     }
+    providers.get(&config.default_provider)?;
     if let Some(provider) = &config.auto_review.provider {
         providers.get(provider)?;
     }
     let address = SocketAddr::new(config.listen_address, config.listen_port);
-    let state = http_state(store, config, providers);
+    let codex_only = config.providers.compatible.is_empty();
+    let choices = selection::Choices::new(&config)?;
+    let root = store.root().to_owned();
+    let mut state = http_state(store, config, providers);
+    state.application.selection = Some(Arc::new(move |purpose| {
+        choices
+            .current(&root, purpose)
+            .map_err(|_| crate::domain::error::ProxyError::storage())
+    }));
+    state.application.fixed_conversation = codex_only;
+    state
+        .application
+        .refresh_routing(None, RequestPurpose::Conversation)
+        .await?;
     let shutdown = state.clone();
     let application = state.application.clone();
     let listener = tokio::net::TcpListener::bind(address)

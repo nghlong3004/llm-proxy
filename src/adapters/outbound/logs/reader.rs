@@ -136,7 +136,8 @@ fn parse(line: &[u8]) -> Option<LogEvent> {
     match record.get("event")?.as_str()? {
         "upstream_attempt" => Some(LogEvent::Dispatch {
             request_id: field("request_id")?,
-            account_id: field("account_id")?,
+            account_id: field("account_id")
+                .or_else(|| (record.get("endpoint")? == "chat_completions").then(String::new))?,
             provider: field("provider")?,
             actual_model: field("actual_model"),
             transport: field("transport"),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Codex CLI 0.175.0, 0.178.0 or 0.179.0 against a proxy and synthetic Responses backend.
+"""Run the installed Codex CLI against a proxy and synthetic Responses backend.
 
     unshare -Urn sh -c 'ip link set lo up && exec python3 -I scripts/check-codex-responses.py'
 
@@ -118,7 +118,7 @@ def install_accounts(state):
 
 
 def configure_client(codex_home, base, scenario, websocket=False):
-    # Use the pinned CLI's built-in model catalog in every scenario.
+    # Use the installed CLI's built-in model catalog in every scenario.
     features = {
         "tools_agent_disabled": "[features]\nmulti_agent = false\n",
         "tool_search": "[features]\nmulti_agent = true\n",
@@ -417,8 +417,11 @@ def run(binary, codex, timeout, code_mode, websocket):
                     require(replay == ([REASONING] if index else []), "code_mode_reasoning_replay_changed")
                 events = code_mode_events(index, scenario == "gpt6_code_mode")
             else:
-                # 0.178.0 and 0.179.0 still declare Tool Search with multi_agent disabled.
-                search = scenario != "tools_agent_disabled" or version in ("codex-cli 0.178.0", "codex-cli 0.179.0")
+                search = True
+                if scenario == "tools_agent_disabled":
+                    # Clients differ here. Require a stable declaration across the turn.
+                    declared = any(tool["type"] == "tool_search" for tool in body["tools"])
+                    search = observed.setdefault("disabled_agent_search", declared)
                 self.check_tools(body, index, search)
                 sessions.append(session)
                 events = fixture_events(index)
@@ -615,8 +618,8 @@ def run(binary, codex, timeout, code_mode, websocket):
                     install_accounts(state)
                     private_write(state / "config.toml", f'''default_provider = "codex"
 listen_address = "127.0.0.1"
-[models."{MODEL}"]
 [providers.codex]
+models."{MODEL}" = "{MODEL}"
 endpoint = "{base}/responses"
 account_endpoint = "{base}"
 ''')
@@ -642,7 +645,6 @@ account_endpoint = "{base}"
                 environment.update({"CODEX_HOME": str(codex_home), "CODEX_SYNTHETIC_TOKEN": CLIENT_TOKEN})
                 version = subprocess.run([str(codex), "--version"], cwd=work, env=environment,
                                          capture_output=True, text=True, timeout=5, check=True).stdout.strip()
-                require(version in ("codex-cli 0.175.0", "codex-cli 0.178.0", "codex-cli 0.179.0"), "unsupported_codex_client_version")
                 command = [str(codex), "exec", "--strict-config", "--ephemeral", "--sandbox", "workspace-write",
                            "--json", "-C", str(work)]
                 tool_prompt = "Read fixture.txt, replace before with after, and verify by reading it again."
@@ -659,11 +661,11 @@ account_endpoint = "{base}"
                              "gpt6_code_mode": 2}
                 if code_mode:
                     workflows["code_mode"] = 2
-                if binary is not None and version == "codex-cli 0.179.0":
+                if binary is not None:
                     workflows["gpt6_quota"] = 3
                     prompts["gpt6_quota"] = prompts["gpt6_code_mode"]
                 terminal_cases = ["http_error", "dropped_stream"]
-                if websocket and version == "codex-cli 0.179.0":
+                if websocket:
                     workflows["upgrade_retry"] = 1
                     terminal_cases.append("early_close")
                 for scenario in (*workflows, *terminal_cases):
@@ -782,7 +784,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/llm-proxy")
     parser.add_argument("--stub-only", action="store_true")
     parser.add_argument("--websocket", action="store_true", help="Run WebSocket on both hops (Python websockets 15)")
-    parser.add_argument("--code-mode", action="store_true", help="Also test the pinned CLI’s experimental Code Mode")
+    parser.add_argument("--code-mode", action="store_true", help="Also test the installed CLI’s experimental Code Mode")
     parser.add_argument("--timeout", type=int, metavar="SECONDS", default=20)
     args = parser.parse_args()
     if args.stub_only and args.websocket:

@@ -116,6 +116,7 @@ pub enum ItemDeltaKind {
     Custom,
 }
 
+pub(crate) const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_GENERATED_BYTES: usize = 16 * 1024 * 1024;
 
 impl Content {
@@ -395,6 +396,7 @@ pub struct Message {
 #[derive(Clone, Debug)]
 pub enum Tool {
     Function {
+        namespace: Option<String>,
         name: String,
         description: String,
         parameters: Value,
@@ -476,6 +478,14 @@ impl std::fmt::Debug for NativeRequest {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SamplingControls {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub stop_sequences: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct GenerationRequest {
     pub transcript: Option<NativeRequest>,
@@ -489,6 +499,7 @@ pub struct GenerationRequest {
     pub effort: Option<ReasoningEffort>,
     pub thinking: bool,
     pub max_output_tokens: Option<u32>,
+    pub sampling: SamplingControls,
     pub output_format: Option<Value>,
     pub stream: bool,
     pub compact: bool,

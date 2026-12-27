@@ -1,12 +1,4 @@
-listen_address = "127.0.0.1"
-listen_port = 18765
-log_level = "info"
-
-[providers.codex]
-endpoint = "https://chatgpt.com/backend-api/codex/responses"
-account_endpoint = "https://chatgpt.com/backend-api"
-
-[aliases]
+[providers.codex.models]
 haiku = "gpt-6-luna"
 sonnet = "gpt-6.2-sol"
 opus = "gpt-6.3-astra"

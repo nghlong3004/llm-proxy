@@ -1,4 +1,5 @@
 //! Golden requests produced by the real upstream translator, not by our mock.
+mod support;
 use llm_proxy::{
     adapters::inbound::http::anthropic::Messages,
     adapters::outbound::codex::{
@@ -17,7 +18,7 @@ fn fixtures() -> Vec<Value> {
 fn compare_case(case: &Value) {
     let request = Messages.decode(case["input"].clone()).unwrap();
     let config = Config {
-        aliases: [("sonnet".into(), case["model"].as_str().unwrap().into())].into(),
+        providers: support::mapped("codex", &[("sonnet", case["model"].as_str().unwrap())]),
         ..Default::default()
     };
     let actual = translate(

@@ -30,23 +30,23 @@ pub(super) fn purpose(value: &Value) -> RequestPurpose {
     }
 }
 
-pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| ProxyError::validation("Request body must be a JSON object"))?;
+pub(super) fn decode(mut value: Value) -> Result<GenerationRequest, ProxyError> {
+    if !value.is_object() {
+        return Err(ProxyError::validation("Request body must be a JSON object"));
+    }
     let model = required_str(&value, "model")?.to_owned();
     if model.len() > 256 {
         return Err(ProxyError::validation("Model identifier is too long").at("model"));
     }
-    let raw_messages = object
-        .get("messages")
-        .and_then(Value::as_array)
+    let raw_messages = value
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
         .ok_or_else(|| ProxyError::validation("messages must be an array").at("messages"))?;
     if raw_messages.is_empty() {
         return Err(ProxyError::validation("messages cannot be empty").at("messages"));
     }
-    let mut messages = vec![];
-    for (index, message) in raw_messages.iter().enumerate() {
+    let mut messages = Vec::new();
+    for (index, message) in raw_messages.iter_mut().enumerate() {
         let role = match required_str(message, "role").map_err(|e| e.at_index("messages", index))? {
             "system" => Role::System,
             "user" => Role::User,
@@ -62,7 +62,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
             }
         };
         let content = parse_content(
-            message.get("content").ok_or_else(|| {
+            message.get_mut("content").ok_or_else(|| {
                 ProxyError::validation("Message content is required")
                     .at("content")
                     .at_index("messages", index)
@@ -86,9 +86,9 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
         }
         messages.push(Message { role, content });
     }
-    let system = match value.get("system") {
+    let system = match value.get_mut("system") {
         None => String::new(),
-        Some(Value::String(text)) => text.clone(),
+        Some(Value::String(text)) => std::mem::take(text),
         Some(Value::Array(blocks)) => blocks
             .iter()
             .enumerate()
@@ -107,11 +107,11 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
         }
     };
     let mut tools = vec![];
-    if let Some(raw_tools) = value.get("tools") {
+    if let Some(raw_tools) = value.get_mut("tools") {
         for (index, tool) in raw_tools
-            .as_array()
+            .as_array_mut()
             .ok_or_else(|| ProxyError::validation("tools must be an array").at("tools"))?
-            .iter()
+            .iter_mut()
             .enumerate()
         {
             let name = required_str(tool, "name")
@@ -131,8 +131,8 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
                 || kind.starts_with("text_editor_")
             {
                 let parameters = tool
-                    .get("input_schema")
-                    .cloned()
+                    .get_mut("input_schema")
+                    .map(Value::take)
                     .unwrap_or_else(|| json!({"type":"object","properties":{}}));
                 if !parameters.is_object() {
                     return Err(
@@ -142,6 +142,7 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
                     );
                 }
                 tools.push(Tool::Function {
+                    namespace: None,
                     name,
                     description: tool
                         .get("description")
@@ -275,12 +276,45 @@ pub(super) fn decode(value: Value) -> Result<GenerationRequest, ProxyError> {
             Some("enabled" | "adaptive")
         ),
         max_output_tokens,
+        sampling: sampling(&value)?,
         output_format,
         stream: value
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         compact,
+    })
+}
+
+fn sampling(value: &Value) -> Result<SamplingControls, ProxyError> {
+    let probability = |key: &'static str| {
+        value
+            .get(key)
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_f64()
+                    .filter(|n| (0.0..=1.0).contains(n))
+                    .ok_or_else(|| {
+                        ProxyError::validation("Expected a number from zero to one").at(key)
+                    })
+            })
+            .transpose()
+    };
+    let top_k = value
+        .get("top_k")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| ProxyError::validation("Expected a nonnegative integer").at("top_k"))
+        })
+        .transpose()?;
+    let stop_sequences = strings(value.get("stop_sequences").filter(|v| !v.is_null()))
+        .map_err(|error| error.at("stop_sequences"))?;
+    Ok(SamplingControls {
+        temperature: probability("temperature")?,
+        top_p: probability("top_p")?,
+        top_k,
+        stop_sequences,
     })
 }
 
@@ -309,15 +343,15 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>, ProxyError> {
         _ => Err(ProxyError::validation("Expected an array of strings")),
     }
 }
-fn parse_content(value: &Value, in_result: bool) -> Result<Vec<Content>, ProxyError> {
-    if let Some(text) = value.as_str() {
-        return Ok(vec![Content::Text(text.into())]);
+fn parse_content(value: &mut Value, in_result: bool) -> Result<Vec<Content>, ProxyError> {
+    if let Value::String(text) = value {
+        return Ok(vec![Content::Text(std::mem::take(text))]);
     }
     let array = value
-        .as_array()
+        .as_array_mut()
         .ok_or_else(|| ProxyError::validation("Content must be text or an array").at("content"))?;
     array
-        .iter()
+        .iter_mut()
         .enumerate()
         .map(|(index, block)| {
             parse_block(block, in_result).map_err(|e| e.at_index("content", index))
@@ -336,7 +370,7 @@ const CONTENT_TYPES: &[&str] = &[
     "web_search_tool_result",
 ];
 
-fn parse_block(block: &Value, in_result: bool) -> Result<Content, ProxyError> {
+fn parse_block(block: &mut Value, in_result: bool) -> Result<Content, ProxyError> {
     const RESULT_TYPES: &[&str] = &["text", "image", "tool_reference"];
     let kind = required_str(block, "type")?;
     let supported = if in_result {
@@ -359,13 +393,10 @@ fn parse_block(block: &Value, in_result: bool) -> Result<Content, ProxyError> {
                 json!({"type":"tool_reference","tool_name":name}).to_string(),
             ))
         }
-        "text" => Ok(Content::Text(
-            block
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ProxyError::validation("Missing text").at("text"))?
-                .into(),
-        )),
+        "text" => match block.get_mut("text") {
+            Some(Value::String(text)) => Ok(Content::Text(std::mem::take(text))),
+            _ => Err(ProxyError::validation("Missing text").at("text")),
+        },
         "image" => {
             let source = block
                 .get("source")
@@ -398,21 +429,19 @@ fn parse_block(block: &Value, in_result: bool) -> Result<Content, ProxyError> {
             id: required_str(block, "id")?.into(),
             name: required_str(block, "name")?.into(),
             arguments: block
-                .get("input")
+                .get_mut("input")
                 .filter(|v| v.is_object())
-                .cloned()
+                .map(Value::take)
                 .ok_or_else(|| {
                     ProxyError::validation("Tool input must be an object").at("input")
                 })?,
         }),
         "tool_result" => Ok(Content::ToolResult {
             id: required_str(block, "tool_use_id")?.into(),
-            content: parse_content(
-                block
-                    .get("content")
-                    .unwrap_or(&Value::String(String::new())),
-                true,
-            )?,
+            content: match block.get_mut("content") {
+                Some(content) => parse_content(content, true)?,
+                None => vec![Content::Text(String::new())],
+            },
             is_error: block
                 .get("is_error")
                 .and_then(Value::as_bool)

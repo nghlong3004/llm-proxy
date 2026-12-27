@@ -2,17 +2,18 @@
 
 [Tiếng Việt](docs/README.vi.md)
 
-Use a Codex subscription with Claude Code or Codex CLI. The proxy selects an
-account and routes requests. Each client runs its own tools and sends full results.
+Use Claude Code or Codex CLI with a Codex subscription or an
+[OpenAI-compatible Chat Completions service](docs/reference/openai-compatible.md).
+The proxy routes by model. Each client runs its own tools and sends full results.
 
 | Client | Base URL | Protocol |
 | --- | --- | --- |
-| [Claude Code](docs/inbounds/claude-code.md) | `http://127.0.0.1:18765` | Messages translated to Codex Responses |
-| [Codex CLI](docs/inbounds/codex-cli.md) | `http://127.0.0.1:18765/v1` | Native Responses over HTTP/SSE or WebSocket |
+| [Claude Code](docs/inbounds/claude-code.md) | `http://127.0.0.1:18765` | Messages over HTTP/SSE |
+| [Codex CLI](docs/inbounds/codex-cli.md) | `http://127.0.0.1:18765/v1` | Responses over HTTP/SSE or WebSocket |
 
 **Keep the listener on loopback.** Anyone who can reach it can use your accounts.
 
-## Quick start
+## Quick start with Codex OAuth
 
 [Install the proxy](docs/installation.md) and copy the connection and model settings
 you need from the [examples](docs/installation.md#configuration-examples).

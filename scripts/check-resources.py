@@ -220,7 +220,7 @@ def main():
             state / "config.toml": (
                 '[providers.codex]\n'
                 f'endpoint = "http://127.0.0.1:{upstream.server_port}/responses"\n'
-                '[aliases]\nsonnet = "gpt-5.5"\n'
+                '[providers.codex.models]\nsonnet = "gpt-5.5"\n'
             ),
         }
         for path, content in files.items():

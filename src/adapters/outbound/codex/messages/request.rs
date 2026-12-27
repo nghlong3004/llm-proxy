@@ -110,7 +110,7 @@ pub fn translate(
         flush(&mut input, &mut text, role);
     }
     let tools=request.tools.iter().map(|tool|match tool {
-        Tool::Function { name, description, parameters } => {
+        Tool::Function { name, description, parameters, .. } => {
             let mut parameters = parameters.clone();
             strip_tool_schema_patterns(&mut parameters);
             json!({"type":"function","name":name,"description":description,"parameters":parameters,"strict":false})

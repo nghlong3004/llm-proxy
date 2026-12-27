@@ -1,4 +1,5 @@
 //! Prove a second client protocol and a non-Codex provider need no router changes.
+mod support;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -72,6 +73,7 @@ impl ProtocolAdapter for MinimalProtocol {
             effort: Some(llm_proxy::domain::ReasoningEffort::None),
             thinking: false,
             max_output_tokens: None,
+            sampling: Default::default(),
             output_format: None,
             stream: value
                 .get("stream")
@@ -114,7 +116,7 @@ async fn protocol_adapter_and_provider_strategy_can_be_replaced_independently() 
         .login_for("echo", "echo", credential("echo-user"))
         .unwrap();
     let config = Config {
-        models: [("echo-model".into(), Default::default())].into(),
+        providers: support::mapped("echo", &[("echo-model", "echo-model")]),
         default_provider: "echo".into(),
         ..Default::default()
     };
@@ -202,7 +204,7 @@ async fn replacement_ingress_owns_stream_error_shape() {
     let mut state = llm_proxy::bootstrap::http_state(
         store,
         Config {
-            models: [("echo-model".into(), Default::default())].into(),
+            providers: support::mapped("echo", &[("echo-model", "echo-model")]),
             default_provider: "echo".into(),
             ..Default::default()
         },

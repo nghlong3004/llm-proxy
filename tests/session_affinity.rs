@@ -1,9 +1,10 @@
 //! Exercise Codex affinity through real state and a synthetic provider.
+mod support;
 use futures_util::{StreamExt, future::BoxFuture};
 use llm_proxy::{
     adapters::outbound::accounts::Store,
     application::Application,
-    config::{Config, ModelPolicy},
+    config::Config,
     domain::account::Credential,
     domain::{
         EventStream, GenerationEvent, GenerationRequest, NativeRequest, RequestContext,
@@ -99,8 +100,10 @@ impl Fixture {
         let second = store.login("second", credential("second")).unwrap();
         let probe = Arc::new(Probe::default());
         let config = Config {
-            aliases: [("alias".into(), "canonical".into())].into(),
-            models: [("distinct-model".into(), ModelPolicy::default())].into(),
+            providers: support::mapped(
+                "codex",
+                &[("alias", "canonical"), ("distinct-model", "distinct-model")],
+            ),
             ..Config::default()
         };
         let mut providers = ProviderRegistry::default();
@@ -184,6 +187,7 @@ fn request(model: &str, responses: bool) -> GenerationRequest {
         effort: None,
         thinking: false,
         max_output_tokens: None,
+        sampling: Default::default(),
         output_format: None,
         stream: true,
         compact: false,

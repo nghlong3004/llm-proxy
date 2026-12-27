@@ -1,0 +1,12 @@
+# Use the selected provider's alias or override it with codex -m MODEL_ID.
+model = "agent"
+model_provider = "llm_proxy"
+model_reasoning_effort = "high"
+web_search = "disabled"
+
+[model_providers.llm_proxy]
+name = "llm-proxy"
+base_url = "http://127.0.0.1:18765/v1"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = false

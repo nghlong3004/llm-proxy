@@ -2,11 +2,11 @@
 pub mod anthropic;
 pub mod openai;
 
-const MAX_BODY: usize = 32 * 1024 * 1024;
+use crate::domain::MAX_REQUEST_BYTES as MAX_BODY;
 use crate::{
     application::{Application, WorkPermit},
     domain::{
-        GenerationEvent, GenerationRequest, RequestContext,
+        GenerationEvent, GenerationRequest, RequestContext, RequestPurpose,
         accumulator::Accumulator,
         error::{FailureKind, ProxyError},
     },
@@ -208,7 +208,7 @@ fn retain_admission(response: Response, permit: WorkPermit) -> Response {
     })
 }
 async fn generate_response(
-    state: AppState,
+    mut state: AppState,
     request: Request,
     request_id: &str,
     log: &mut Option<RequestLog>,
@@ -222,6 +222,10 @@ async fn generate_response(
     trace.stage = "request_body";
     let session_id = wire.session(request.headers());
     let request = if wire == Wire::Responses {
+        state
+            .application
+            .refresh_routing(Some(permit.clone()), RequestPurpose::Conversation)
+            .await?;
         openai::read_responses(
             request,
             adapter.clone(),
@@ -233,6 +237,10 @@ async fn generate_response(
     } else {
         let body = read_json(&state, request).await?;
         trace.stage = "request_translation";
+        state
+            .application
+            .refresh_routing(Some(permit.clone()), adapter.request_purpose(&body))
+            .await?;
         trace.model = log_model(&state.application.routing, &body);
         decode_request(adapter.as_ref(), body)?
     };
@@ -245,7 +253,7 @@ async fn generate_response(
     };
     let mut events = state
         .application
-        .generate(request, context, permit.clone())
+        .generate_for(request, context, permit.clone(), Some(adapter.clone()))
         .await?;
     trace.stage = "inference";
     let response = if let Some(mut encoder) = encoder.take() {
@@ -397,17 +405,31 @@ fn decode_request(
     request.purpose = purpose;
     Ok(request)
 }
-async fn models(State(state): State<AppState>) -> Json<Value> {
+async fn models(State(mut state): State<AppState>) -> Response {
+    if let Err(error) = state
+        .application
+        .refresh_routing(None, RequestPurpose::Conversation)
+        .await
+    {
+        return error_response(state.messages.as_ref(), error);
+    }
     let models = state
         .application
         .routing
         .catalog()
         .into_iter()
-        .map(|id| json!({ "id": id, "object": "model", "created": 0, "owned_by": "llm-proxy" }))
+        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"llm-proxy"}))
         .collect::<Vec<_>>();
-    Json(json!({ "object": "list", "data": models }))
+    Json(json!({ "object": "list", "data": models })).into_response()
 }
-async fn health(State(state): State<AppState>) -> Response {
+async fn health(State(mut state): State<AppState>) -> Response {
+    if let Err(error) = state
+        .application
+        .refresh_routing(None, RequestPurpose::Conversation)
+        .await
+    {
+        return error_response(state.messages.as_ref(), error);
+    }
     match state.application.health().await {
         Ok(status) => Json(status).into_response(),
         Err(error) => error_response(state.messages.as_ref(), error),

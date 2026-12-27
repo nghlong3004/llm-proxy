@@ -88,7 +88,7 @@ Run `./scripts/deploy-local.sh` without arguments on clean `main` to retry.
 ### Editing a running proxy
 
 Pulling changes leaves your active `config.toml` intact. To route Opus, for example,
-set `opus = "gpt-6.3-astra"` under [`[aliases]`](reference/configuration.md#model-routing).
+set `opus = "gpt-6.3-astra"` under [`[providers.codex.models]`](reference/configuration.md#model-routing).
 
 #### Native
 
@@ -116,11 +116,16 @@ docker compose logs --tail 20 proxy
 2. Run `git pull --ff-only` from a clean checkout.
 3. Remove legacy `--default-model` and `LLM_PROXY_MODEL` settings. Reinstall
    any affected [unit](#optional-systemd-user-service).
-4. Rebuild and start the proxy.
+4. Before starting the new binary, migrate [config.toml](#editing-a-running-proxy).
+   Move each alias into `[providers.<id>.models]` and remove the old top-level
+   aliases, models and profiles tables. Register direct IDs by mapping them
+   to themselves. Move custom search mappings to `[providers.codex.search_models]`.
+   Remove default_model, wire_api and model limits from the proxy config.
+   Use default_provider, listen_port and [nested Codex endpoints](reference/configuration.md#codex-endpoints).
+   Old configuration keys cause a startup error. No files are migrated automatically.
+5. Rebuild and start the proxy.
    - **Native** — Repeat the [install command](#native-ubuntu--wsl) and restart the server.
    - **Docker** — Run `docker compose up -d --build` with the same project and volume.
-5. In [config.toml](#editing-a-running-proxy), replace any `default_model` with
-   Claude family aliases. Register custom IDs in `[models]` as needed.
 6. Check [health](#verify) and [account status](reference/cli.md#inspect-status).
 
-To roll back, stop the proxy, check state compatibility and rebuild the recorded commit.
+To roll back, stop the proxy, check state compatibility and restore its matching configuration and rebuild the recorded commit.
