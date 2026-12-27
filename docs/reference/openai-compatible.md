@@ -293,8 +293,11 @@ Use `llm-proxy logs --errors -v` for safe diagnostics. For 400 check tool types,
 full history and flags. For 401/403 check the key and permissions. For 404
 check the complete base path and model. For 400 or 422 with
 `system_message_position`, enable `single_system_message` as described above.
-The proxy uses a fixed diagnostic for this rejection and never forwards the raw
-error body or automatically retries. For 429 check upstream limits.
+Before streaming starts, HTTP `/v1/responses` translates this specific 422 to
+400 so Codex CLI treats it as a request error. Logs retain the upstream 422.
+Other Chat 422 responses and `/v1/messages` keep their status. The proxy uses
+a fixed diagnostic for this rejection and never forwards the raw error body
+or automatically retries. For 429 check upstream limits.
 For stream failures verify usage options and the terminal marker.
 To roll back restore the matching binary, configuration and client settings, remove
 the secret mount or environment injection and restart. Account state is unchanged.

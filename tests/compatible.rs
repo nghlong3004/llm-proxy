@@ -670,6 +670,41 @@ async fn chat_stream_validation_errors_are_terminal() {
 
 #[tokio::test]
 #[ignore = "loopback"]
+async fn responses_only_remaps_recognized_system_position_rejections() {
+    let cases = [
+        ("System message must be at the beginning", 400),
+        ("private unrecognized rejection", 422),
+    ];
+    let mock = Mock::new(
+        cases
+            .iter()
+            .map(|(message, _)| {
+                let body = Json(json!({"error": {"message": message}}));
+                (StatusCode::UNPROCESSABLE_ENTITY, body).into_response()
+            })
+            .collect(),
+    )
+    .await;
+    for (_, expected) in cases {
+        let (status, text) = mock
+            .send(
+                "/v1/responses",
+                json!({"model": "small", "input": "start", "stream": true}),
+            )
+            .await;
+        assert_eq!(status, expected, "{text}");
+        assert!(!text.contains("private"));
+        if expected == 400 {
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["error"]["code"], "system_message_position");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+        }
+    }
+    assert_eq!(mock.seen.lock().unwrap().len(), cases.len());
+}
+
+#[tokio::test]
+#[ignore = "loopback"]
 async fn system_position_error_is_actionable_and_never_replayed() {
     let error = json!({"detail":{
         "message":"private", "reason":"System message must be at the beginning."

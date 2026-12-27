@@ -152,7 +152,14 @@ async fn generation(state: AppState, request: Request, wire: Wire) -> Response {
     .await
     {
         Ok(response) => response,
-        Err(error) => {
+        Err(mut error) => {
+            // Codex retries unexpected 422s but treats HTTP 400 as a terminal request error.
+            if wire == Wire::Responses
+                && error.status == 422
+                && error.code == "system_message_position"
+            {
+                error.status = 400;
+            }
             if let Some(log) = log.as_mut() {
                 log.fail(&error);
             }

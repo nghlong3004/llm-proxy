@@ -1,5 +1,16 @@
 # Current checkpoint
 
+HTTP Responses now maps a recognized Chat `system_message_position` 422
+to 400 before streaming. Logs retain the upstream status. The loopback
+regression failed before the fix. Formatting, strict Clippy, 309 tests
+including ignored contracts and the locked release build passed.
+With default retries, isolated Codex CLI 0.180.0 against the release proxy
+and a synthetic vLLM endpoint made one attempt instead of six for that
+rejection and still made six for an unknown 422. Embedded SSE errors and
+Messages status handling are unchanged. With `single_system_message` enabled,
+streaming and a two-turn read-only tool call passed the strict mock.
+Live vLLM compatibility still needs a configured endpoint.
+
 [Classifier selection](reference/configuration.md#action-review) uses its own
 private preference. Release loopback probes confirmed that switching chat keeps
 the configured classifier alias on its provider and preserves an explicit
